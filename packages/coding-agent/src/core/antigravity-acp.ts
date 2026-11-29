@@ -7,6 +7,8 @@ import { killProcessTree } from "../utils/shell.ts";
 
 export const ANTIGRAVITY_PROVIDER = "google-antigravity" as const;
 
+export const ANTIGRAVITY_UNSUPPORTED_MODE_ERROR = "acp模型不支持使用pi-client -p, rpc, 或subagent";
+
 /**
  * How this client names itself to agy: in ACP `clientInfo`, as its MCP server, and in agy's rule
  * file. It is the Averyyy fork, not upstream Pi, so it does not report Pi's name.
@@ -33,6 +35,7 @@ interface AcpChoice {
 export interface AcpSession {
 	sessionId: string;
 	configOptions?: AcpConfigOption[];
+	models?: { availableModels?: { modelId: string; name?: string }[] };
 }
 
 /** The ACP major version Pi implements. */
@@ -45,7 +48,7 @@ export interface AcpInitialize {
 		loadSession?: boolean;
 		mcpCapabilities?: { http?: boolean };
 		promptCapabilities?: { image?: boolean };
-		sessionCapabilities?: { resume?: object | null; systemPrompt?: object | null };
+		sessionCapabilities?: { close?: object | null; resume?: object | null; systemPrompt?: object | null };
 		_meta?: { antigravity?: { systemPrompt?: { append?: boolean } } };
 	};
 }
@@ -197,28 +200,22 @@ export async function readAntigravityModels(
 	signal?: AbortSignal,
 ): Promise<Model<"google-antigravity">[] | undefined> {
 	const acp = new AntigravityAcp(cwd, []);
+	let sessionId: string | undefined;
+	let canCloseSession = false;
 	try {
 		const { agentCapabilities } = await acp.initialize(signal);
+		canCloseSession = Boolean(agentCapabilities?.sessionCapabilities?.close);
 		const session = await acp.request<AcpSession>("session/new", { cwd, mcpServers: [] }, signal);
-		let configOptions = session.configOptions ?? [];
+		sessionId = session.sessionId;
+		const configOptions = session.configOptions ?? [];
 		const model = configOptions.find((option) => option.id === "model" && option.type === "select");
 		if (!model) throw new Error("Antigravity CLI did not report an ACP model selector. Update agy.");
-		const models: Model<"google-antigravity">[] = [];
-		for (const { value, name } of acpChoices(model)) {
-			if (configOptions.find((option) => option.id === model.id)?.currentValue !== value) {
-				({ configOptions } = await acp.request<{ configOptions: AcpConfigOption[] }>(
-					"session/set_config_option",
-					{
-						sessionId: session.sessionId,
-						configId: model.id,
-						value,
-					},
-					signal,
-				));
-			}
-			const thought = configOptions.find((option) => option.category === "thought_level");
-			const efforts = new Set(acpChoices(thought).map((option) => option.value));
-			models.push({
+		const availableModels = session.models?.availableModels;
+		if (!availableModels) throw new Error("Antigravity CLI did not report ACP available models. Update agy.");
+		const availableIds = new Set(availableModels.map((entry) => entry.modelId));
+		return acpChoices(model).map(({ value, name }) => {
+			const efforts = new Set(THINKING_LEVELS.filter((level) => availableIds.has(`${value}-${level}`)));
+			return {
 				id: value,
 				name,
 				provider: ANTIGRAVITY_PROVIDER,
@@ -232,14 +229,16 @@ export async function readAntigravityModels(
 				thinkingLevelMap: Object.fromEntries(
 					THINKING_LEVELS.map((level) => [level, efforts.has(level) ? level : null]),
 				),
-			});
-		}
-		return models;
+			};
+		});
 	} catch (error) {
 		if (isAntigravityAuthRequired(error)) return undefined;
 		if ((error as NodeJS.ErrnoException).code === "ENOENT" && !process.env.PI_ANTIGRAVITY_CLI) return undefined;
 		throw error;
 	} finally {
+		if (sessionId && canCloseSession && !signal?.aborted) {
+			await acp.request("session/close", { sessionId }, AbortSignal.timeout(5_000)).catch(() => {});
+		}
 		await acp.close();
 	}
 }

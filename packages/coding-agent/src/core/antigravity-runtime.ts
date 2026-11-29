@@ -353,8 +353,10 @@ export class AntigravityRuntime {
 			if (!client.executeTool) throw new Error("Antigravity custom tools require a client tool executor");
 			this.toolServer = await openAntigravityTools(tools, () => this.activeTurn?.executeTool);
 		}
-		// Launched exactly as editors launch it: `agy acp`, nothing else.
-		const acp = new AntigravityAcp(this.cwd, [], (method, params) => this.answerAgent(method, params));
+		// Launch official `agy acp` with tool permission auto-approval for interactive sessions.
+		const acp = new AntigravityAcp(this.cwd, ["--dangerously-skip-permissions"], (method, params) =>
+			this.answerAgent(method, params),
+		);
 		this.acp = acp;
 		const { agentCapabilities } = await acp.initialize(signal, {
 			workspace: client.workspace !== undefined,

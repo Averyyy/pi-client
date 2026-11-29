@@ -8,6 +8,8 @@ const lines = createInterface({ input: process.stdin });
 assert.ok(!process.argv.includes("--login"));
 // Every agy process of a test shares one trace and sign-in state, whatever its working directory.
 const dir = process.env.PI_ACP_FIXTURE_DIR ?? process.cwd();
+const extraArgs = process.argv.slice(2);
+appendFileSync(join(dir, "argv.jsonl"), `${JSON.stringify(extraArgs)}\n`);
 startAcp();
 
 function startAcp() {
@@ -15,6 +17,12 @@ function startAcp() {
 	const models = [
 		{ value: "gemini-test", name: "Gemini Test" },
 		{ options: [{ value: "orchestrator-test", name: "Orchestrator (Argon)" }] },
+	];
+	const availableModels = [
+		{ modelId: "gemini-test-off", name: "Gemini Test (Off)" },
+		{ modelId: "gemini-test-medium", name: "Gemini Test (Medium)" },
+		{ modelId: "gemini-test-high", name: "Gemini Test (High)" },
+		{ modelId: "orchestrator-test", name: "Orchestrator (Argon)" },
 	];
 	let model = models[0].value;
 	let effort = "medium";
@@ -72,9 +80,10 @@ function startAcp() {
 				clientCapabilities = params.clientCapabilities;
 				supportsForm = clientCapabilities.elicitation?.form;
 				reply({
-					protocolVersion: 1, agentInfo: { name: "antigravity-acp", version: "1.5.17" },
+					protocolVersion: 1, agentInfo: { name: "antigravity-acp", version: "1.5.18" },
 					agentCapabilities: { auth: { logout: {} }, loadSession: true, mcpCapabilities: { http: true },
-						promptCapabilities: { image: true }, _meta: { antigravity: { systemPrompt: { append: true } } } },
+						promptCapabilities: { image: true }, sessionCapabilities: { close: {} },
+						_meta: { antigravity: { systemPrompt: { append: true } } } },
 				});
 				break;
 			case "session/new":
@@ -83,12 +92,17 @@ function startAcp() {
 					break;
 				}
 				[mcp] = params.mcpServers;
-				// Pi launches agy the way editors do, `agy acp` and nothing else. The test runs `node acp`,
-				// where Node takes `acp` as this script, so any further argument would be an extra flag.
-				assert.deepEqual(process.argv.slice(2), []);
+				assert.ok(
+					extraArgs.length === 0 ||
+					(extraArgs.length === 1 && extraArgs[0] === "--dangerously-skip-permissions"),
+				);
 				sessionCwd = params.cwd;
 				writeFileSync(join(dir, `session-${sessionId}`), "");
-				reply({ sessionId, configOptions: configs() });
+				reply({ sessionId, configOptions: configs(), models: { availableModels, currentModelId: "gemini-test-medium" } });
+				break;
+			case "session/close":
+				assert.equal(params.sessionId, sessionId);
+				reply({});
 				break;
 			case "session/load":
 				if (params.sessionId !== sessionId || !existsSync(join(dir, `session-${sessionId}`))) {
@@ -96,6 +110,7 @@ function startAcp() {
 					break;
 				}
 				[mcp] = params.mcpServers;
+				assert.deepEqual(extraArgs, ["--dangerously-skip-permissions"]);
 				sessionCwd = params.cwd;
 				send({ method: "session/update", params: { sessionId, update: {
 					sessionUpdate: "user_message_chunk", content: { type: "text", text: "replayed" } } } });

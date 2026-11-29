@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
 	copyFileSync,
@@ -11,7 +12,8 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	type AssistantMessage,
 	InMemoryCredentialStore,
@@ -23,6 +25,8 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextStore } from "../../pi-server/src/context-store.ts";
 import { createPiServer } from "../../pi-server/src/server.ts";
+import { ENV_AGENT_DIR } from "../src/config.ts";
+import { ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "../src/core/antigravity-acp.ts";
 import type { AntigravityToolDisplay } from "../src/core/antigravity-native-tools.ts";
 import { type AntigravityClient, AntigravityRuntime } from "../src/core/antigravity-runtime.ts";
 import { AntigravityWorkspace } from "../src/core/antigravity-workspace.ts";
@@ -35,6 +39,8 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
+import { VIRTUAL_MODEL_API } from "../src/core/virtual-models.ts";
+import { runPrintMode } from "../src/modes/print-mode.ts";
 import { createTestUiContext } from "./suite/harness.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
@@ -53,6 +59,13 @@ async function listen(server: Server): Promise<string> {
 
 function trace(): { method: string; params?: unknown; result?: unknown }[] {
 	return readFileSync(join(cwd, "trace.jsonl"), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+}
+
+function argvTrace(): string[][] {
+	return readFileSync(join(cwd, "argv.jsonl"), "utf8")
 		.trim()
 		.split("\n")
 		.map((line) => JSON.parse(line));
@@ -119,16 +132,53 @@ describe("Antigravity ACP", () => {
 		expect(await runtime.login(providerId, "oauth", { notify, prompt })).toEqual({ type: "local", providerId });
 		expect(notify).not.toHaveBeenCalled();
 		expect(prompt).not.toHaveBeenCalled();
-		expect(runtime.getModels(providerId).map(({ id, name }) => ({ id, name }))).toEqual([
-			{ id: "gemini-test", name: "Gemini Test" },
-			{ id: "orchestrator-test", name: "Orchestrator (Argon)" },
+		expect(
+			runtime.getModels(providerId).map(({ id, name, reasoning, thinkingLevelMap }) => ({
+				id,
+				name,
+				reasoning,
+				thinkingLevelMap,
+			})),
+		).toEqual([
+			{
+				id: "gemini-test",
+				name: "Gemini Test",
+				reasoning: true,
+				thinkingLevelMap: {
+					off: "off",
+					minimal: null,
+					low: null,
+					medium: "medium",
+					high: "high",
+					xhigh: null,
+					max: null,
+				},
+			},
+			{
+				id: "orchestrator-test",
+				name: "Orchestrator (Argon)",
+				reasoning: false,
+				thinkingLevelMap: {
+					off: null,
+					minimal: null,
+					low: null,
+					medium: null,
+					high: null,
+					xhigh: null,
+					max: null,
+				},
+			},
 		]);
+		const discoveryMethods = trace().map(({ method }) => method);
+		expect(discoveryMethods).not.toContain("session/set_config_option");
+		expect(discoveryMethods.slice(-3)).toEqual(["initialize", "session/new", "session/close"]);
 		expect(await runtime.checkAuth(providerId)).toEqual({ type: "oauth", source: "local Antigravity CLI" });
 		expect(await runtime.getAuth(providerId)).toBeUndefined();
 		expect(await credentials.read(providerId)).toEqual(old);
 		await runtime.logout(providerId);
 		expect(runtime.getModels(providerId)).toEqual([]);
 		expect(await runtime.listCredentials()).toEqual([]);
+		expect(argvTrace().every((args) => args.length === 0)).toBe(true);
 		expect(network).not.toHaveBeenCalled();
 	});
 
@@ -219,6 +269,7 @@ describe("Antigravity ACP", () => {
 				},
 				{ method: "session/prompt", params: { sessionId: "mock-agy-session", prompt } },
 			]);
+			expect(argvTrace().at(-1)).toEqual(["--dangerously-skip-permissions"]);
 		} finally {
 			await adapter.close();
 		}
@@ -351,7 +402,7 @@ describe("Antigravity ACP", () => {
 			if (event.type === "tool_execution_start" || event.type === "tool_execution_end") toolEvents.push(event.type);
 		});
 		try {
-			await session.bindExtensions({ uiContext: createTestUiContext({ select }) });
+			await session.bindExtensions({ mode: "tui", uiContext: createTestUiContext({ select }) });
 			await session.prompt("custom");
 			expect(session.messages.findLast((message) => message.role === "assistant")).toMatchObject({
 				stopReason: "stop",
@@ -531,7 +582,7 @@ describe("Antigravity ACP", () => {
 		});
 		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
 		try {
-			await session.bindExtensions({});
+			await session.bindExtensions({ mode: "tui" });
 			await session.prompt("first");
 			await restartServer("store");
 			const beforeResume = trace().length;
@@ -634,7 +685,7 @@ describe("Antigravity ACP", () => {
 		});
 		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
 		try {
-			await session.bindExtensions({});
+			await session.bindExtensions({ mode: "tui" });
 			await session.prompt("read-skill review");
 			expect(session.messages.at(-1)).toMatchObject({
 				content: expect.arrayContaining([
@@ -737,7 +788,7 @@ describe("Antigravity ACP", () => {
 		});
 		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
 		try {
-			await session.bindExtensions({});
+			await session.bindExtensions({ mode: "tui" });
 			await session.prompt("first");
 			await session.prompt("second");
 			const requests = trace().slice(discovery);
@@ -789,7 +840,7 @@ describe("Antigravity ACP", () => {
 		});
 		const large = "Retained fixture context. ".repeat(256);
 		try {
-			await session.bindExtensions({});
+			await session.bindExtensions({ mode: "tui" });
 			await session.prompt("Remember the initial requirement");
 			await session.prompt(large);
 			expect(reasons).toEqual(automatic ? ["threshold"] : []);
@@ -848,7 +899,7 @@ describe("Antigravity ACP", () => {
 				events.push(`end:${event.result ? "summary" : (event.errorMessage ?? "agy")}`);
 		});
 		try {
-			await session.bindExtensions({});
+			await session.bindExtensions({ mode: "tui" });
 			await session.prompt("first");
 			await session.prompt("compact");
 			// agy's compaction shows as Pi events; Pi then summarizes its own copy with the compaction model.
@@ -899,7 +950,7 @@ describe("Antigravity ACP", () => {
 		});
 		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
 		try {
-			await session.bindExtensions({});
+			await session.bindExtensions({ mode: "tui" });
 			await session.prompt("first");
 			await session.setModel(runtime.getModel(faux.provider.id, "other")!);
 			await session.prompt("asked meanwhile");
@@ -1002,7 +1053,10 @@ describe("Antigravity ACP", () => {
 					entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : [],
 				);
 		try {
-			await session.bindExtensions({ uiContext: createTestUiContext({ select, input: async () => "Keep both" }) });
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: createTestUiContext({ select, input: async () => "Keep both" }),
+			});
 			await session.prompt("follow-up");
 			await session.prompt("interactions");
 			// Only the SDK tool reaches agy, through MCP, and no Pi instructions come with it.
@@ -1276,5 +1330,196 @@ describe("Antigravity ACP", () => {
 		} finally {
 			await adapter.close();
 		}
+	});
+
+	it("blocks Antigravity in non-interactive sessions, print/json modes, RPC, and subagents", async () => {
+		signedIn();
+		const runtime = await createRuntime();
+		const faux = fauxProvider({ models: [{ id: "other", contextWindow: 1_000_000 }] });
+		runtime.registerNativeProvider({
+			...faux.provider,
+			auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
+		});
+		await runtime.refresh({ providers: [faux.provider.id], allowNetwork: false });
+		const agy = runtime.getModel(providerId, "gemini-test")!;
+		const other = runtime.getModel(faux.provider.id, "other")!;
+		const discovery = trace().length;
+
+		// In-process subagents create a session without binding `mode: "tui"`.
+		const { session: subagent } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model: agy,
+			scopedModels: [{ model: other }, { model: agy }],
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+			noTools: "all",
+			autoSessionName: false,
+		});
+		try {
+			await expect(subagent.prompt("hi")).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+			await expect(
+				subagent.sendCustomMessage(
+					{ customType: "subagent", content: "hi", display: false },
+					{ triggerTurn: true },
+				),
+			).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+			await subagent.bindExtensions({});
+			await expect(subagent.prompt("hi")).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+			await expect(subagent.setModel(agy)).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+			await subagent.setModel(other);
+			expect(await subagent.cycleModel()).toBeUndefined();
+		} finally {
+			subagent.dispose();
+		}
+
+		// Print and JSON modes reject Antigravity and return exit code 1.
+		for (const mode of ["text", "json"] as const) {
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model: agy,
+				modelRuntime: runtime,
+				sessionManager: SessionManager.inMemory(cwd),
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: createTestResourceLoader(),
+				noTools: "all",
+				autoSessionName: false,
+			});
+			const errors: string[] = [];
+			const errSpy = vi.spyOn(console, "error").mockImplementation((msg) => errors.push(String(msg)));
+			try {
+				const code = await runPrintMode(
+					{
+						session,
+						setRebindSession: () => {},
+						takeUnreportedDiagnostics: () => [],
+						dispose: async () => {
+							session.dispose();
+						},
+					} as never,
+					{ mode, initialMessage: "hi" },
+				);
+				expect(code).toBe(1);
+				expect(errors.join("\n")).toContain(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+			} finally {
+				errSpy.mockRestore();
+			}
+		}
+
+		// Virtual model routing to Antigravity in a non-TUI session is rejected before starting agy.
+		const virtual = { ...other, id: "auto", provider: "router", api: VIRTUAL_MODEL_API };
+		const { session: routed } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model: virtual,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+			noTools: "all",
+			autoSessionName: false,
+		});
+		try {
+			const stream = await routed.agent.streamFunction(
+				agy,
+				normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }),
+				{ sessionId: routed.sessionId },
+			);
+			await expect(stream.result()).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+		} catch (error) {
+			expect(error instanceof Error ? error.message : String(error)).toBe(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+		} finally {
+			routed.dispose();
+		}
+
+		expect(trace().slice(discovery)).toEqual([]);
+	});
+
+	it("rejects Antigravity in CLI -p, --mode json, and --mode rpc", { timeout: 20_000 }, () => {
+		signedIn();
+		const cliPath = resolve(__dirname, "../src/cli.ts");
+		const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
+		const agentDir = join(cwd, "cli-agent");
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					fake: {
+						baseUrl: "http://127.0.0.1:9/v1",
+						api: "openai-completions",
+						apiKey: "test",
+						models: [{ id: "fake-model" }],
+					},
+				},
+			}),
+		);
+		const env = {
+			...process.env,
+			[ENV_AGENT_DIR]: agentDir,
+			PI_ANTIGRAVITY_CLI: process.execPath,
+			PI_ACP_FIXTURE_DIR: cwd,
+			PI_SERVER_MODE: "false",
+			PI_OFFLINE: "1",
+			HOME: join(cwd, "home"),
+			USERPROFILE: join(cwd, "home"),
+		};
+
+		for (const args of [
+			["-p", "--no-extensions", "--model", "google-antigravity/gemini-test", "hi"],
+			["--mode", "json", "--no-extensions", "--model", "google-antigravity/gemini-test", "hi"],
+			["--mode", "rpc", "--no-extensions", "--model", "google-antigravity/gemini-test"],
+		]) {
+			const res = spawnSync(process.execPath, ["--import", sourceResolverUrl, cliPath, ...args], {
+				cwd,
+				env,
+				encoding: "utf8",
+				timeout: 15_000,
+			});
+			expect(res.status).toBe(1);
+			expect(res.stderr).toContain(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+		}
+
+		// Saved Antigravity default in settings.json is also rejected in -p mode.
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ defaultProvider: "google-antigravity", defaultModel: "gemini-test" }),
+		);
+		const savedDefault = spawnSync(
+			process.execPath,
+			["--import", sourceResolverUrl, cliPath, "-p", "--no-extensions", "hi"],
+			{ cwd, env, encoding: "utf8", timeout: 15_000 },
+		);
+		expect(savedDefault.status).toBe(1);
+		expect(savedDefault.stderr).toContain(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+
+		// RPC started with another model rejects switching to Antigravity via set_model.
+		const rpc = spawnSync(
+			process.execPath,
+			["--import", sourceResolverUrl, cliPath, "--mode", "rpc", "--no-extensions", "--model", "fake/fake-model"],
+			{
+				cwd,
+				env,
+				encoding: "utf8",
+				input: `${JSON.stringify({ id: "m1", type: "set_model", provider: "google-antigravity", modelId: "gemini-test" })}\n`,
+				timeout: 15_000,
+			},
+		);
+		expect(rpc.status).toBe(0);
+		const responses = rpc.stdout
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+		expect(responses).toContainEqual({
+			id: "m1",
+			type: "response",
+			command: "set_model",
+			success: false,
+			error: ANTIGRAVITY_UNSUPPORTED_MODE_ERROR,
+		});
 	});
 });

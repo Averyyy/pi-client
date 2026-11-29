@@ -9,7 +9,9 @@
 ### Changed
 
 - The default model for `cloudflare-workers-ai` and `cloudflare-ai-gateway` is now `@cf/zai-org/glm-5.3`, because Cloudflare deprecated Workers AI Kimi K2.6 and K2.7 Code
-- New Antigravity conversations start in `auto` permission mode.
+- New Antigravity conversations launch `agy acp --dangerously-skip-permissions` and start in `auto` mode.
+- Read Antigravity model thinking levels directly from the `session/new` response and close the temporary discovery session with `session/close`.
+- Reject Antigravity models in print (`-p`), JSON, RPC, and subagent sessions.
 
 ### Added
 

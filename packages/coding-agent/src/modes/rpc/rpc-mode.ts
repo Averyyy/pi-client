@@ -13,6 +13,7 @@
 
 import * as crypto from "node:crypto";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { ANTIGRAVITY_PROVIDER, ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "../../core/antigravity-acp.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -489,6 +490,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "set_model": {
+				if (command.provider === ANTIGRAVITY_PROVIDER) {
+					return error(id, "set_model", ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+				}
 				const models = session.modelRuntime.getAvailableSnapshot();
 				const model = models.find((m) => m.provider === command.provider && m.id === command.modelId);
 				if (!model) {

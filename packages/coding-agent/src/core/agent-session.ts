@@ -73,7 +73,7 @@ import { processImage } from "../utils/image-process.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
-import { ANTIGRAVITY_PROVIDER } from "./antigravity-acp.ts";
+import { ANTIGRAVITY_PROVIDER, ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "./antigravity-acp.ts";
 import { aliasAntigravitySkills } from "./antigravity-instructions.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
 import { type AcpCompactionUpdate, ANTIGRAVITY_SESSION_ONLY } from "./antigravity-runtime.ts";
@@ -2601,6 +2601,7 @@ export class AgentSession {
 		if (this._isAborting) {
 			return undefined;
 		}
+		this._assertModelSupportedInMode(this.model);
 		const lastAssistant = this._findLastAssistantMessage();
 		if (lastAssistant) {
 			const prePromptAbortController = new AbortController();
@@ -2632,6 +2633,7 @@ export class AgentSession {
 
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
 		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, this._baseSystemPromptOptions);
+		this._assertModelSupportedInMode(this.model);
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 		// which updates the live loadout instead. An explicit edit wins; otherwise the live
 		// loadout is authoritative, so a setActiveTools() call is not undone here.
@@ -2888,6 +2890,7 @@ export class AgentSession {
 		if (!this.model) {
 			throw new Error(formatNoModelSelectedMessage());
 		}
+		this._assertModelSupportedInMode(this.model);
 
 		const hasConfiguredAuth =
 			this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
@@ -3259,6 +3262,16 @@ export class AgentSession {
 		return this._resourceLoader;
 	}
 
+	get extensionMode(): ExtensionMode {
+		return this._extensionMode;
+	}
+
+	private _assertModelSupportedInMode(model: Model<any> | undefined): void {
+		if (model?.provider === ANTIGRAVITY_PROVIDER && this._extensionMode !== "tui") {
+			throw new Error(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+		}
+	}
+
 	private _startQueuedAgentRunAfterAbort(): void {
 		if (this._isAgentRunActive || this._isAborting || !this.agent.hasQueuedMessages()) {
 			return;
@@ -3386,6 +3399,7 @@ export class AgentSession {
 	 * @throws Error if no auth is configured for the model
 	 */
 	async setModel(model: Model<any>, options: ModelMutationOptions = {}): Promise<void> {
+		this._assertModelSupportedInMode(model);
 		const hasAuth = isPiServerMode()
 			? this._modelRuntime.hasConfiguredAuth(model.provider)
 			: await this._modelRuntime.checkAuth(model.provider);
@@ -3449,7 +3463,10 @@ export class AgentSession {
 		direction: "forward" | "backward",
 		options: ModelMutationOptions,
 	): Promise<ModelCycleResult | undefined> {
-		const scopedModels = getAvailableScopedModels(this._scopedModels, this._modelRuntime.getAvailableSnapshot());
+		const scopedModels = getAvailableScopedModels(
+			this._scopedModels,
+			this._modelRuntime.getAvailableSnapshot(),
+		).filter((sm) => this._extensionMode === "tui" || sm.model.provider !== ANTIGRAVITY_PROVIDER);
 
 		const currentModel = this.model;
 		const currentIndex = scopedModels.findIndex((sm) => modelsAreEqual(sm.model, currentModel));
@@ -3482,7 +3499,9 @@ export class AgentSession {
 		direction: "forward" | "backward",
 		options: ModelMutationOptions,
 	): Promise<ModelCycleResult | undefined> {
-		const availableModels = this._modelRuntime.getAvailableSnapshot();
+		const availableModels = this._modelRuntime
+			.getAvailableSnapshot()
+			.filter((m) => this._extensionMode === "tui" || m.provider !== ANTIGRAVITY_PROVIDER);
 		const currentModel = this.model;
 		const currentIndex = availableModels.findIndex((m) => modelsAreEqual(m, currentModel));
 		const nextIndex = getNextCycleIndex(currentIndex, availableModels.length, direction);

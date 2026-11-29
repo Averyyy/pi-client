@@ -6,7 +6,7 @@ import { clampThinkingLevel, type Message, type Model, streamSimple } from "@ear
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, markRuntimeStreamFunction, oneOffRequest, type SessionStreamOptions } from "./agent-session.ts";
-import { ANTIGRAVITY_PROVIDER } from "./antigravity-acp.ts";
+import { ANTIGRAVITY_PROVIDER, ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "./antigravity-acp.ts";
 import { readAntigravityInstructions } from "./antigravity-instructions.ts";
 import { answerAntigravityQuestion } from "./antigravity-interactions.ts";
 import { type AntigravityClient, AntigravityRuntime } from "./antigravity-runtime.ts";
@@ -461,6 +461,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const session = agentSession;
 				if (!session || options?.sessionId !== session.sessionId || oneOff) {
 					return modelRuntime.streamSimple(model, context, requestOptions);
+				}
+				if (session.extensionMode !== "tui") {
+					throw new Error(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
 				}
 				cacheWarmer.cancel();
 				const runner = extensionRunnerRef.current;
