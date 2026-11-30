@@ -25,7 +25,7 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextStore } from "../../pi-server/src/context-store.ts";
 import { createPiServer } from "../../pi-server/src/server.ts";
-import { ENV_AGENT_DIR } from "../src/config.ts";
+import { ENV_AGENT_DIR, VERSION } from "../src/config.ts";
 import { ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "../src/core/antigravity-acp.ts";
 import type { AntigravityToolDisplay } from "../src/core/antigravity-native-tools.ts";
 import { type AntigravityClient, AntigravityRuntime } from "../src/core/antigravity-runtime.ts";
@@ -254,7 +254,7 @@ describe("Antigravity ACP", () => {
 					method: "initialize",
 					params: {
 						protocolVersion: 1,
-						clientInfo: { name: "avery-ui", title: "avery-ui" },
+						clientInfo: { name: "avery-ui", title: "avery-ui", version: VERSION },
 						clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 					},
 				},
@@ -380,7 +380,10 @@ describe("Antigravity ACP", () => {
 			model,
 			modelRuntime: runtime,
 			sessionManager,
-			settingsManager: SettingsManager.inMemory({ compaction: { keepRecentTokens: 1 } }),
+			settingsManager: SettingsManager.inMemory({
+				compaction: { keepRecentTokens: 1 },
+				antigravity: { tools: ["lookup"] },
+			}),
 			resourceLoader: createTestResourceLoader({ extensionsResult }),
 			noTools: "builtin",
 			autoSessionName: false,
@@ -450,10 +453,11 @@ describe("Antigravity ACP", () => {
 				{ sessionId: "mock-agy-session", prompt: [{ type: "text", text: largePrompt }] },
 				{ sessionId: "mock-agy-session", prompt: [{ type: "text", text: "follow-up" }] },
 			]);
-			expect(acpRequests.find((entry) => entry.method === "mock/tools/list")?.result).toMatchObject({
+			expect(acpRequests.find((entry) => entry.method === "mock/tools/list")?.result).toEqual({
 				tools: [
 					{
 						name: "lookup",
+						description: "Find an answer",
 						inputSchema: { type: "object", required: ["key"], properties: { key: { type: "string" } } },
 					},
 				],
@@ -1015,7 +1019,7 @@ describe("Antigravity ACP", () => {
 			model,
 			modelRuntime: runtime,
 			sessionManager: manager,
-			settingsManager: SettingsManager.inMemory(),
+			settingsManager: SettingsManager.inMemory({ antigravity: { tools: ["lookup"] } }),
 			autoSessionName: false,
 			noTools: "builtin",
 			resourceLoader: { ...createTestResourceLoader({ extensionsResult }), getEventBus: () => events },
@@ -1163,6 +1167,140 @@ describe("Antigravity ACP", () => {
 			session.dispose();
 			await Promise.all(close.mock.results.map(({ value }) => value));
 		}
+	});
+
+	it("keeps extension tools out of agy by default and exposes only allowlisted non-builtin tools", async () => {
+		signedIn();
+		const runtime = await createRuntime();
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		const tool = (name: string) => ({
+			name,
+			label: name,
+			description: `Run ${name}`,
+			parameters: Type.Object({ key: Type.String() }),
+			execute: async (_id: string, { key }: { key: string }) => ({
+				content: [{ type: "text" as const, text: `${name}:${key}` }],
+				details: {},
+			}),
+		});
+		const settingsManager = SettingsManager.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager,
+			resourceLoader: createTestResourceLoader(),
+			autoSessionName: false,
+			customTools: [tool("lookup"), tool("other_tool")],
+		});
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			const beforeDefault = trace().length;
+			await session.prompt("hello");
+			expect(trace().slice(beforeDefault)).toContainEqual(
+				expect.objectContaining({
+					method: "session/new",
+					params: { cwd, mcpServers: [] },
+				}),
+			);
+
+			// Allowlisting supports exact names and `*` wildcards while keeping built-in tools out of MCP.
+			settingsManager.setAntigravityTools(["look*", "read"]);
+			const beforeAllowed = trace().length;
+			await session.prompt("custom");
+			const allowedTrace = trace().slice(beforeAllowed);
+			expect(allowedTrace).toContainEqual(
+				expect.objectContaining({
+					method: "session/load",
+					params: expect.objectContaining({
+						sessionId: "mock-agy-session",
+						cwd,
+						mcpServers: [expect.objectContaining({ name: "avery-ui" })],
+					}),
+				}),
+			);
+			expect(allowedTrace.find((entry) => entry.method === "mock/tools/list")?.result).toEqual({
+				tools: [
+					{
+						name: "lookup",
+						description: "Run lookup",
+						inputSchema: { type: "object", required: ["key"], properties: { key: { type: "string" } } },
+					},
+				],
+			});
+		} finally {
+			session.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it("rejects concurrent Antigravity turns across sessions on PiServer and allows sequential turns", async () => {
+		signedIn();
+		vi.stubEnv("PI_SERVER_MODE", "true");
+		vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+		vi.stubEnv(
+			"PI_SERVER_URL",
+			await listen(
+				createPiServer({
+					sessionStoreDir: serverStore("server"),
+					accountStoreDir: join(cwd, "accounts"),
+					authToken: "fixture",
+				}),
+			),
+		);
+		const models = await createRuntime();
+		const model = models.getModel(providerId, "gemini-test")!;
+		const context = (content: string) => normalizeContext({ messages: [{ role: "user", content, timestamp: 1 }] });
+		const controller = new AbortController();
+		const first = await streamPiServerAntigravity(
+			model,
+			context("cancel"),
+			{ sessionId: "session-a", antigravityCwd: cwd, signal: controller.signal },
+			{},
+		);
+		await vi.waitFor(() =>
+			expect(trace().at(-1)).toMatchObject({
+				method: "session/prompt",
+				params: { prompt: [{ type: "text", text: "cancel" }] },
+			}),
+		);
+		const concurrent = await streamPiServerAntigravity(
+			model,
+			context("second"),
+			{ sessionId: "session-b", antigravityCwd: cwd },
+			{},
+		);
+		expect(await concurrent.result()).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining("Another Antigravity turn is already running on PiServer"),
+		});
+		controller.abort();
+		expect(await first.result()).toMatchObject({ stopReason: "aborted" });
+
+		// Once no turn is active, sequential turns across sessions both succeed.
+		const nextB = await streamPiServerAntigravity(
+			model,
+			context("sequential-b"),
+			{ sessionId: "session-b", antigravityCwd: cwd },
+			{},
+		);
+		expect(await nextB.result()).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "thinking" }, { type: "text", text: "gemini-test: sequential-b" }],
+		});
+		const nextA = await streamPiServerAntigravity(
+			model,
+			context("sequential-a"),
+			{ sessionId: "session-a", antigravityCwd: cwd },
+			{},
+		);
+		expect(await nextA.result()).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "thinking" }, { type: "text", text: "gemini-test: sequential-a" }],
+		});
 	});
 
 	it.each(["Pi", "PiServer"])("serves agy file and terminal requests in the %s client workspace", async (host) => {

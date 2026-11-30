@@ -51,7 +51,7 @@ Install `agy` on the PiServer host and sign in as the OS user running PiServer. 
 
 Each `agy` session works in the client's directory when that path exists on the PiServer host, and otherwise in `~/.avery-ui/antigravity-workspace` on the server. File reads, writes, and terminal commands from `agy` run in the client's workspace. After each completed turn PiServer saves the `agy` session ID next to the session store and resumes that session after a restart or idle release. Before it starts `agy`, PiServer writes the client's global `AGENTS.md` as `~/.gemini/config/rules/avery-ui-agents.md` and the client's skill declarations into `~/.gemini/antigravity-cli/skills/` in the home directory of the OS user running PiServer. That user's `~/.avery-ui/antigravity-skills.json` tracks the generated declarations.
 
-In Pi Client, `/login google-antigravity` checks the existing CLI sign-in and reloads the catalog. Use `/model` to select a model. Each turn sends `agy` only the user's new input; the client handles extension tool calls, file and terminal requests, and approval prompts in the client session.
+In Pi Client, `/login google-antigravity` checks the existing CLI sign-in and reloads the catalog. Use `/model` to select a model. Each turn sends `agy` only the user's new input; the client handles allowlisted extension tool calls, file and terminal requests, and approval prompts in the client session. PiServer runs at most one active Antigravity turn at a time across sessions and rejects overlapping turns with HTTP 409.
 
 ## Public Model Catalogs
 

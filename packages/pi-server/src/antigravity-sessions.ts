@@ -41,13 +41,17 @@ export class AntigravitySessions {
 	}
 
 	begin(sessionId: string, cwd: string) {
-		const previous = this.sessions.get(sessionId);
-		if (previous && !previous.idleTimer) {
-			throw new PiServerError(
-				"An Antigravity turn is already running for this session",
-				PiServerErrorCode.RUN_IN_PROGRESS,
-			);
+		for (const [activeSessionId, activeState] of this.sessions) {
+			if (!activeState.idleTimer) {
+				throw new PiServerError(
+					activeSessionId === sessionId
+						? "An Antigravity turn is already running for this session"
+						: "Another Antigravity turn is already running on PiServer",
+					PiServerErrorCode.RUN_IN_PROGRESS,
+				);
+			}
 		}
+		const previous = this.sessions.get(sessionId);
 		const state = previous ?? { runtime: new AntigravityRuntime(cwd, "PiServer", this.read(sessionId)) };
 		clearTimeout(state.idleTimer);
 		state.idleTimer = undefined;

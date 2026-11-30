@@ -22,7 +22,6 @@ export async function openAntigravityTools(
 		name: tool.name,
 		description: tool.description,
 		inputSchema: tool.parameters,
-		_meta: { "antigravity/alwaysLoad": true },
 	}));
 	const server = createServer(async (request, response) => {
 		if (request.url !== path || request.headers.origin !== undefined) {
@@ -75,7 +74,7 @@ export async function openAntigravityTools(
 async function dispatch(
 	method: string,
 	params: unknown,
-	tools: { name: string; description: string; inputSchema: Tool["parameters"]; _meta: object }[],
+	tools: { name: string; description: string; inputSchema: Tool["parameters"] }[],
 	execute: AntigravityToolExecutor | undefined,
 ): Promise<unknown> {
 	switch (method) {

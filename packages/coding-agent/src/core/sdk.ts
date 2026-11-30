@@ -468,15 +468,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				cacheWarmer.cancel();
 				const runner = extensionRunnerRef.current;
 				const ui = runner?.hasUI() ? runner.getUIContext() : undefined;
+				const antigravityTools = settingsManager.getAntigravityTools();
+				const allowAntigravityTool =
+					antigravityTools.length > 0 ? createToolNameMatcher(antigravityTools) : undefined;
 				const client: AntigravityClient = {
 					executeTool: (call, assistant, signal) => session.executeAntigravityTool(call, assistant, signal),
 					showToolCall: (display) => session.showAntigravityToolCall(display),
 					showCompaction: (update) => session.showAntigravityCompaction(update),
-					// Extensions and SDK callers add tools; agy keeps its own instead of Pi's built-in ones.
-					toolNames: session
-						.getAllTools()
-						.filter((tool) => tool.sourceInfo.source !== "builtin")
-						.map((tool) => tool.name),
+					// Expose only explicitly allowlisted extension/SDK tools; agy keeps its own instead of Pi's built-in ones.
+					toolNames: allowAntigravityTool
+						? session
+								.getAllTools()
+								.filter((tool) => tool.sourceInfo.source !== "builtin" && allowAntigravityTool(tool.name))
+								.map((tool) => tool.name)
+						: [],
 					answerQuestion: ui
 						? (request, signal) =>
 								answerAntigravityQuestion(

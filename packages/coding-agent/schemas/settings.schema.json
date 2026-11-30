@@ -653,6 +653,18 @@
         }
       }
     },
+    "antigravity": {
+      "type": "object",
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Extension or SDK tool names or wildcard patterns (using *) exposed to Antigravity over MCP. Empty by default."
+        }
+      }
+    },
     "sessionDir": {
       "type": "string",
       "description": "Custom session storage directory, in the same format as the --session-dir CLI flag."

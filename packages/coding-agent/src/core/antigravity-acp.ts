@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { type JsonRpcRequest, McpError, parseJsonRpcMessage } from "@earendil-works/pi-mcp";
+import { VERSION } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { killProcessTree } from "../utils/shell.ts";
 
@@ -122,7 +123,7 @@ export class AntigravityAcp {
 			"initialize",
 			{
 				protocolVersion: ACP_PROTOCOL_VERSION,
-				clientInfo: { name: ANTIGRAVITY_CLIENT_NAME, title: ANTIGRAVITY_CLIENT_NAME },
+				clientInfo: { name: ANTIGRAVITY_CLIENT_NAME, title: ANTIGRAVITY_CLIENT_NAME, version: VERSION },
 				clientCapabilities: {
 					fs: { readTextFile: features.workspace, writeTextFile: features.workspace },
 					terminal: features.workspace,

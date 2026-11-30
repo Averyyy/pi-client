@@ -27,6 +27,7 @@ import type {
 } from "./settings-schema.ts";
 
 export type {
+	AntigravitySettings,
 	BranchSummarySettings,
 	CacheWarmingMode,
 	CodemodeMode,
@@ -1369,6 +1370,21 @@ export class SettingsManager {
 		const tools = this.settings.defaultTools;
 		if (tools === undefined) return undefined;
 		return resolveDefaultTools(Array.isArray(tools) ? tools.filter((tool) => typeof tool === "string") : []);
+	}
+
+	/** Extension or SDK tool names or `*` patterns allowed for Antigravity MCP exposure. Empty by default. */
+	getAntigravityTools(): string[] {
+		const tools = this.settings.antigravity?.tools;
+		return Array.isArray(tools) ? tools.filter((tool): tool is string => typeof tool === "string") : [];
+	}
+
+	setAntigravityTools(tools: string[] | undefined): void {
+		if (!this.globalSettings.antigravity) {
+			this.globalSettings.antigravity = {};
+		}
+		this.globalSettings.antigravity.tools = tools ? [...tools] : undefined;
+		this.markModified("antigravity", "tools");
+		this.save();
 	}
 
 	setEnabledModels(patterns: string[] | undefined): void {

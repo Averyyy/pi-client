@@ -212,8 +212,10 @@ describe("generated configuration schemas", () => {
 				httpIdleTimeoutMs: 0,
 				websocketConnectTimeoutMs: "disabled",
 				codemode: { inlineBudget: 0 },
+				antigravity: { tools: ["ssh_*"] },
 			}),
 		).toBe(true);
+		expect(validator.Check({ antigravity: { tools: "ssh_*" } })).toBe(false);
 	});
 
 	it("describes legacy settings migrations accurately", () => {
