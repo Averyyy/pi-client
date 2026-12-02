@@ -6,7 +6,7 @@ import { clampThinkingLevel, type Message, type Model, streamSimple } from "@ear
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, markRuntimeStreamFunction, oneOffRequest, type SessionStreamOptions } from "./agent-session.ts";
-import { ANTIGRAVITY_PROVIDER, ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "./antigravity-acp.ts";
+import { ANTIGRAVITY_PROVIDER } from "./antigravity-acp.ts";
 import { readAntigravityInstructions } from "./antigravity-instructions.ts";
 import { answerAntigravityQuestion } from "./antigravity-interactions.ts";
 import { type AntigravityClient, AntigravityRuntime } from "./antigravity-runtime.ts";
@@ -462,26 +462,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!session || options?.sessionId !== session.sessionId || oneOff) {
 					return modelRuntime.streamSimple(model, context, requestOptions);
 				}
-				if (session.extensionMode !== "tui") {
-					throw new Error(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
-				}
 				cacheWarmer.cancel();
 				const runner = extensionRunnerRef.current;
 				const ui = runner?.hasUI() ? runner.getUIContext() : undefined;
 				const antigravityTools = settingsManager.getAntigravityTools();
 				const allowAntigravityTool =
-					antigravityTools.length > 0 ? createToolNameMatcher(antigravityTools) : undefined;
+					antigravityTools !== undefined ? createToolNameMatcher(antigravityTools) : undefined;
+				// Expose non-builtin extension/SDK tools (filtered by antigravity.tools when configured);
+				// agy keeps its own native file/terminal tools instead of Pi's built-in ones.
+				const toolNames = session
+					.getAllTools()
+					.filter(
+						(tool) =>
+							tool.sourceInfo.source !== "builtin" &&
+							(allowAntigravityTool === undefined || allowAntigravityTool(tool.name)),
+					)
+					.map((tool) => tool.name);
 				const client: AntigravityClient = {
 					executeTool: (call, assistant, signal) => session.executeAntigravityTool(call, assistant, signal),
 					showToolCall: (display) => session.showAntigravityToolCall(display),
 					showCompaction: (update) => session.showAntigravityCompaction(update),
-					// Expose only explicitly allowlisted extension/SDK tools; agy keeps its own instead of Pi's built-in ones.
-					toolNames: allowAntigravityTool
-						? session
-								.getAllTools()
-								.filter((tool) => tool.sourceInfo.source !== "builtin" && allowAntigravityTool(tool.name))
-								.map((tool) => tool.name)
-						: [],
+					toolNames,
 					answerQuestion: ui
 						? (request, signal) =>
 								answerAntigravityQuestion(
@@ -490,11 +491,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									signal,
 								)
 						: undefined,
-					requestPermission: (title, choices, signal) =>
-						extensionRunnerRef.current?.getUIContext().select(title, choices, { signal }) ??
-						Promise.resolve(undefined),
+					requestPermission: ui ? (title, choices, signal) => ui.select(title, choices, { signal }) : undefined,
 					workspace: (request, signal) => antigravityWorkspace.handle(request, signal),
 					instructions: readAntigravityInstructions(session.resourceLoader, agentDir),
+					promptExtension: session.getAntigravityPromptExtension(toolNames),
 				};
 				return antigravity
 					? antigravity.stream(model, context, requestOptions, client)

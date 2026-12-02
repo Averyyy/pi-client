@@ -151,7 +151,13 @@ interface StreamRequestBody {
 	 * A turn of the Pi session's agy conversation, with the client's UI, workspace, Pi tools, and the
 	 * instructions PiServer writes as agy's native files on this host.
 	 */
-	antigravity?: { questions: boolean; cwd?: string; tools?: string[]; instructions?: AntigravityInstructions };
+	antigravity?: {
+		questions: boolean;
+		cwd?: string;
+		tools?: string[];
+		instructions?: AntigravityInstructions;
+		promptExtension?: string;
+	};
 }
 
 interface SessionSyncBody {
@@ -1691,6 +1697,7 @@ async function handleStream(
 				},
 				toolNames: agy.tools ?? [],
 				instructions: agy.instructions,
+				promptExtension: typeof agy.promptExtension === "string" ? agy.promptExtension : undefined,
 			};
 			agyStream = runtime.stream(
 				resolvedModel,

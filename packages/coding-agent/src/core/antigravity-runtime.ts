@@ -31,6 +31,7 @@ import {
 	ANTIGRAVITY_PROVIDER,
 	AntigravityAcp,
 	acpChoices,
+	getAntigravityOsUser,
 	isAntigravityAuthRequired,
 } from "./antigravity-acp.ts";
 import {
@@ -80,7 +81,7 @@ export type AcpCompactionUpdate =
 	| { sessionUpdate: "compaction_update"; compactionId: string; status: string; error?: string | null }
 	| { sessionUpdate: "compaction_summary_chunk"; compactionId: string };
 
-/** What the interactive Pi session offers agy. Without one, agy does not run. */
+/** What the Pi session offers agy. Without one, agy does not run. */
 export interface AntigravityClient {
 	executeTool?: (
 		call: Parameters<AntigravityToolExecutor>[0],
@@ -99,6 +100,8 @@ export interface AntigravityClient {
 	toolNames?: readonly string[];
 	/** Pi's global AGENTS.md and skills, written as agy's global rule and skill files before agy starts. */
 	instructions?: AntigravityInstructions;
+	/** Supported prompt extension appended via ACP `_meta.antigravity.systemPrompt.append`. */
+	promptExtension?: string;
 }
 
 /** What a host stores to resume a conversation in a new agy process. */
@@ -106,12 +109,16 @@ export interface AntigravitySavedConversation {
 	sessionId: string;
 	/** Digest of the agy reply that ends the session; a branch without that reply starts a new session. */
 	reply: string;
+	/** Digest of the prompt extension active when the session was created, if any. */
+	promptExtension?: string;
 }
 
 interface Conversation {
 	sessionId: string;
 	configOptions: AcpConfigOption[];
 	toolDefinitions: string;
+	promptExtension: string | undefined;
+	promptExtensionHash: string | undefined;
 	/** Digest of agy's latest reply in this session; undefined before its first completed turn. */
 	reply: string | undefined;
 	supportsImages: boolean;
@@ -130,13 +137,13 @@ interface ActiveTurn {
 	update(update: AcpUpdate): void;
 }
 
-/** Why agy refuses requests that do not come from the person driving a Pi session. */
-export const ANTIGRAVITY_SESSION_ONLY = `Antigravity requires an interactive user turn in ${ANTIGRAVITY_CLIENT_NAME}. Choose another model for summaries and extension requests, for example with the compaction.model setting.`;
+/** Why agy refuses standalone requests outside a Pi session turn. */
+export const ANTIGRAVITY_SESSION_ONLY = `Antigravity requires an active ${ANTIGRAVITY_CLIENT_NAME} session turn. Choose another model for summaries and standalone requests, for example with the compaction.model setting.`;
 
 /**
- * A Pi session's live Antigravity conversation. agy owns its instructions, context, and tools;
- * Pi sends only what the user enters each turn and records agy's replies and tool calls. The
- * user's global AGENTS.md and Pi skills reach agy only as its own native rule and skill files.
+ * A Pi session's live Antigravity conversation. agy owns its instructions, context, and native
+ * tools; Pi sends new turns, supported prompt extensions, and handoff context on session start or
+ * model switches, while global AGENTS.md and Pi skills reach agy as its own native files.
  */
 export class AntigravityRuntime {
 	private readonly cwd: string;
@@ -198,7 +205,13 @@ export class AntigravityRuntime {
 				if (reason === "max_turn_requests") throw new Error("Antigravity reached its turn request limit");
 				if (this.conversation) {
 					this.conversation.reply = digestReply(output);
-					this.saved = { sessionId: this.conversation.sessionId, reply: this.conversation.reply };
+					this.saved = {
+						sessionId: this.conversation.sessionId,
+						reply: this.conversation.reply,
+						...(this.conversation.promptExtensionHash
+							? { promptExtension: this.conversation.promptExtensionHash }
+							: {}),
+					};
 				}
 				output.stopReason = reason === "max_tokens" ? "length" : "stop";
 				output.rawStopReason = reason;
@@ -207,8 +220,9 @@ export class AntigravityRuntime {
 				await this.close();
 				emit.end();
 				output.stopReason = signal?.aborted ? "aborted" : "error";
+				const osUser = getAntigravityOsUser();
 				output.errorMessage = isAntigravityAuthRequired(error)
-					? `Sign in to agy on the machine running ${this.host}.`
+					? `Sign in to agy${osUser ? ` as ${osUser}` : ""} on the machine running ${this.host}.`
 					: error instanceof Error
 						? error.message
 						: String(error);
@@ -248,22 +262,27 @@ export class AntigravityRuntime {
 			(tool) => exposed.has(tool.name) && tool.name !== "todo" && tool.name !== "ask_user_question",
 		);
 		const toolDefinitions = JSON.stringify(tools);
+		const promptExtension = client.promptExtension?.trim() || undefined;
 		const history = context.messages.filter((message) => message.role !== "system");
-		const prompt = promptBlocks(history);
-		if (prompt.length === 0) throw new Error("Antigravity needs a new user message to start a turn");
-		const lastReply = history.findLast(
-			(message): message is AssistantMessage =>
-				message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER,
+		if (trailingUserBlocks(history).length === 0) {
+			throw new Error("Antigravity needs a new user message to start a turn");
+		}
+		const lastAgyReplyIndex = history.findLastIndex(
+			(message) => message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER,
 		);
+		const lastReply = lastAgyReplyIndex >= 0 ? (history[lastAgyReplyIndex] as AssistantMessage) : undefined;
 		const reply = lastReply && digestReply(lastReply);
 		const previous = this.conversation;
-		const conversation =
-			previous &&
+		const reuse =
+			previous !== undefined &&
 			previous.reply !== undefined &&
 			previous.reply === reply &&
-			previous.toolDefinitions === toolDefinitions
-				? previous
-				: await this.open(tools, toolDefinitions, reply, client, setupSignal);
+			previous.toolDefinitions === toolDefinitions &&
+			previous.promptExtension === promptExtension;
+		const { conversation, continuing } = reuse
+			? { conversation: previous, continuing: true }
+			: await this.open(tools, toolDefinitions, promptExtension, reply, client, setupSignal);
+		const prompt = promptBlocks(history, lastAgyReplyIndex, continuing);
 		const acp = this.acp!;
 		await selectModel(acp, conversation, model.id, options?.reasoning, setupSignal);
 		if (prompt.some((part) => part.type === "image") && !conversation.supportsImages) {
@@ -336,10 +355,11 @@ export class AntigravityRuntime {
 	private async open(
 		tools: Parameters<typeof openAntigravityTools>[0],
 		toolDefinitions: string,
+		promptExtension: string | undefined,
 		reply: string | undefined,
 		client: AntigravityClient,
 		signal: AbortSignal,
-	): Promise<Conversation> {
+	): Promise<{ conversation: Conversation; continuing: boolean }> {
 		await this.close();
 		// agy reads its global rules and skills when it starts, so Pi writes its own there first.
 		if (client.instructions) {
@@ -353,7 +373,7 @@ export class AntigravityRuntime {
 			if (!client.executeTool) throw new Error("Antigravity custom tools require a client tool executor");
 			this.toolServer = await openAntigravityTools(tools, () => this.activeTurn?.executeTool);
 		}
-		// Launch official `agy acp` with tool permission auto-approval for interactive sessions.
+		// Launch official `agy acp` with tool permission auto-approval for session turns.
 		const acp = new AntigravityAcp(this.cwd, ["--dangerously-skip-permissions"], (method, params) =>
 			this.answerAgent(method, params),
 		);
@@ -366,11 +386,22 @@ export class AntigravityRuntime {
 		if (this.toolServer && !agentCapabilities?.mcpCapabilities?.http) {
 			throw new Error("Antigravity CLI does not support ACP HTTP MCP servers. Update agy.");
 		}
-		// Beyond its native files, agy keeps its own instructions: Pi sends no system prompt and no transcript.
-		const sessionParams = { cwd: this.cwd, mcpServers: this.toolServer ? [this.toolServer.config] : [] };
-		const saved = reply !== undefined && this.saved?.reply === reply ? this.saved : undefined;
-		const resumed = saved && (await this.resume(acp, agentCapabilities, sessionParams, saved.sessionId, signal));
-		const session = resumed ?? (await acp.request<AcpSession>("session/new", sessionParams, signal));
+		const baseSessionParams: JsonObject = {
+			cwd: this.cwd,
+			mcpServers: this.toolServer ? [this.toolServer.config] : [],
+		};
+		const promptExtensionHash = promptExtension ? digestText(promptExtension) : undefined;
+		const saved =
+			reply !== undefined && this.saved?.reply === reply && this.saved.promptExtension === promptExtensionHash
+				? this.saved
+				: undefined;
+		const resumed = saved && (await this.resume(acp, agentCapabilities, baseSessionParams, saved.sessionId, signal));
+		const appendSystemPrompt =
+			promptExtension !== undefined && agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true;
+		const newSessionParams: JsonObject = appendSystemPrompt
+			? { ...baseSessionParams, _meta: { antigravity: { systemPrompt: { append: promptExtension } } } }
+			: baseSessionParams;
+		const session = resumed ?? (await acp.request<AcpSession>("session/new", newSessionParams, signal));
 		if (!resumed) {
 			session.configOptions = await setConfigOption(acp, session.sessionId, "mode", "auto", signal);
 		}
@@ -378,6 +409,8 @@ export class AntigravityRuntime {
 			sessionId: session.sessionId,
 			configOptions: session.configOptions ?? [],
 			toolDefinitions,
+			promptExtension,
+			promptExtensionHash,
 			reply: resumed ? reply : undefined,
 			supportsImages: agentCapabilities?.promptCapabilities?.image === true,
 			plans: new Map(),
@@ -385,7 +418,7 @@ export class AntigravityRuntime {
 			questionToolIds: new Set(),
 			nativeTools: new AntigravityNativeTools(this.cwd),
 		};
-		return this.conversation;
+		return { conversation: this.conversation, continuing: resumed !== undefined };
 	}
 
 	/** Reattach a saved agy session with `session/resume`, or `session/load`, which replays updates Pi ignores. */
@@ -596,22 +629,92 @@ function digestReply(message: AssistantMessage): string {
 		.digest("hex");
 }
 
-/**
- * The user's input for this turn: every user message since agy's last reply, so a turn after another
- * model's replies still carries what the user asked meanwhile. Without an agy reply, the input after the
- * last reply. Replies from other models and Pi's compaction and branch summaries stay out of agy's context.
- */
-function promptBlocks(history: Message[]): (TextContent | ImageContent)[] {
-	const agyReply = history.findLastIndex(
-		(message) => message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER,
+function digestText(text: string): string {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+function trailingUserStart(history: Message[]): number {
+	let start = history.length;
+	while (start > 0) {
+		const candidate = history[start - 1];
+		if (candidate.role !== "user" || isPiSummary(candidate)) break;
+		start--;
+	}
+	return start;
+}
+
+function trailingUserBlocks(history: Message[]): (TextContent | ImageContent)[] {
+	return (history.slice(trailingUserStart(history)) as UserMessage[]).flatMap((message) =>
+		typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content,
 	);
-	const lastReply = agyReply >= 0 ? agyReply : history.findLastIndex((message) => message.role === "assistant");
-	return history
-		.slice(lastReply + 1)
-		.filter((message): message is UserMessage => message.role === "user" && !isPiSummary(message))
-		.flatMap((message) =>
-			typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content,
-		);
+}
+
+const MAX_HANDOFF_TOOL_RESULT_CHARS = 4_000;
+
+function extractMessageText(content: string | (TextContent | ImageContent)[]): string {
+	if (typeof content === "string") return content.trim();
+	return content
+		.map((part) => (part.type === "text" ? part.text.trim() : "[image]"))
+		.filter(Boolean)
+		.join("\n")
+		.trim();
+}
+
+function formatContextHandoff(messages: Message[]): string | undefined {
+	const entries: string[] = [];
+	for (const message of messages) {
+		if (message.role === "user") {
+			const text = extractMessageText(message.content);
+			if (text) entries.push(isPiSummary(message) ? text : `User:\n${text}`);
+		} else if (message.role === "assistant") {
+			const parts: string[] = [];
+			for (const block of message.content) {
+				if (block.type === "text" && block.text.trim()) parts.push(block.text.trim());
+				else if (block.type === "toolCall") {
+					parts.push(`[Tool call: ${block.name}(${JSON.stringify(block.arguments)})]`);
+				}
+			}
+			if (parts.length > 0) entries.push(`Assistant (${message.provider}/${message.model}):\n${parts.join("\n")}`);
+		} else if (message.role === "toolResult") {
+			const text = extractMessageText(message.content);
+			if (text) {
+				const body =
+					text.length > MAX_HANDOFF_TOOL_RESULT_CHARS
+						? `${text.slice(0, MAX_HANDOFF_TOOL_RESULT_CHARS)}\n...[truncated]`
+						: text;
+				entries.push(`Tool result (${message.toolName}${message.isError ? ", error" : ""}):\n${body}`);
+			}
+		}
+	}
+	if (entries.length === 0) return undefined;
+	return `Prior conversation context before this turn:\n\n${entries.join("\n\n")}`;
+}
+
+/**
+ * Build ACP prompt blocks for this turn. Continuing an existing or resumed agy session sends only
+ * the new user input, plus a compact handoff if another model replied or Pi summarized the branch
+ * since agy's last reply. A new agy session started mid-thread receives prior thread context first.
+ */
+function promptBlocks(
+	history: Message[],
+	lastAgyReplyIndex: number,
+	continuing: boolean,
+): (TextContent | ImageContent)[] {
+	const trailingStart = trailingUserStart(history);
+	const currentBlocks = trailingUserBlocks(history);
+	if (currentBlocks.length === 0) return [];
+	let priorStart = 0;
+	if (continuing) {
+		// Tool results right after agy's last reply belong to that turn and are already in agy's session.
+		priorStart = lastAgyReplyIndex + 1;
+		while (priorStart < trailingStart && history[priorStart].role === "toolResult") {
+			priorStart++;
+		}
+	}
+	const prior = priorStart < trailingStart ? history.slice(priorStart, trailingStart) : [];
+	if (prior.length === 0) return currentBlocks;
+	const handoff = formatContextHandoff(prior);
+	return handoff ? [{ type: "text", text: handoff }, ...currentBlocks] : currentBlocks;
 }
 
 /** Pi's projection renders its summaries as user messages with these fixed prefixes (messages.ts). */

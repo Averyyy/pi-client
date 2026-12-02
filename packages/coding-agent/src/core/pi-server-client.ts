@@ -1435,6 +1435,7 @@ export async function streamPiServer(
 							cwd: options?.antigravityCwd,
 							tools: agy.toolNames,
 							instructions: agy.instructions,
+							...(agy.promptExtension ? { promptExtension: agy.promptExtension } : {}),
 						}
 					: undefined,
 				...(contextHashes && contextPrefixes

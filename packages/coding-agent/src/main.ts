@@ -45,7 +45,6 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
-import { ANTIGRAVITY_PROVIDER, ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "./core/antigravity-acp.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
@@ -788,16 +787,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		console.error(chalk.red("Error: @file arguments are not supported in RPC mode"));
 		process.exit(1);
 	}
-	if (
-		appMode !== "interactive" &&
-		!parsed.help &&
-		parsed.listModels === undefined &&
-		(parsed.provider?.toLowerCase() === ANTIGRAVITY_PROVIDER ||
-			parsed.model?.toLowerCase().startsWith(`${ANTIGRAVITY_PROVIDER}/`))
-	) {
-		console.error(chalk.red(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR));
-		process.exit(1);
-	}
 
 	validateForkFlags(parsed);
 	validateSessionIdFlags(parsed);
@@ -1134,13 +1123,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			(session.model.provider === "unknown" && session.model.id === "unknown" && session.model.api === "unknown"))
 	) {
 		console.error(chalk.red(modelRuntime.getCatalogError() ?? formatNoModelsAvailableMessage()));
-		await runtime.dispose();
-		process.exitCode = 1;
-		if (process.platform === "win32") return;
-		process.exit(1);
-	}
-	if (appMode !== "interactive" && session.model?.provider === ANTIGRAVITY_PROVIDER) {
-		console.error(chalk.red(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR));
 		await runtime.dispose();
 		process.exitCode = 1;
 		if (process.platform === "win32") return;

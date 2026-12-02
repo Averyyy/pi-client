@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { userInfo } from "node:os";
 import { createInterface } from "node:readline";
 import type { Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { type JsonRpcRequest, McpError, parseJsonRpcMessage } from "@earendil-works/pi-mcp";
@@ -8,13 +9,21 @@ import { killProcessTree } from "../utils/shell.ts";
 
 export const ANTIGRAVITY_PROVIDER = "google-antigravity" as const;
 
-export const ANTIGRAVITY_UNSUPPORTED_MODE_ERROR = "acp模型不支持使用pi-client -p, rpc, 或subagent";
-
 /**
  * How this client names itself to agy: in ACP `clientInfo`, as its MCP server, and in agy's rule
  * file. It is the Averyyy fork, not upstream Pi, so it does not report Pi's name.
  */
 export const ANTIGRAVITY_CLIENT_NAME = "avery-ui";
+
+/** OS user name of the process running `agy`, for sign-in mismatch diagnostics. */
+export function getAntigravityOsUser(): string | undefined {
+	try {
+		const name = userInfo().username.trim();
+		if (name) return name;
+	} catch {}
+	const fallback = (process.env.USERNAME || process.env.USER || "").trim();
+	return fallback || undefined;
+}
 
 export function isAntigravityAuthRequired(error: unknown): boolean {
 	return error instanceof McpError && error.code === -32000 && error.message === "Authentication required";

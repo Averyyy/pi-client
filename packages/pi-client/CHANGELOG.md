@@ -2,8 +2,8 @@
 
 ### Changed
 
-- Based on upstream Pi 1.6.0, including GPT-6.2 models, Codex prompt-cache fixes, and tool results for every call in a cancelled batch.
-- Load Google Antigravity models from the single `session/new` response (closing the discovery session via `session/close`), launch interactive ACP sessions with `--dangerously-skip-permissions` in `auto` mode, and block Antigravity models in `-p`, JSON, RPC, and subagent sessions. `/login google-antigravity` checks the existing CLI sign-in. The `avery-ui` adapter exposes global skills through `~/.avery-ui/skills` and stores its skill ledger under `~/.avery-ui` on the `agy` host.
+- Based on upstream Pi 1.7.0, including new built-in provider APIs, GPT-6.2 models, Codex prompt-cache fixes, and tool results for every call in a cancelled batch.
+- Load Google Antigravity models from the single `session/new` response (closing the discovery session via `session/close`), launch session turns with `--dangerously-skip-permissions` in `auto` mode across interactive TUI, `-p`, JSON, RPC, and subagent sessions, expose non-builtin extension/SDK tools over standard MCP by default (configurable via `antigravity.tools`), forward custom prompt extensions via ACP `_meta.antigravity.systemPrompt.append`, and include compact prior/intervening conversation handoff when starting a new `agy` session or switching models. `/login google-antigravity` checks the existing CLI sign-in and includes the OS user name on auth mismatches. The `avery-ui` adapter exposes global skills through `~/.avery-ui/skills` and stores its skill ledger under `~/.avery-ui` on the `agy` host.
 
 ### Fixed
 

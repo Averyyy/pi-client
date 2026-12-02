@@ -1368,10 +1368,10 @@ export class SettingsManager {
 		return resolveDefaultTools(Array.isArray(tools) ? tools.filter((tool) => typeof tool === "string") : []);
 	}
 
-	/** Extension or SDK tool names or `*` patterns allowed for Antigravity MCP exposure. Empty by default. */
-	getAntigravityTools(): string[] {
+	/** Extension or SDK tool names or `*` patterns allowed for Antigravity MCP exposure. Undefined exposes all non-builtin tools. */
+	getAntigravityTools(): string[] | undefined {
 		const tools = this.settings.antigravity?.tools;
-		return Array.isArray(tools) ? tools.filter((tool): tool is string => typeof tool === "string") : [];
+		return Array.isArray(tools) ? tools.filter((tool): tool is string => typeof tool === "string") : undefined;
 	}
 
 	setAntigravityTools(tools: string[] | undefined): void {

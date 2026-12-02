@@ -200,7 +200,7 @@ const AntigravitySettingsSchema = Type.Object({
 	tools: Type.Optional(
 		Type.Array(Type.String(), {
 			description:
-				"Extension or SDK tool names or wildcard patterns (using *) exposed to Antigravity over MCP. Empty by default.",
+				"Optional allowlist of extension or SDK tool names or wildcard patterns (using *) exposed to Antigravity over MCP. When omitted, all non-builtin tools except todo and ask_user_question are exposed; set [] to disable.",
 		}),
 	),
 });

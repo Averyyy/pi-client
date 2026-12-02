@@ -1,12 +1,14 @@
 // PiServer's Antigravity model catalog, discovered from the agy CLI on this machine.
 import type { Model } from "@earendil-works/pi-ai";
-import { readAntigravityModels } from "@earendil-works/pi-coding-agent/antigravity";
+import { getAntigravityOsUser, readAntigravityModels } from "@earendil-works/pi-coding-agent/antigravity";
 import { ACCOUNT_REFRESH_TIMEOUT_MS } from "./accounts.ts";
 
 /** `models: null` means agy is missing or signed out; a failed discovery keeps the last catalog and reports why. */
 export interface AntigravityCatalogSnapshot {
 	models: Model<"google-antigravity">[] | null;
 	error?: string;
+	/** OS user running PiServer, so sign-in mismatch errors name the right account. */
+	user?: string;
 }
 
 /**
@@ -31,13 +33,15 @@ export class AntigravityCatalog {
 	/** Discover again; concurrent callers share one agy process. */
 	refresh(): Promise<AntigravityCatalogSnapshot> {
 		this.pending ??= (async () => {
+			const user = getAntigravityOsUser();
 			try {
 				const models = await readAntigravityModels(this.cwd(), AbortSignal.timeout(ACCOUNT_REFRESH_TIMEOUT_MS));
-				this.current = { models: models ?? null };
+				this.current = { models: models ?? null, ...(user ? { user } : {}) };
 			} catch (error) {
 				this.current = {
 					models: this.current?.models ?? null,
 					error: error instanceof Error ? error.message : String(error),
+					...(user ? { user } : {}),
 				};
 			} finally {
 				this.pending = undefined;

@@ -73,7 +73,12 @@ import {
 } from "@earendil-works/pi-ai/utils/model-operations";
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
-import { ANTIGRAVITY_PROVIDER, logoutAntigravity, readAntigravityModels } from "./antigravity-acp.ts";
+import {
+	ANTIGRAVITY_PROVIDER,
+	getAntigravityOsUser,
+	logoutAntigravity,
+	readAntigravityModels,
+} from "./antigravity-acp.ts";
 import { AntigravityRuntime } from "./antigravity-runtime.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { ModelConfig } from "./model-config.ts";
@@ -214,6 +219,7 @@ export class ModelRuntime implements Models {
 	private antigravityModels: readonly Model<Api>[] | undefined;
 	private antigravityRefreshSeq = 0;
 	private antigravityError: string | undefined;
+	private antigravityUser: string | undefined;
 	private serverAccountsSeq = 0;
 	private serverAccountsError: string | undefined;
 	private registrationRefresh: Promise<void> = Promise.resolve();
@@ -1223,9 +1229,10 @@ export class ModelRuntime implements Models {
 				if (result.errors.has(providerId)) throw result.errors.get(providerId);
 				signal.throwIfAborted();
 				if (this.antigravityModels === undefined) {
+					const user = this.piServerMode ? this.antigravityUser : getAntigravityOsUser();
 					throw new ModelsError(
 						"auth",
-						`Sign in to agy on the machine running ${this.piServerMode ? "PiServer" : "Pi"}, then retry /login google-antigravity.`,
+						`Sign in to agy${user ? ` as ${user}` : ""} on the machine running ${this.piServerMode ? "PiServer" : "Pi"}, then retry /login google-antigravity.`,
 					);
 				}
 				return { type: "local", providerId };
@@ -1336,6 +1343,7 @@ export class ModelRuntime implements Models {
 				if (serverAntigravity && antigravitySeq === this.antigravityRefreshSeq) {
 					this.antigravityModels = snapshot.antigravity?.models ?? undefined;
 					this.antigravityError = snapshot.antigravity?.error;
+					this.antigravityUser = snapshot.antigravity?.user;
 					if (this.antigravityError) errors.set(ANTIGRAVITY_PROVIDER, new Error(this.antigravityError));
 				}
 			} catch (error) {

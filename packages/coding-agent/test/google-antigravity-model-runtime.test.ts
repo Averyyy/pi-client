@@ -26,7 +26,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextStore } from "../../pi-server/src/context-store.ts";
 import { createPiServer } from "../../pi-server/src/server.ts";
 import { ENV_AGENT_DIR, VERSION } from "../src/config.ts";
-import { ANTIGRAVITY_UNSUPPORTED_MODE_ERROR } from "../src/core/antigravity-acp.ts";
+import { getAntigravityOsUser } from "../src/core/antigravity-acp.ts";
 import type { AntigravityToolDisplay } from "../src/core/antigravity-native-tools.ts";
 import { type AntigravityClient, AntigravityRuntime } from "../src/core/antigravity-runtime.ts";
 import { AntigravityWorkspace } from "../src/core/antigravity-workspace.ts";
@@ -125,8 +125,9 @@ describe("Antigravity ACP", () => {
 
 		const notify = vi.fn();
 		const prompt = vi.fn();
+		const osUser = getAntigravityOsUser();
 		await expect(runtime.login(providerId, "oauth", { notify, prompt })).rejects.toThrow(
-			"Sign in to agy on the machine running Pi, then retry /login google-antigravity.",
+			`Sign in to agy${osUser ? ` as ${osUser}` : ""} on the machine running Pi, then retry /login google-antigravity.`,
 		);
 		signedIn();
 		expect(await runtime.login(providerId, "oauth", { notify, prompt })).toEqual({ type: "local", providerId });
@@ -182,7 +183,7 @@ describe("Antigravity ACP", () => {
 		expect(network).not.toHaveBeenCalled();
 	});
 
-	it("sends agy only the user's turn and selects the advertised Orchestrator", async () => {
+	it("hands off prior context on a new agy session, refuses standalone requests, and selects the advertised Orchestrator", async () => {
 		signedIn();
 		const runtime = await createRuntime();
 		const model = runtime.getModel(providerId, "orchestrator-test")!;
@@ -214,11 +215,11 @@ describe("Antigravity ACP", () => {
 				{ role: "user", content: prompt, timestamp: 3 },
 			],
 		});
-		// Pi's own requests never reach agy: no session, no process.
+		// Standalone/one-off requests never reach agy: no session, no process.
 		const traced = existsSync(join(cwd, "trace.jsonl")) ? trace().length : 0;
 		expect(await runtime.streamSimple(model, context).result()).toMatchObject({
 			stopReason: "error",
-			errorMessage: expect.stringContaining("requires an interactive user turn in avery-ui"),
+			errorMessage: expect.stringContaining("requires an active avery-ui session turn"),
 		});
 		expect(trace()).toHaveLength(traced);
 		const adapter = new AntigravityRuntime(cwd);
@@ -244,7 +245,7 @@ describe("Antigravity ACP", () => {
 				],
 				stopReason: "stop",
 			});
-			// agy keeps its own instructions and context: no Pi system prompt, no earlier turns.
+			// A new agy session receives compact prior-thread handoff before the verbatim user turn, without Pi's base prompt.
 			expect(
 				trace()
 					.slice(traced)
@@ -267,7 +268,19 @@ describe("Antigravity ACP", () => {
 					method: "session/set_config_option",
 					params: { sessionId: "mock-agy-session", configId: "model", value: "orchestrator-test" },
 				},
-				{ method: "session/prompt", params: { sessionId: "mock-agy-session", prompt } },
+				{
+					method: "session/prompt",
+					params: {
+						sessionId: "mock-agy-session",
+						prompt: [
+							{
+								type: "text",
+								text: "Prior conversation context before this turn:\n\nUser:\nearlier question\n\nAssistant (anthropic/claude):\nanother model's answer",
+							},
+							...prompt,
+						],
+					},
+				},
 			]);
 			expect(argvTrace().at(-1)).toEqual(["--dangerously-skip-permissions"]);
 		} finally {
@@ -332,8 +345,9 @@ describe("Antigravity ACP", () => {
 		);
 		const runtime = await createRuntime(undefined, modelsPath);
 		const interaction = { notify: vi.fn(), prompt: vi.fn() };
+		const osUser = getAntigravityOsUser();
 		await expect(runtime.login(providerId, "oauth", interaction)).rejects.toThrow(
-			"Sign in to agy on the machine running PiServer, then retry /login google-antigravity.",
+			`Sign in to agy${osUser ? ` as ${osUser}` : ""} on the machine running PiServer, then retry /login google-antigravity.`,
 		);
 		signedIn();
 		await runtime.login(providerId, "oauth", interaction);
@@ -640,8 +654,31 @@ describe("Antigravity ACP", () => {
 				{ sessionId: "mock-agy-session", prompt: [{ type: "text", text: "first" }] },
 				{ sessionId: "mock-agy-session", prompt: [{ type: "text", text: "second" }] },
 			]);
-			// The lost store also lost the saved session; agy starts a new one with this turn's input only.
-			expect(prompts[2]).toEqual({ sessionId: "mock-agy-session", prompt: [{ type: "text", text: "third" }] });
+			// The lost store also lost the saved session; a new agy session gets prior thread handoff before this turn.
+			expect(prompts[2]).toEqual({
+				sessionId: "mock-agy-session",
+				prompt: [
+					{
+						type: "text",
+						text: [
+							"Prior conversation context before this turn:",
+							"",
+							"User:",
+							"first",
+							"",
+							"Assistant (google-antigravity/gemini-test):",
+							"gemini-test: first",
+							"",
+							"User:",
+							"second",
+							"",
+							"Assistant (google-antigravity/gemini-test):",
+							"gemini-test: second",
+						].join("\n"),
+					},
+					{ type: "text", text: "third" },
+				],
+			});
 		} finally {
 			session.dispose();
 			await Promise.all([closePiServerObserver(session), ...close.mock.results.map(({ value }) => value)]);
@@ -929,7 +966,7 @@ describe("Antigravity ACP", () => {
 		}
 	});
 
-	it("continues agy's session after another model with every user message since agy's last reply", async () => {
+	it("continues agy's session after another model with compact handoff of the intervening turns", async () => {
 		signedIn();
 		const runtime = await createRuntime();
 		const faux = fauxProvider({ models: [{ id: "other", contextWindow: 1_000_000 }] });
@@ -962,11 +999,14 @@ describe("Antigravity ACP", () => {
 			await session.prompt("back");
 			const acp = trace().slice(discovery);
 			expect(acp.filter((entry) => entry.method === "session/new")).toHaveLength(1);
-			// agy hears what the user asked meanwhile, never the other model's reply.
+			// agy continues its own session and receives the intervening turn's handoff before the new prompt.
 			expect(acp.filter((entry) => entry.method === "session/prompt").at(-1)?.params).toEqual({
 				sessionId: "mock-agy-session",
 				prompt: [
-					{ type: "text", text: "asked meanwhile" },
+					{
+						type: "text",
+						text: `Prior conversation context before this turn:\n\nUser:\nasked meanwhile\n\nAssistant (${faux.provider.id}/other):\nanother model's answer`,
+					},
 					{ type: "text", text: "back" },
 				],
 			});
@@ -1063,11 +1103,15 @@ describe("Antigravity ACP", () => {
 			});
 			await session.prompt("follow-up");
 			await session.prompt("interactions");
-			// Only the SDK tool reaches agy, through MCP, and no Pi instructions come with it.
+			// The SDK tool reaches agy over MCP and its prompt guidelines travel via supported prompt extensions.
 			expect(trace()).toContainEqual(
 				expect.objectContaining({
 					method: "session/new",
-					params: { cwd, mcpServers: [expect.objectContaining({ name: "avery-ui" })] },
+					params: {
+						cwd,
+						mcpServers: [expect.objectContaining({ name: "avery-ui" })],
+						_meta: { antigravity: { systemPrompt: { append: "- Prefer Pi's lookup" } } },
+					},
 				}),
 			);
 			expect(trace().find((entry) => entry.method === "mock/tools/list")?.result).toMatchObject({
@@ -1169,7 +1213,7 @@ describe("Antigravity ACP", () => {
 		}
 	});
 
-	it("keeps extension tools out of agy by default and exposes only allowlisted non-builtin tools", async () => {
+	it("exposes non-builtin extension tools by default and supports antigravity.tools filtering and disabling", async () => {
 		signedIn();
 		const runtime = await createRuntime();
 		const model = runtime.getModel(providerId, "gemini-test")!;
@@ -1199,15 +1243,31 @@ describe("Antigravity ACP", () => {
 		try {
 			await session.bindExtensions({ mode: "tui" });
 			const beforeDefault = trace().length;
-			await session.prompt("hello");
-			expect(trace().slice(beforeDefault)).toContainEqual(
+			await session.prompt("custom");
+			const defaultTrace = trace().slice(beforeDefault);
+			expect(defaultTrace).toContainEqual(
 				expect.objectContaining({
 					method: "session/new",
-					params: { cwd, mcpServers: [] },
+					params: { cwd, mcpServers: [expect.objectContaining({ name: "avery-ui" })] },
 				}),
 			);
+			// By default, all non-builtin tools are exposed while Pi's built-in tools stay out of MCP.
+			expect(defaultTrace.find((entry) => entry.method === "mock/tools/list")?.result).toEqual({
+				tools: [
+					{
+						name: "lookup",
+						description: "Run lookup",
+						inputSchema: { type: "object", required: ["key"], properties: { key: { type: "string" } } },
+					},
+					{
+						name: "other_tool",
+						description: "Run other_tool",
+						inputSchema: { type: "object", required: ["key"], properties: { key: { type: "string" } } },
+					},
+				],
+			});
 
-			// Allowlisting supports exact names and `*` wildcards while keeping built-in tools out of MCP.
+			// Setting antigravity.tools filters with exact names and `*` wildcards while still keeping built-ins out.
 			settingsManager.setAntigravityTools(["look*", "read"]);
 			const beforeAllowed = trace().length;
 			await session.prompt("custom");
@@ -1231,13 +1291,28 @@ describe("Antigravity ACP", () => {
 					},
 				],
 			});
+
+			// Setting antigravity.tools to [] disables MCP tool exposure explicitly.
+			settingsManager.setAntigravityTools([]);
+			const beforeDisabled = trace().length;
+			await session.prompt("hello");
+			expect(trace().slice(beforeDisabled)).toContainEqual(
+				expect.objectContaining({
+					method: "session/load",
+					params: expect.objectContaining({
+						sessionId: "mock-agy-session",
+						cwd,
+						mcpServers: [],
+					}),
+				}),
+			);
 		} finally {
 			session.dispose();
 			await Promise.all(close.mock.results.map(({ value }) => value));
 		}
 	});
 
-	it("rejects concurrent Antigravity turns across sessions on PiServer and allows sequential turns", async () => {
+	it("allows concurrent Antigravity turns across different sessions on PiServer while serializing the same session", async () => {
 		signedIn();
 		vi.stubEnv("PI_SERVER_MODE", "true");
 		vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
@@ -1267,40 +1342,93 @@ describe("Antigravity ACP", () => {
 				params: { prompt: [{ type: "text", text: "cancel" }] },
 			}),
 		);
-		const concurrent = await streamPiServerAntigravity(
+		// Overlapping turn on the SAME session is rejected.
+		const sameSession = await streamPiServerAntigravity(
 			model,
-			context("second"),
+			context("overlap"),
+			{ sessionId: "session-a", antigravityCwd: cwd },
+			{},
+		);
+		expect(await sameSession.result()).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining("An Antigravity turn is already running for this session"),
+		});
+		// A different session runs concurrently while session-a is still active.
+		const otherSession = await streamPiServerAntigravity(
+			model,
+			context("concurrent-b"),
 			{ sessionId: "session-b", antigravityCwd: cwd },
 			{},
 		);
-		expect(await concurrent.result()).toMatchObject({
-			stopReason: "error",
-			errorMessage: expect.stringContaining("Another Antigravity turn is already running on PiServer"),
+		expect(await otherSession.result()).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "thinking" }, { type: "text", text: "gemini-test: concurrent-b" }],
 		});
 		controller.abort();
 		expect(await first.result()).toMatchObject({ stopReason: "aborted" });
-
-		// Once no turn is active, sequential turns across sessions both succeed.
-		const nextB = await streamPiServerAntigravity(
-			model,
-			context("sequential-b"),
-			{ sessionId: "session-b", antigravityCwd: cwd },
-			{},
-		);
-		expect(await nextB.result()).toMatchObject({
-			stopReason: "stop",
-			content: [{ type: "thinking" }, { type: "text", text: "gemini-test: sequential-b" }],
-		});
 		const nextA = await streamPiServerAntigravity(
 			model,
-			context("sequential-a"),
+			context("after-cancel-a"),
 			{ sessionId: "session-a", antigravityCwd: cwd },
 			{},
 		);
 		expect(await nextA.result()).toMatchObject({
 			stopReason: "stop",
-			content: [{ type: "thinking" }, { type: "text", text: "gemini-test: sequential-a" }],
+			content: [{ type: "thinking" }, { type: "text", text: "gemini-test: after-cancel-a" }],
 		});
+	});
+
+	it("forwards custom prompt extensions via ACP systemPrompt.append without leaking Pi's base prompt", async () => {
+		signedIn();
+		const runtime = await createRuntime();
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		const extensionsResult = await createTestExtensionsResult(
+			[
+				(pi) => {
+					pi.on("before_agent_start", (event) => {
+						event.systemPromptOptions.sections.mode_rules = "Be brief";
+					});
+				},
+			],
+			cwd,
+		);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: {
+				...createTestResourceLoader({ extensionsResult }),
+				getAppendSystemPrompt: () => ["Always cite line numbers."],
+			},
+			noTools: "all",
+			autoSessionName: false,
+		});
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			const before = trace().length;
+			await session.prompt("hello");
+			const sessionNew = trace()
+				.slice(before)
+				.find((entry) => entry.method === "session/new");
+			expect(sessionNew?.params).toEqual({
+				cwd,
+				mcpServers: [],
+				_meta: {
+					antigravity: {
+						systemPrompt: {
+							append: "Always cite line numbers.\n\n<mode_rules>\nBe brief\n</mode_rules>",
+						},
+					},
+				},
+			});
+		} finally {
+			session.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
 	});
 
 	it.each(["Pi", "PiServer"])("serves agy file and terminal requests in the %s client workspace", async (host) => {
@@ -1470,7 +1598,7 @@ describe("Antigravity ACP", () => {
 		}
 	});
 
-	it("blocks Antigravity in non-interactive sessions, print/json modes, RPC, and subagents", async () => {
+	it("supports Antigravity in subagent, print, and JSON sessions", async () => {
 		signedIn();
 		const runtime = await createRuntime();
 		const faux = fauxProvider({ models: [{ id: "other", contextWindow: 1_000_000 }] });
@@ -1481,44 +1609,96 @@ describe("Antigravity ACP", () => {
 		await runtime.refresh({ providers: [faux.provider.id], allowNetwork: false });
 		const agy = runtime.getModel(providerId, "gemini-test")!;
 		const other = runtime.getModel(faux.provider.id, "other")!;
-		const discovery = trace().length;
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
 
-		// In-process subagents create a session without binding `mode: "tui"`.
-		const { session: subagent } = await createAgentSession({
-			cwd,
-			agentDir: cwd,
-			model: agy,
-			scopedModels: [{ model: other }, { model: agy }],
-			modelRuntime: runtime,
-			sessionManager: SessionManager.inMemory(cwd),
-			settingsManager: SettingsManager.inMemory(),
-			resourceLoader: createTestResourceLoader(),
-			noTools: "all",
-			autoSessionName: false,
-		});
 		try {
-			await expect(subagent.prompt("hi")).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
-			await expect(
-				subagent.sendCustomMessage(
-					{ customType: "subagent", content: "hi", display: false },
-					{ triggerTurn: true },
-				),
-			).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
-			await subagent.bindExtensions({});
-			await expect(subagent.prompt("hi")).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
-			await expect(subagent.setModel(agy)).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
-			await subagent.setModel(other);
-			expect(await subagent.cycleModel()).toBeUndefined();
-		} finally {
-			subagent.dispose();
-		}
-
-		// Print and JSON modes reject Antigravity and return exit code 1.
-		for (const mode of ["text", "json"] as const) {
-			const { session } = await createAgentSession({
+			// In-process subagents run without binding `mode: "tui"` and pass custom system prompts via prompt extensions.
+			const { session: subagent } = await createAgentSession({
 				cwd,
 				agentDir: cwd,
 				model: agy,
+				scopedModels: [{ model: other }, { model: agy }],
+				modelRuntime: runtime,
+				sessionManager: SessionManager.inMemory(cwd),
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: {
+					...createTestResourceLoader(),
+					getSystemPrompt: () => "You are a focused code reviewer.",
+				},
+				noTools: "all",
+				autoSessionName: false,
+			});
+			try {
+				const beforeSubagent = trace().length;
+				await subagent.prompt("review");
+				expect(subagent.messages.findLast((message) => message.role === "assistant")).toMatchObject({
+					stopReason: "stop",
+					content: [{ type: "thinking" }, { type: "text", text: "gemini-test: review" }],
+				});
+				expect(
+					trace()
+						.slice(beforeSubagent)
+						.find((entry) => entry.method === "session/new")?.params,
+				).toEqual({
+					cwd,
+					mcpServers: [],
+					_meta: { antigravity: { systemPrompt: { append: "You are a focused code reviewer." } } },
+				});
+				await subagent.setModel(other);
+				expect((await subagent.cycleModel())?.model.id).toBe(agy.id);
+			} finally {
+				subagent.dispose();
+			}
+
+			// Print and JSON modes succeed with Antigravity and return exit code 0.
+			for (const mode of ["text", "json"] as const) {
+				const { session } = await createAgentSession({
+					cwd,
+					agentDir: cwd,
+					model: agy,
+					modelRuntime: runtime,
+					sessionManager: SessionManager.inMemory(cwd),
+					settingsManager: SettingsManager.inMemory(),
+					resourceLoader: createTestResourceLoader(),
+					noTools: "all",
+					autoSessionName: false,
+				});
+				const chunks: string[] = [];
+				const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(((
+					chunk: string | Uint8Array,
+					encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
+					callback?: (error?: Error | null) => void,
+				) => {
+					chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+					const cb = typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
+					cb?.();
+					return true;
+				}) as typeof process.stdout.write);
+				try {
+					const code = await runPrintMode(
+						{
+							session,
+							setRebindSession: () => {},
+							takeUnreportedDiagnostics: () => [],
+							dispose: async () => {
+								session.dispose();
+							},
+						} as never,
+						{ mode, initialMessage: "hi" },
+					);
+					expect(code).toBe(0);
+					expect(chunks.join("")).toContain("gemini-test: hi");
+				} finally {
+					writeSpy.mockRestore();
+				}
+			}
+
+			// Virtual model routing to Antigravity in a non-TUI session succeeds.
+			const virtual = { ...other, id: "auto", provider: "router", api: VIRTUAL_MODEL_API };
+			const { session: routed } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model: virtual,
 				modelRuntime: runtime,
 				sessionManager: SessionManager.inMemory(cwd),
 				settingsManager: SettingsManager.inMemory(),
@@ -1526,57 +1706,25 @@ describe("Antigravity ACP", () => {
 				noTools: "all",
 				autoSessionName: false,
 			});
-			const errors: string[] = [];
-			const errSpy = vi.spyOn(console, "error").mockImplementation((msg) => errors.push(String(msg)));
 			try {
-				const code = await runPrintMode(
-					{
-						session,
-						setRebindSession: () => {},
-						takeUnreportedDiagnostics: () => [],
-						dispose: async () => {
-							session.dispose();
-						},
-					} as never,
-					{ mode, initialMessage: "hi" },
+				const stream = await routed.agent.streamFunction(
+					agy,
+					normalizeContext({ messages: [{ role: "user", content: "routed", timestamp: 1 }] }),
+					{ sessionId: routed.sessionId },
 				);
-				expect(code).toBe(1);
-				expect(errors.join("\n")).toContain(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+				expect(await stream.result()).toMatchObject({
+					stopReason: "stop",
+					content: [{ type: "thinking" }, { type: "text", text: "gemini-test: routed" }],
+				});
 			} finally {
-				errSpy.mockRestore();
+				routed.dispose();
 			}
-		}
-
-		// Virtual model routing to Antigravity in a non-TUI session is rejected before starting agy.
-		const virtual = { ...other, id: "auto", provider: "router", api: VIRTUAL_MODEL_API };
-		const { session: routed } = await createAgentSession({
-			cwd,
-			agentDir: cwd,
-			model: virtual,
-			modelRuntime: runtime,
-			sessionManager: SessionManager.inMemory(cwd),
-			settingsManager: SettingsManager.inMemory(),
-			resourceLoader: createTestResourceLoader(),
-			noTools: "all",
-			autoSessionName: false,
-		});
-		try {
-			const stream = await routed.agent.streamFunction(
-				agy,
-				normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }),
-				{ sessionId: routed.sessionId },
-			);
-			await expect(stream.result()).rejects.toThrow(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
-		} catch (error) {
-			expect(error instanceof Error ? error.message : String(error)).toBe(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
 		} finally {
-			routed.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
 		}
-
-		expect(trace().slice(discovery)).toEqual([]);
 	});
 
-	it("rejects Antigravity in CLI -p, --mode json, and --mode rpc", { timeout: 20_000 }, () => {
+	it("supports Antigravity in CLI -p, --mode json, and --mode rpc", { timeout: 20_000 }, () => {
 		signedIn();
 		const cliPath = resolve(__dirname, "../src/cli.ts");
 		const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
@@ -1606,35 +1754,42 @@ describe("Antigravity ACP", () => {
 			USERPROFILE: join(cwd, "home"),
 		};
 
-		for (const args of [
-			["-p", "--no-extensions", "--model", "google-antigravity/gemini-test", "hi"],
-			["--mode", "json", "--no-extensions", "--model", "google-antigravity/gemini-test", "hi"],
-			["--mode", "rpc", "--no-extensions", "--model", "google-antigravity/gemini-test"],
-		]) {
-			const res = spawnSync(process.execPath, ["--import", sourceResolverUrl, cliPath, ...args], {
-				cwd,
-				env,
-				encoding: "utf8",
-				timeout: 15_000,
-			});
-			expect(res.status).toBe(1);
-			expect(res.stderr).toContain(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
-		}
-
-		// Saved Antigravity default in settings.json is also rejected in -p mode.
-		writeFileSync(
-			join(agentDir, "settings.json"),
-			JSON.stringify({ defaultProvider: "google-antigravity", defaultModel: "gemini-test" }),
-		);
-		const savedDefault = spawnSync(
+		const printRes = spawnSync(
 			process.execPath,
-			["--import", sourceResolverUrl, cliPath, "-p", "--no-extensions", "hi"],
+			[
+				"--import",
+				sourceResolverUrl,
+				cliPath,
+				"-p",
+				"--no-extensions",
+				"--model",
+				"google-antigravity/gemini-test",
+				"hi",
+			],
 			{ cwd, env, encoding: "utf8", timeout: 15_000 },
 		);
-		expect(savedDefault.status).toBe(1);
-		expect(savedDefault.stderr).toContain(ANTIGRAVITY_UNSUPPORTED_MODE_ERROR);
+		expect(printRes.status).toBe(0);
+		expect(printRes.stdout).toContain("gemini-test: hi");
 
-		// RPC started with another model rejects switching to Antigravity via set_model.
+		const jsonRes = spawnSync(
+			process.execPath,
+			[
+				"--import",
+				sourceResolverUrl,
+				cliPath,
+				"--mode",
+				"json",
+				"--no-extensions",
+				"--model",
+				"google-antigravity/gemini-test",
+				"hi",
+			],
+			{ cwd, env, encoding: "utf8", timeout: 15_000 },
+		);
+		expect(jsonRes.status).toBe(0);
+		expect(jsonRes.stdout).toContain("gemini-test: hi");
+
+		// RPC started with another model allows switching to Antigravity via set_model.
 		const rpc = spawnSync(
 			process.execPath,
 			["--import", sourceResolverUrl, cliPath, "--mode", "rpc", "--no-extensions", "--model", "fake/fake-model"],
@@ -1652,12 +1807,13 @@ describe("Antigravity ACP", () => {
 			.split("\n")
 			.filter(Boolean)
 			.map((line) => JSON.parse(line));
-		expect(responses).toContainEqual({
-			id: "m1",
-			type: "response",
-			command: "set_model",
-			success: false,
-			error: ANTIGRAVITY_UNSUPPORTED_MODE_ERROR,
-		});
+		expect(responses).toContainEqual(
+			expect.objectContaining({
+				id: "m1",
+				type: "response",
+				command: "set_model",
+				success: true,
+			}),
+		);
 	});
 });

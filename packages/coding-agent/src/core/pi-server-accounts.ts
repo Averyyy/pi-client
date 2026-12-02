@@ -17,7 +17,7 @@ export interface PiServerAccount {
 export interface PiServerAccountsSnapshot {
 	accounts: PiServerAccount[];
 	/** PiServer's agy catalog; `models: null` means agy there is missing or signed out. */
-	antigravity?: { models: Model<Api>[] | null; error?: string };
+	antigravity?: { models: Model<Api>[] | null; error?: string; user?: string };
 }
 
 export function isPiServerAccountProvider(providerId: string): providerId is PiServerAccountProviderId {

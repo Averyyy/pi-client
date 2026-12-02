@@ -5,7 +5,7 @@ import type { AntigravityWorkspaceRequest } from "./core/antigravity-workspace.t
 export {
 	ANTIGRAVITY_CLIENT_NAME,
 	ANTIGRAVITY_PROVIDER,
-	ANTIGRAVITY_UNSUPPORTED_MODE_ERROR,
+	getAntigravityOsUser,
 	logoutAntigravity,
 	readAntigravityModels,
 } from "./core/antigravity-acp.ts";

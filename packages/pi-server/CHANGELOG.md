@@ -5,8 +5,8 @@
 ### Changed
 
 - Collapsed viewer thinking and commands into one process section by default, showing the latest assistant text with a shimmer while running.
-- Based on upstream Pi 1.6.0, including GPT-6.2 models and Codex prompt-cache fixes.
-- Use the PiServer host's `agy` CLI for Google Antigravity model discovery and inference with incremental client requests.
+- Based on upstream Pi 1.7.0, including new built-in provider APIs, GPT-6.2 models, and Codex prompt-cache fixes.
+- Use the PiServer host's `agy` CLI for Google Antigravity model discovery and inference with incremental client requests, per-session serialization (allowing concurrent turns across different sessions), ACP `systemPrompt.append` prompt extensions, and OS user diagnostics in sign-in errors.
 - Accepted event-triggered observer POSTs with publisher identity and sequence numbers, without client presence connections or heartbeats. Persisted explicit completion states and retained browser event streams.
 
 ### Added
