@@ -189,6 +189,14 @@ describe("provider retry classification", () => {
 		},
 	);
 
+	it.each([
+		"Provider finish_reason: content_filter",
+		"Google prompt blocked: PROHIBITED_CONTENT",
+		"Google Vertex prompt blocked: PROHIBITED_CONTENT. Blocked by policy",
+	])("keeps deterministic content blocks non-retryable: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+	});
+
 	it("retries errors without usage text by default", () => {
 		for (const errorMessage of [
 			"invalid_api_key",
@@ -197,7 +205,6 @@ describe("provider retry classification", () => {
 			"Provider unavailable for this model",
 			"The provider is unavailable in your region",
 			'{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}',
-			"Provider finish_reason: content_filter",
 		]) {
 			expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 		}

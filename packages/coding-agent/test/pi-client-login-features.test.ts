@@ -125,7 +125,10 @@ describe("pi-client interactive login features", () => {
 					getProviders: () => providers,
 					getProvider: (id: string) => providers.find((provider) => provider.id === id),
 					isServerAccountProvider: () => false,
-					getProviderAuthStatus: () => ({ configured, source: "stored", label: "stored credential" }),
+					getProviderAuthStatus: () =>
+						configured
+							? { configured: true, source: "stored", label: "stored credential" }
+							: { configured: false },
 					isUsingOAuth: () => configured,
 					getAvailableSnapshot: () => [model],
 					getError: () => undefined,
