@@ -44,7 +44,6 @@ import {
 } from "@earendil-works/pi-ai";
 import type { AntigravityCallback } from "../antigravity.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
-import { aliasAntigravitySkills } from "./antigravity-instructions.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
 import type { AcpCompactionUpdate, AntigravityClient } from "./antigravity-runtime.ts";
 import {
@@ -1243,9 +1242,7 @@ export async function streamPiServerAntigravity(
 	client: AntigravityClient,
 ): Promise<PiServerEventStream> {
 	return streamPiServer({ ...model, headers: undefined }, context, {
-		antigravity: client.instructions
-			? { ...client, instructions: await aliasAntigravitySkills(client.instructions) }
-			: client,
+		antigravity: client,
 		antigravityCwd: options?.antigravityCwd,
 		contextStore: "record",
 		sessionId: options?.sessionId,

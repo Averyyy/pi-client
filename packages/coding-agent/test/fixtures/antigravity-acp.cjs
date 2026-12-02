@@ -34,6 +34,7 @@ function startAcp() {
 	let supportsForm;
 	let clientCapabilities;
 	let sessionCwd;
+	let appendedSystemPrompt;
 	let nextClientRequest = 0;
 	const clientRequests = new Map();
 	const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
@@ -79,11 +80,17 @@ function startAcp() {
 				assert.equal(params.protocolVersion, 1);
 				clientCapabilities = params.clientCapabilities;
 				supportsForm = clientCapabilities.elicitation?.form;
+				const mcpHttp = process.env.PI_ACP_FIXTURE_MCP_HTTP;
 				reply({
 					protocolVersion: 1, agentInfo: { name: "antigravity-acp", version: "1.5.18" },
-					agentCapabilities: { auth: { logout: {} }, loadSession: true, mcpCapabilities: { http: true },
-						promptCapabilities: { image: true }, sessionCapabilities: { close: {} },
-						_meta: { antigravity: { systemPrompt: { append: true } } } },
+					agentCapabilities: {
+						auth: { logout: {} },
+						loadSession: true,
+						...(mcpHttp !== undefined ? { mcpCapabilities: { http: mcpHttp === "true" } } : {}),
+						promptCapabilities: { image: true },
+						sessionCapabilities: { close: {} },
+						_meta: { antigravity: { systemPrompt: { append: true } } },
+					},
 				});
 				break;
 			case "session/new":
@@ -97,6 +104,7 @@ function startAcp() {
 					(extraArgs.length === 1 && extraArgs[0] === "--dangerously-skip-permissions"),
 				);
 				sessionCwd = params.cwd;
+				appendedSystemPrompt = params._meta?.antigravity?.systemPrompt?.append;
 				writeFileSync(join(dir, `session-${sessionId}`), "");
 				reply({ sessionId, configOptions: configs(), models: { availableModels, currentModelId: "gemini-test-medium" } });
 				break;
@@ -110,7 +118,10 @@ function startAcp() {
 					break;
 				}
 				[mcp] = params.mcpServers;
-				assert.deepEqual(extraArgs, ["--dangerously-skip-permissions"]);
+				assert.ok(
+					extraArgs.length === 0 ||
+					(extraArgs.length === 1 && extraArgs[0] === "--dangerously-skip-permissions"),
+				);
 				sessionCwd = params.cwd;
 				send({ method: "session/update", params: { sessionId, update: {
 					sessionUpdate: "user_message_chunk", content: { type: "text", text: "replayed" } } } });
@@ -137,7 +148,11 @@ function startAcp() {
 					const { tools } = await callMcp("tools/list");
 					assert.ok(tools.some((tool) => tool.name === "lookup"));
 					assert.ok(tools.every(({ name }) => name !== "todo" && name !== "ask_user_question"));
+					updateNative({ sessionUpdate: "tool_call", toolCallId: "mcp-lookup-1", name: "mcp_avery-ui_lookup",
+						title: "Run mcp_avery-ui_lookup", kind: "other", status: "in_progress" });
 					const tool = await callMcp("tools/call", { name: "lookup", arguments: { key: text === "custom-error" ? "fail" : "答案" } });
+					updateNative({ sessionUpdate: "tool_call_update", toolCallId: "mcp-lookup-1", name: "mcp_avery-ui_lookup",
+						title: "Run mcp_avery-ui_lookup", kind: "other", status: tool.isError ? "failed" : "completed" });
 					if (text === "custom-error") {
 						assert.equal(tool.isError, true);
 						send({ id, error: { code: -32603, message: "Antigravity prompt failed" } });
@@ -198,18 +213,18 @@ function startAcp() {
 					update("agent_message_chunk", `${first.content[0].text}+${second.content[0].text}`);
 				} else if (text?.startsWith("read-skill ")) {
 					const name = text.slice("read-skill ".length);
-					const declaration = readFileSync(join(homedir(), ".gemini", "antigravity-cli", "skills", name, "SKILL.md"), "utf8");
-					const [, path] = declaration.match(/read its instructions in `([^`]+)`/);
-					const [, baseDir] = declaration.match(/Resolve relative paths in it against `([^`]+)`/);
-					const read = await clientRequest("fs/read_text_file", { path });
-					await clientRequest("fs/write_text_file", { path: join(baseDir, "result.txt"), content: "written" });
-					const { terminalId } = await clientRequest("terminal/create", {
-						command: process.execPath, args: ["-e", "process.stdout.write(require('fs').readFileSync('result.txt'))"], cwd: baseDir,
-					});
-					await clientRequest("terminal/wait_for_exit", { terminalId });
-					const terminal = await clientRequest("terminal/output", { terminalId });
-					await clientRequest("terminal/release", { terminalId });
-					update("agent_message_chunk", JSON.stringify([read.content, terminal.output]));
+					const pattern = new RegExp(`<skill>\\s*<name>${name}</name>[\\s\\S]*?<location>([^<]+)</location>`);
+					const match = (appendedSystemPrompt ?? "").match(pattern);
+					assert.ok(match, `Skill ${name} missing from appended system prompt`);
+					const filePath = match[1].replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'");
+					if (mcp) {
+						await callMcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agy", version: "1.5.18" } });
+						const tool = await callMcp("tools/call", { name: "read", arguments: { path: filePath } });
+						update("agent_message_chunk", tool.content[0].text);
+					} else {
+						const content = readFileSync(filePath, "utf8");
+						update("agent_message_chunk", content);
+					}
 				} else if (text === "workspace") {
 					assert.ok(clientCapabilities.fs.readTextFile && clientCapabilities.fs.writeTextFile && clientCapabilities.terminal);
 					const read = await clientRequest("fs/read_text_file", { path: `${sessionCwd}/notes.txt`, line: 2, limit: 1 });
@@ -230,6 +245,22 @@ function startAcp() {
 						sessionId, toolCall: { title: "Run native tool" }, options: [{ optionId: "allow", name: "Allow once" }],
 					} });
 					update("agent_message_chunk", (await outcome).outcome);
+				} else if (text === "server-gate") {
+					const hostOutcome = new Promise((resolve) => { permission = resolve; });
+					send({ id: "permission", method: "session/request_permission", params: {
+						sessionId,
+						toolCall: { toolCallId: "host-read", name: "read_file", kind: "read", title: "Read host file" },
+						options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+					} });
+					const hostDecision = await hostOutcome;
+					const mcpOutcome = new Promise((resolve) => { permission = resolve; });
+					send({ id: "permission", method: "session/request_permission", params: {
+						sessionId,
+						toolCall: { toolCallId: "mcp-read", name: "mcp_avery-ui_read", kind: "other", title: "Run mcp_avery-ui_read" },
+						options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+					} });
+					const mcpDecision = await mcpOutcome;
+					update("agent_message_chunk", JSON.stringify({ host: hostDecision, mcp: mcpDecision }));
 				} else {
 					update("agent_message_chunk", `${model}: `);
 					update("agent_message_chunk", text);

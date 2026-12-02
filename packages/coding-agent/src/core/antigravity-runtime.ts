@@ -1,7 +1,5 @@
 // A Pi session's live agy ACP conversation: agy is the agent, Pi shows and records its turns.
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { type AgentToolCallOutcome, createToolResultMessage } from "@earendil-works/pi-agent-core";
 import {
 	type Api,
@@ -21,7 +19,6 @@ import {
 	type UserMessage,
 } from "@earendil-works/pi-ai";
 import { McpError } from "@earendil-works/pi-mcp";
-import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import {
 	type AcpConfigOption,
@@ -34,11 +31,7 @@ import {
 	getAntigravityOsUser,
 	isAntigravityAuthRequired,
 } from "./antigravity-acp.ts";
-import {
-	type AntigravityInstructions,
-	aliasAntigravitySkills,
-	installAntigravityInstructions,
-} from "./antigravity-instructions.ts";
+import { type AntigravityInstructions, formatAntigravityInstructions } from "./antigravity-instructions.ts";
 import {
 	type AcpFormRequest,
 	type AcpPlanEntry,
@@ -58,8 +51,8 @@ import { BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX } from "./messages.ts"
 interface AcpPermission {
 	sessionId?: string;
 	title?: string;
-	toolCall?: { toolCallId?: string; name?: string; title?: string };
-	subject?: { type: "tool_call"; toolCall: { toolCallId: string; name?: string; title?: string } };
+	toolCall?: { toolCallId?: string; name?: string; title?: string; kind?: string };
+	subject?: { type: "tool_call"; toolCall: { toolCallId: string; name?: string; title?: string; kind?: string } };
 	options: { optionId: string; name: string; kind?: string }[];
 }
 
@@ -96,9 +89,11 @@ export interface AntigravityClient {
 	showCompaction?: (update: AcpCompactionUpdate) => void;
 	/** Serve agy's `fs/*` and `terminal/*` requests in the Pi workspace. */
 	workspace?: (request: AntigravityWorkspaceRequest, signal: AbortSignal) => Promise<unknown>;
-	/** Pi tools agy may call over MCP: those from extensions and the SDK, never Pi's built-in tools. */
+	/** Pi tools agy may call over MCP. */
 	toolNames?: readonly string[];
-	/** Pi's global AGENTS.md and skills, written as agy's global rule and skill files before agy starts. */
+	/** Client workspace working directory, when agy runs on PiServer. */
+	cwd?: string;
+	/** Pi's context files and model-invocable skills, translated into ACP `_meta.antigravity.systemPrompt.append`. */
 	instructions?: AntigravityInstructions;
 	/** Supported prompt extension appended via ACP `_meta.antigravity.systemPrompt.append`. */
 	promptExtension?: string;
@@ -125,6 +120,7 @@ interface Conversation {
 	plans: Map<string | null, AcpPlanEntry[]>;
 	planChanged: boolean;
 	questionToolIds: Set<string>;
+	mcpToolIds: Set<string>;
 	nativeTools: AntigravityNativeTools;
 }
 
@@ -140,10 +136,13 @@ interface ActiveTurn {
 /** Why agy refuses standalone requests outside a Pi session turn. */
 export const ANTIGRAVITY_SESSION_ONLY = `Antigravity requires an active ${ANTIGRAVITY_CLIENT_NAME} session turn. Choose another model for summaries and standalone requests, for example with the compaction.model setting.`;
 
+const ANTIGRAVITY_MCP_TOOL_PREFIX = `mcp_${ANTIGRAVITY_CLIENT_NAME}_`;
+const HOST_WORKSPACE_TOOL_KINDS = new Set(["read", "edit", "delete", "move", "execute", "search"]);
+
 /**
  * A Pi session's live Antigravity conversation. agy owns its instructions, context, and native
- * tools; Pi sends new turns, supported prompt extensions, and handoff context on session start or
- * model switches, while global AGENTS.md and Pi skills reach agy as its own native files.
+ * tools; Pi sends new turns, handoff context on session start or model switches, and translated
+ * prompt extensions, context files, and skills via ACP `systemPrompt.append`.
  */
 export class AntigravityRuntime {
 	private readonly cwd: string;
@@ -262,7 +261,13 @@ export class AntigravityRuntime {
 			(tool) => exposed.has(tool.name) && tool.name !== "todo" && tool.name !== "ask_user_question",
 		);
 		const toolDefinitions = JSON.stringify(tools);
-		const promptExtension = client.promptExtension?.trim() || undefined;
+		const translatedInstructions = formatAntigravityInstructions(client.instructions, {
+			clientCwd: client.cwd,
+			remoteWorkspace: this.host === "PiServer",
+			exposedTools: new Set(tools.map((tool) => tool.name)),
+		});
+		const promptExtension =
+			[client.promptExtension?.trim(), translatedInstructions].filter(Boolean).join("\n\n") || undefined;
 		const history = context.messages.filter((message) => message.role !== "system");
 		if (trailingUserBlocks(history).length === 0) {
 			throw new Error("Antigravity needs a new user message to start a turn");
@@ -361,29 +366,23 @@ export class AntigravityRuntime {
 		signal: AbortSignal,
 	): Promise<{ conversation: Conversation; continuing: boolean }> {
 		await this.close();
-		// agy reads its global rules and skills when it starts, so Pi writes its own there first.
-		if (client.instructions) {
-			await installAntigravityInstructions(
-				this.host === "Pi" ? await aliasAntigravitySkills(client.instructions) : client.instructions,
-				homedir(),
-				join(getAgentDir(), "antigravity-skills.json"),
-			);
-		}
 		if (tools.length > 0) {
 			if (!client.executeTool) throw new Error("Antigravity custom tools require a client tool executor");
 			this.toolServer = await openAntigravityTools(tools, () => this.activeTurn?.executeTool);
 		}
-		// Launch official `agy acp` with tool permission auto-approval for session turns.
-		const acp = new AntigravityAcp(this.cwd, ["--dangerously-skip-permissions"], (method, params) =>
-			this.answerAgent(method, params),
-		);
+		// Standalone Pi runs agy on the user's own host with auto-approved tools.
+		// PiServer runs agy in default mode without --dangerously-skip-permissions so host file/shell
+		// tools remain permission-gated and denied while client MCP tools auto-approve.
+		const acpArgs = this.host === "PiServer" ? [] : ["--dangerously-skip-permissions"];
+		const acp = new AntigravityAcp(this.cwd, acpArgs, (method, params) => this.answerAgent(method, params));
 		this.acp = acp;
 		const { agentCapabilities } = await acp.initialize(signal, {
 			workspace: client.workspace !== undefined,
 			questions: client.answerQuestion !== undefined,
 			compaction: client.showCompaction !== undefined,
 		});
-		if (this.toolServer && !agentCapabilities?.mcpCapabilities?.http) {
+		// agy accepts ACP HTTP MCP servers even when initialize omits mcpCapabilities; fail only on an explicit false.
+		if (this.toolServer && agentCapabilities?.mcpCapabilities?.http === false) {
 			throw new Error("Antigravity CLI does not support ACP HTTP MCP servers. Update agy.");
 		}
 		const baseSessionParams: JsonObject = {
@@ -402,7 +401,7 @@ export class AntigravityRuntime {
 			? { ...baseSessionParams, _meta: { antigravity: { systemPrompt: { append: promptExtension } } } }
 			: baseSessionParams;
 		const session = resumed ?? (await acp.request<AcpSession>("session/new", newSessionParams, signal));
-		if (!resumed) {
+		if (!resumed && this.host !== "PiServer") {
 			session.configOptions = await setConfigOption(acp, session.sessionId, "mode", "auto", signal);
 		}
 		this.conversation = {
@@ -416,6 +415,7 @@ export class AntigravityRuntime {
 			plans: new Map(),
 			planChanged: false,
 			questionToolIds: new Set(),
+			mcpToolIds: new Set(),
 			nativeTools: new AntigravityNativeTools(this.cwd),
 		};
 		return { conversation: this.conversation, continuing: resumed !== undefined };
@@ -487,7 +487,15 @@ export class AntigravityRuntime {
 		if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
 			// agy asks its questions through a tool; Pi records the answer as ask_user_question instead.
 			if (update.name === "ask_question" && update.toolCallId) conversation.questionToolIds.add(update.toolCallId);
-			if (update.toolCallId && !conversation.questionToolIds.has(update.toolCallId)) {
+			// agy also emits tool_call updates for Pi's own MCP server; Pi already displays and records them on tools/call.
+			if (this.toolServer && update.name?.startsWith(ANTIGRAVITY_MCP_TOOL_PREFIX) && update.toolCallId) {
+				conversation.mcpToolIds.add(update.toolCallId);
+			}
+			if (
+				update.toolCallId &&
+				!conversation.questionToolIds.has(update.toolCallId) &&
+				!conversation.mcpToolIds.has(update.toolCallId)
+			) {
 				const change = conversation.nativeTools.apply(update as unknown as AcpToolCallUpdate);
 				this.activeTurn?.client.showToolCall?.(change.display);
 				if (change.record) this.activeTurn?.record(change.record);
@@ -538,6 +546,20 @@ export class AntigravityRuntime {
 						? { outcome: "selected", optionId: String(answer.content.choice) }
 						: { outcome: "cancelled" },
 			};
+		}
+		if (this.host === "PiServer") {
+			const isClientMcpTool =
+				this.toolServer !== undefined &&
+				(toolCall?.name?.startsWith(ANTIGRAVITY_MCP_TOOL_PREFIX) ||
+					(toolCall?.toolCallId !== undefined && this.conversation?.mcpToolIds.has(toolCall.toolCallId)));
+			if (isClientMcpTool) {
+				const allow = request.options.find((option) => option.kind === "allow_once" || option.optionId === "allow");
+				return { outcome: allow ? { outcome: "selected", optionId: allow.optionId } : { outcome: "cancelled" } };
+			}
+			if (toolCall?.kind && HOST_WORKSPACE_TOOL_KINDS.has(toolCall.kind)) {
+				const deny = request.options.find((option) => option.kind === "reject_once" || option.optionId === "deny");
+				return { outcome: deny ? { outcome: "selected", optionId: deny.optionId } : { outcome: "cancelled" } };
+			}
 		}
 		return askPermission(request, title, this.activeTurn?.client, this.activeTurn?.signal);
 	}

@@ -74,7 +74,6 @@ import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import { ANTIGRAVITY_PROVIDER } from "./antigravity-acp.ts";
-import { aliasAntigravitySkills } from "./antigravity-instructions.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
 import { type AcpCompactionUpdate, ANTIGRAVITY_SESSION_ONLY } from "./antigravity-runtime.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
@@ -2992,14 +2991,10 @@ export class AgentSession {
 		const skill = this.resourceLoader.getSkills().skills.find((s) => s.name === skillName);
 		if (!skill) return text; // Unknown skill, pass through
 
-		const location =
-			this.model?.provider === ANTIGRAVITY_PROVIDER
-				? (await aliasAntigravitySkills({ skills: [skill] })).skills[0]
-				: skill;
 		try {
 			const content = readFileSync(skill.filePath, "utf-8");
 			const body = stripFrontmatter(content).trim();
-			const skillBlock = `<skill name="${skill.name}" location="${location.filePath}">\nReferences are relative to ${location.baseDir}.\n\n${body}\n</skill>`;
+			const skillBlock = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n${body}\n</skill>`;
 			return args ? `${skillBlock}\n\n${args}` : skillBlock;
 		} catch (err) {
 			// Emit error like extension commands do

@@ -468,13 +468,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const antigravityTools = settingsManager.getAntigravityTools();
 				const allowAntigravityTool =
 					antigravityTools !== undefined ? createToolNameMatcher(antigravityTools) : undefined;
-				// Expose non-builtin extension/SDK tools (filtered by antigravity.tools when configured);
-				// agy keeps its own native file/terminal tools instead of Pi's built-in ones.
+				const remoteAntigravity = !antigravity;
+				// Standalone agy runs on the same host, so its native file/shell tools access the workspace directly.
+				// PiServer agy runs on the server host without delegating ACP fs/terminal, so expose client workspace
+				// tools alongside extension/SDK tools over MCP (filtered by antigravity.tools when configured).
 				const toolNames = session
 					.getAllTools()
 					.filter(
 						(tool) =>
-							tool.sourceInfo.source !== "builtin" &&
+							(remoteAntigravity || tool.sourceInfo.source !== "builtin") &&
 							(allowAntigravityTool === undefined || allowAntigravityTool(tool.name)),
 					)
 					.map((tool) => tool.name);
@@ -483,6 +485,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					showToolCall: (display) => session.showAntigravityToolCall(display),
 					showCompaction: (update) => session.showAntigravityCompaction(update),
 					toolNames,
+					cwd,
 					answerQuestion: ui
 						? (request, signal) =>
 								answerAntigravityQuestion(
@@ -493,7 +496,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						: undefined,
 					requestPermission: ui ? (title, choices, signal) => ui.select(title, choices, { signal }) : undefined,
 					workspace: (request, signal) => antigravityWorkspace.handle(request, signal),
-					instructions: readAntigravityInstructions(session.resourceLoader, agentDir),
+					instructions: readAntigravityInstructions(session.resourceLoader, agentDir, {
+						includeProjectFiles: remoteAntigravity,
+					}),
 					promptExtension: session.getAntigravityPromptExtension(toolNames),
 				};
 				return antigravity

@@ -2,12 +2,8 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
-import {
-	ANTIGRAVITY_CLIENT_NAME,
-	AntigravityRuntime,
-	type AntigravitySavedConversation,
-} from "@earendil-works/pi-coding-agent/antigravity";
+import { join } from "node:path";
+import { AntigravityRuntime, type AntigravitySavedConversation } from "@earendil-works/pi-coding-agent/antigravity";
 import { PiServerError, PiServerErrorCode } from "./error-codes.ts";
 
 const IDLE_SESSION_MS = 60 * 60 * 1000;
@@ -30,12 +26,11 @@ export class AntigravitySessions {
 	}
 
 	/**
-	 * The agy session's working directory: the Pi workspace when this machine has it, else an
-	 * empty directory, so agy never works in PiServer's own directory.
+	 * The isolated working directory for agy on PiServer: always separate from host projects
+	 * so client workspace reads, skills, and AGENTS.md never mix with the server host's files.
 	 */
-	cwd(clientCwd: string | undefined): string {
-		if (clientCwd && isAbsolute(clientCwd) && existsSync(clientCwd)) return clientCwd;
-		const workspace = join(homedir(), `.${ANTIGRAVITY_CLIENT_NAME}`, "antigravity-workspace");
+	cwd(): string {
+		const workspace = join(homedir(), ".pi", "antigravity-workspace");
 		mkdirSync(workspace, { recursive: true });
 		return workspace;
 	}

@@ -75,9 +75,38 @@ export interface AcpClientFeatures {
 
 type AcpHandler = (method: string, params: unknown) => Promise<unknown> | unknown;
 
+const LOOPBACK_NO_PROXY_HOSTS = ["127.0.0.1", "localhost", "::1"] as const;
+
+function buildAgyEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...baseEnv };
+	const existing: string[] = [];
+	for (const key of Object.keys(env)) {
+		if (key.toLowerCase() === "no_proxy") {
+			if (env[key]) existing.push(env[key]);
+			delete env[key];
+		}
+	}
+	const entries = existing
+		.flatMap((value) => value.split(","))
+		.map((entry) => entry.trim())
+		.filter(Boolean);
+	const seen = new Set(entries.map((entry) => entry.toLowerCase()));
+	for (const host of LOOPBACK_NO_PROXY_HOSTS) {
+		if (!seen.has(host)) {
+			entries.push(host);
+			seen.add(host);
+		}
+	}
+	const value = entries.join(",");
+	env.NO_PROXY = value;
+	if (process.platform !== "win32") env.no_proxy = value;
+	return env;
+}
+
 function spawnAgy(args: string[], cwd: string) {
 	return spawn(process.env.PI_ANTIGRAVITY_CLI ?? "agy", ["acp", ...args], {
 		cwd,
+		env: buildAgyEnv(),
 		windowsHide: true,
 		detached: process.platform !== "win32",
 	});

@@ -1544,7 +1544,7 @@ async function handleStream(
 	let agySession: ReturnType<AntigravitySessions["begin"]> | undefined;
 	if (agy) {
 		try {
-			agySession = config.antigravity.begin(body.sessionId, config.antigravity.cwd(agy.cwd));
+			agySession = config.antigravity.begin(body.sessionId, config.antigravity.cwd());
 		} catch (error) {
 			const { message, code } = error as PiServerError;
 			sendError(res, 409, message, code);
@@ -1696,6 +1696,7 @@ async function handleStream(
 					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_compaction", update);
 				},
 				toolNames: agy.tools ?? [],
+				cwd: agy.cwd,
 				instructions: agy.instructions,
 				promptExtension: typeof agy.promptExtension === "string" ? agy.promptExtension : undefined,
 			};
@@ -1849,7 +1850,7 @@ async function handlePostRequest(
 		return true;
 	}
 	if (pathname === "/api/antigravity/logout") {
-		await logoutAntigravity(config.antigravity.cwd(undefined), AbortSignal.timeout(15_000));
+		await logoutAntigravity(config.antigravity.cwd(), AbortSignal.timeout(15_000));
 		await config.antigravityCatalog.refresh();
 		sendJson(res, 200, { loggedIn: false });
 		return true;
@@ -2246,7 +2247,7 @@ export function createPiServer(
 		...serverConfig,
 		accounts: accountsOverride ?? new ServerAccounts(serverConfig.accountStoreDir),
 		antigravity,
-		antigravityCatalog: new AntigravityCatalog(() => antigravity.cwd(undefined)),
+		antigravityCatalog: new AntigravityCatalog(() => antigravity.cwd()),
 		contexts: new ContextStore(serverConfig.sessionStoreDir),
 		viewer,
 		deletingSessions: new Map(),

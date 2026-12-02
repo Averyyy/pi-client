@@ -1,15 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
-import {
-	copyFileSync,
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -73,7 +64,7 @@ function argvTrace(): string[][] {
 
 /** Give the server's agy workspace the fixture CLI and return the requested session store. */
 function serverStore(name: string): string {
-	const workspace = join(cwd, "home", ".avery-ui", "antigravity-workspace");
+	const workspace = join(cwd, "home", ".pi", "antigravity-workspace");
 	mkdirSync(workspace, { recursive: true });
 	copyFileSync(join(cwd, "acp"), join(workspace, "acp"));
 	return join(cwd, name);
@@ -645,9 +636,12 @@ describe("Antigravity ACP", () => {
 			]);
 			expect(statuses).toEqual([200, 200, 409, 200]);
 			const acp = trace().slice(discovery);
-			// The restarted process loads the saved agy session and receives only the new prompt.
+			// The restarted process loads the saved agy session in PiServer's isolated workspace and receives only the new prompt.
 			expect(acp.filter((entry) => entry.method === "session/load").map((entry) => entry.params)).toEqual([
-				expect.objectContaining({ sessionId: "mock-agy-session", cwd }),
+				expect.objectContaining({
+					sessionId: "mock-agy-session",
+					cwd: join(cwd, "home", ".pi", "antigravity-workspace"),
+				}),
 			]);
 			const prompts = acp.filter((entry) => entry.method === "session/prompt").map((entry) => entry.params);
 			expect(prompts.slice(0, 2)).toEqual([
@@ -686,7 +680,7 @@ describe("Antigravity ACP", () => {
 		await vi.waitFor(() => expect(released).toBe(true));
 	});
 
-	it("writes the global AGENTS.md and Pi skills as agy's native files, and still prompts only the user's input", async () => {
+	it("translates global AGENTS.md and Pi skills into ACP systemPrompt.append without writing host files", async () => {
 		signedIn();
 		const runtime = await createRuntime();
 		const discovery = trace().length;
@@ -729,20 +723,21 @@ describe("Antigravity ACP", () => {
 			await session.bindExtensions({ mode: "tui" });
 			await session.prompt("read-skill review");
 			expect(session.messages.at(-1)).toMatchObject({
-				content: expect.arrayContaining([
-					{ type: "text", text: JSON.stringify(["Read review: keep .pi in user content.", "written"]) },
-				]),
+				content: expect.arrayContaining([{ type: "text", text: "Read review: keep .pi in user content." }]),
 			});
-			expect(readFileSync(join(dirname(skillPath("review")), "result.txt"), "utf8")).toBe("written");
 			await session.prompt("/skill:manual use .pi verbatim");
 			const gemini = join(cwd, "home", ".gemini");
-			// agy reads the project's AGENTS.md itself; Pi adds only the global one.
-			expect(readFileSync(join(gemini, "config", "rules", "avery-ui-agents.md"), "utf8")).toBe("Global rules");
-			expect(readdirSync(join(gemini, "antigravity-cli", "skills"))).toEqual(["review"]);
-			expect(readFileSync(join(gemini, "antigravity-cli", "skills", "review", "SKILL.md"), "utf8")).toContain(
-				`read its instructions in \`${join(cwd, "home", ".avery-ui", "skills", "review", "SKILL.md")}\``,
-			);
+			expect(existsSync(join(gemini, "config", "rules", "avery-ui-agents.md"))).toBe(false);
+			expect(existsSync(join(gemini, "antigravity-cli", "skills"))).toBe(false);
+			expect(existsSync(join(cwd, "home", ".avery-ui", "skills"))).toBe(false);
 			const requests = trace().slice(discovery);
+			const sessionNew = requests.find((entry) => entry.method === "session/new");
+			const appended = (sessionNew?.params as { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } })
+				?._meta?.antigravity?.systemPrompt?.append;
+			expect(appended).toContain("Global rules");
+			expect(appended).not.toContain("Project rules");
+			expect(appended).toContain(`<location>${skillPath("review")}</location>`);
+			expect(appended).not.toContain("<name>manual</name>");
 			expect(requests.filter((entry) => entry.method === "session/prompt").map((entry) => entry.params)).toEqual([
 				{ sessionId: "mock-agy-session", prompt: [{ type: "text", text: "read-skill review" }] },
 				{
@@ -750,7 +745,7 @@ describe("Antigravity ACP", () => {
 					prompt: [
 						{
 							type: "text",
-							text: `<skill name="manual" location="${join(cwd, "home", ".avery-ui", "skills", "manual", "SKILL.md")}">\nReferences are relative to ${join(cwd, "home", ".avery-ui", "skills", "manual")}.\n\nRead manual: keep .pi in user content.\n</skill>\n\nuse .pi verbatim`,
+							text: `<skill name="manual" location="${skillPath("manual")}">\nReferences are relative to ${dirname(skillPath("manual"))}.\n\nRead manual: keep .pi in user content.\n</skill>\n\nuse .pi verbatim`,
 						},
 					],
 				},
@@ -761,7 +756,7 @@ describe("Antigravity ACP", () => {
 		}
 	});
 
-	it("writes the client's instructions as agy's native files on the PiServer host", async () => {
+	it("translates client instructions on PiServer and reads remote client skills through MCP", async () => {
 		signedIn();
 		vi.stubEnv("PI_SERVER_MODE", "true");
 		vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
@@ -776,24 +771,44 @@ describe("Antigravity ACP", () => {
 			),
 		);
 		const models = await createRuntime();
-		const baseDir = join(cwd, "home", ".pi", "agent", "skills", "deploy");
-		mkdirSync(baseDir, { recursive: true });
-		writeFileSync(join(baseDir, "SKILL.md"), "Client deploy");
-		const workspace = new AntigravityWorkspace(cwd);
+		const remoteSkillPath = "/remote-client/.pi/agent/skills/deploy/SKILL.md";
+		const readCalls: string[] = [];
 		const stream = await streamPiServerAntigravity(
 			models.getModel(providerId, "gemini-test")!,
-			normalizeContext({ messages: [{ role: "user", content: "read-skill deploy", timestamp: 1 }] }),
-			{ sessionId: "instructions-session" },
+			normalizeContext({
+				tools: [
+					{ name: "read", description: "Read file", parameters: Type.Object({ path: Type.String() }) },
+					{ name: "ssh_list", description: "List ssh", parameters: Type.Object({}) },
+				],
+				messages: [{ role: "user", content: "read-skill deploy", timestamp: 1 }],
+			}),
+			{ sessionId: "instructions-session", antigravityCwd: "/remote-client/project" },
 			{
-				workspace: (request, signal) => workspace.handle(request, signal),
+				toolNames: ["read", "ssh_list"],
+				executeTool: async (call) => {
+					if (call.name === "read") {
+						const path = String(call.arguments.path);
+						readCalls.push(path);
+						return {
+							toolCall: call,
+							result: { content: [{ type: "text", text: "Client deploy instructions" }], details: {} },
+							isError: false,
+						};
+					}
+					return {
+						toolCall: call,
+						result: { content: [{ type: "text", text: "ok" }], details: {} },
+						isError: false,
+					};
+				},
 				instructions: {
-					agentsFile: { path: "/client/.pi/agent/AGENTS.md", content: "Client rules" },
+					agentsFile: { path: "/remote-client/.pi/agent/AGENTS.md", content: "Client rules" },
 					skills: [
 						{
 							name: "deploy",
 							description: "Deploy the app",
-							filePath: join(baseDir, "SKILL.md"),
-							baseDir,
+							filePath: remoteSkillPath,
+							baseDir: "/remote-client/.pi/agent/skills/deploy",
 						},
 					],
 				},
@@ -801,16 +816,123 @@ describe("Antigravity ACP", () => {
 		);
 		expect(await stream.result()).toMatchObject({
 			stopReason: "stop",
-			content: expect.arrayContaining([{ type: "text", text: JSON.stringify(["Client deploy", "written"]) }]),
+			content: expect.arrayContaining([{ type: "text", text: "Client deploy instructions" }]),
 		});
-		workspace.close();
-		expect(readFileSync(join(baseDir, "result.txt"), "utf8")).toBe("written");
+		expect(readCalls).toEqual([remoteSkillPath]);
 		const gemini = join(cwd, "home", ".gemini");
-		expect(readFileSync(join(gemini, "config", "rules", "avery-ui-agents.md"), "utf8")).toContain("Client rules");
-		// The declaration points at the client's file, which agy reads through the client's workspace.
-		expect(readFileSync(join(gemini, "antigravity-cli", "skills", "deploy", "SKILL.md"), "utf8")).toContain(
-			`\`${join(cwd, "home", ".avery-ui", "skills", "deploy", "SKILL.md")}\``,
+		expect(existsSync(join(gemini, "config", "rules", "avery-ui-agents.md"))).toBe(false);
+		expect(existsSync(join(gemini, "antigravity-cli", "skills"))).toBe(false);
+		const sessionNew = trace().findLast((entry) => entry.method === "session/new");
+		expect(sessionNew?.params).toMatchObject({
+			cwd: join(cwd, "home", ".pi", "antigravity-workspace"),
+		});
+		const appended = (sessionNew?.params as { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } })
+			?._meta?.antigravity?.systemPrompt?.append;
+		expect(appended).toContain("Client rules");
+		expect(appended).toContain("mcp_avery-ui_read");
+		expect(appended).toContain(`<location>${remoteSkillPath}</location>`);
+	});
+
+	it("isolates PiServer agy cwd, injects project AGENTS.md, and exposes client workspace tools over MCP", async () => {
+		signedIn();
+		vi.stubEnv("PI_SERVER_MODE", "true");
+		vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+		vi.stubEnv(
+			"PI_SERVER_URL",
+			await listen(
+				createPiServer({
+					sessionStoreDir: serverStore("server"),
+					accountStoreDir: join(cwd, "accounts"),
+					authToken: "fixture",
+				}),
+			),
 		);
+		const models = await createRuntime();
+		const agentDir = join(cwd, "home", ".pi", "agent");
+		const skillPath = join(agentDir, "skills", "project-skill", "SKILL.md");
+		mkdirSync(dirname(skillPath), { recursive: true });
+		writeFileSync(skillPath, "Live client skill body");
+		const skill: Skill = {
+			name: "project-skill",
+			description: "Project helper",
+			filePath: skillPath,
+			baseDir: dirname(skillPath),
+			sourceInfo: createSyntheticSourceInfo(skillPath, { source: "user" }),
+			disableModelInvocation: false,
+		};
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: models.getModel(providerId, "gemini-test")!,
+			modelRuntime: models,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: {
+				...createTestResourceLoader(),
+				getAgentsFiles: () => ({
+					agentsFiles: [
+						{ path: join(agentDir, "AGENTS.md"), content: "Global client rule" },
+						{ path: join(cwd, "AGENTS.md"), content: "Repo client rule" },
+					],
+				}),
+				getSkills: () => ({ skills: [skill], diagnostics: [] }),
+			},
+			autoSessionName: false,
+		});
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			const before = trace().length;
+			await session.prompt("read-skill project-skill");
+			expect(session.messages.at(-1)).toMatchObject({
+				content: expect.arrayContaining([
+					{ type: "text", text: expect.stringContaining("Live client skill body") },
+				]),
+			});
+			const sessionNew = trace()
+				.slice(before)
+				.find((entry) => entry.method === "session/new");
+			// Even though `cwd` exists locally in tests, PiServer isolates agy in ~/.pi/antigravity-workspace.
+			expect(sessionNew?.params).toMatchObject({
+				cwd: join(cwd, "home", ".pi", "antigravity-workspace"),
+				mcpServers: [expect.objectContaining({ name: "avery-ui" })],
+			});
+			const appended = (sessionNew?.params as { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } })
+				?._meta?.antigravity?.systemPrompt?.append;
+			expect(appended).toContain("Global client rule");
+			expect(appended).toContain("Repo client rule");
+			expect(appended).toContain("`mcp_avery-ui_read`");
+			expect(appended).toContain("`mcp_avery-ui_edit`");
+			expect(appended).toContain("`mcp_avery-ui_write`");
+			expect(appended).toContain("`mcp_avery-ui_bash`");
+			expect(appended).toContain(`<location>${skillPath}</location>`);
+			// PiServer runs agy without --dangerously-skip-permissions and without mode=auto.
+			expect(argvTrace().at(-1)).toEqual([]);
+			expect(trace().slice(before)).not.toContainEqual(
+				expect.objectContaining({
+					method: "session/set_config_option",
+					params: expect.objectContaining({ configId: "mode" }),
+				}),
+			);
+
+			// PiServer hard-denies host workspace tools and auto-approves client MCP tools without prompting the client.
+			const promptPermission = vi.fn(async () => "Allow");
+			await session.bindExtensions({ mode: "tui", uiContext: createTestUiContext({ select: promptPermission }) });
+			await session.prompt("server-gate");
+			const gateReply = session.messages.at(-1);
+			const gateText =
+				gateReply?.role === "assistant"
+					? gateReply.content.find((block) => block.type === "text")?.text
+					: undefined;
+			expect(JSON.parse(gateText ?? "{}")).toEqual({
+				host: { outcome: "selected", optionId: "deny" },
+				mcp: { outcome: "selected", optionId: "allow" },
+			});
+			expect(promptPermission).not.toHaveBeenCalled();
+		} finally {
+			session.dispose();
+			await Promise.all([closePiServerObserver(session), ...close.mock.results.map(({ value }) => value)]);
+		}
 	});
 
 	it("keeps automatic session naming out of the live agy conversation", async () => {
@@ -1309,6 +1431,57 @@ describe("Antigravity ACP", () => {
 		} finally {
 			session.dispose();
 			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it("rejects ACP HTTP MCP tools only when initialize explicitly reports mcpCapabilities.http as false", async () => {
+		signedIn();
+		vi.stubEnv("PI_ACP_FIXTURE_MCP_HTTP", "false");
+		const runtime = await createRuntime();
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		const adapter = new AntigravityRuntime(cwd);
+		const context = normalizeContext({
+			tools: [{ name: "lookup", description: "Find an answer", parameters: Type.Object({ key: Type.String() }) }],
+			messages: [{ role: "user", content: "custom", timestamp: 1 }],
+		});
+		try {
+			const rejected = await adapter
+				.stream(
+					model,
+					context,
+					{},
+					{
+						toolNames: ["lookup"],
+						executeTool: async (call) => ({
+							toolCall: call,
+							result: { content: [{ type: "text", text: "ok" }], details: {} },
+							isError: false,
+						}),
+					},
+				)
+				.result();
+			expect(rejected).toMatchObject({
+				stopReason: "error",
+				errorMessage: "Antigravity CLI does not support ACP HTTP MCP servers. Update agy.",
+			});
+
+			// Turns without exposed MCP tools still run when mcpCapabilities.http is false.
+			const allowed = await adapter
+				.stream(
+					model,
+					normalizeContext({ messages: [{ role: "user", content: "hello", timestamp: 2 }] }),
+					{},
+					{
+						toolNames: [],
+					},
+				)
+				.result();
+			expect(allowed).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "thinking" }, { type: "text", text: "gemini-test: hello" }],
+			});
+		} finally {
+			await adapter.close();
 		}
 	});
 
