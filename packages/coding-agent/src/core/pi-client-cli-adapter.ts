@@ -16,8 +16,8 @@ export function isPiClientMode(): boolean {
 	return process.env.PI_SERVER_MODE === "true";
 }
 
-export function getCliBinName(): string {
-	return isPiClientMode() ? PI_CLIENT_BIN : "pi";
+export function getCliBinName(localName = "pi"): string {
+	return isPiClientMode() ? PI_CLIENT_BIN : localName;
 }
 
 export function getPiClientCliShimDir(): string | undefined {

@@ -18,7 +18,9 @@
 - After completing implementation work, add any reusable lessons from the task to this `AGENTS.md` so future agents do not rediscover the same rule.
 - Before recommending a fix design, check how sibling implementations (other adapters, providers, commands) handle the same concern, and follow that pattern. If you deviate, say why.
 - No `any` unless absolutely necessary.
+- Never tell the members of a typed union apart with `in` (`"report" in entry`): make it a tagged union (a `kind` field) and switch on the tag. `in` is only for values of unknown type at a trust boundary (wire input, files, Node errors), for feature detection, and for stored or frozen wire formats that a version bump would have to change (say so in a comment).
 - No runtime checks of values whose types TypeScript already guarantees (no `typeof`/`instanceof`/`Array.isArray`/shape guards on typed parameters, typed callback results or typed declarations). Validate only at decided trust boundaries (wire input, schema-checked arguments and params).
+- Never compare values by serializing them (`JSON.stringify`, canonical JSON, a joined text key): it allocates on every comparison, also when nothing changed. Compare by identity where the value is shared, else field by field (a set of names: same size and each name in the other). Where a text key is unavoidable (a `Map` key), build it once and keep it.
 - Inline single-line helpers that have only one call site.
 - Check node_modules for external API types; don't guess.
 - **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only.
@@ -27,7 +29,7 @@
 - Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
 - Always ask before removing functionality or code that appears intentional.
 - Do not preserve backward compatibility unless the user asks for it.
-- Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `DEFAULT_EDITOR_KEYBINDINGS` or `DEFAULT_APP_KEYBINDINGS` so they stay configurable.
+- Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `TUI_KEYBINDINGS` (`packages/tui`) or `APP_KEYBINDINGS` (`packages/coding-agent`) so they stay configurable.
 - Never modify `packages/ai/src/models.generated.ts` directly; update the catalog definitions in `packages/ai/catalog/` instead (see its README), then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes. The generated model data in `packages/ai/src/providers/data/` is gitignored: never stage it, and don't look for it in git history.
 
 ## Chord v2 Code Style
@@ -235,6 +237,10 @@ Binding for Chord v2 (`packages/chord/src/`) and its tests, when writing and whe
   `npx --yes npm@11 trust github @averyyy/<package> --file publish-averyyy-npm.yml --repo Averyyy/pi-client --env npm-publish --allow-publish`.
 - Before relying on remote publishing, verify every package in the script has trusted publishing configured. A release-triggered publish can fail with `404 Not Found ... or you do not have permission` when the package lacks the trusted publisher. For a new package such as `@averyyy/pi-tui`, `npm trust github ... --allow-publish` can grant the workflow `createPackage` permission before the first publish.
 
+## Reviews
+
+- When reviewers (subagents or other sessions) report while others are still reviewing, do not summarize or relay their findings piecemeal. Wait until every report is in, then give one report that covers all of them.
+
 ## Commands
 
 - Runtime commands that exit before a prompt must dispose the session and observer; on Windows, set the exit code and return so Node drains asynchronous handle cleanup.
@@ -405,6 +411,7 @@ For the Averyyy fork's combined release publication and local PiServerAtStartup 
 ## Upstream Sync
 
 - This fork only consumes the upstream pi.dev model catalog. Keep generation, validation, and upstream release compatibility checks enabled, but gate the catalog publication job to `earendil-works/pi`; do not configure fork R2 credentials or change the runtime catalog default.
+- Pin the fork's Nix catalog to the APIs in its merged upstream release. Automatic pin refresh from upstream main belongs to the upstream repository.
 - Keep `packages/pi-client/package.json` `piClient.basePiVersion` and `basePiCommit` aligned with the merged formal release tag, and run the client wrapper's update tests.
 - Compare released upstream changelog sections against the tag in the client manifest. Keep historical fork entries in the fork package changelogs.
 - Remote CLI model selection combines pi-server's cached public pi.dev catalogs and client model configuration with the server-owned Devin and Antigravity CLI catalogs. Only configured providers request public catalogs.
@@ -434,6 +441,8 @@ For the Averyyy fork's combined release publication and local PiServerAtStartup 
 - Cloud Code Assist Claude tool parameters use Google's Schema subset: traverse schema-valued properties, items, and anyOf without rewriting property names or literal default/example data. Encode string constants as singleton enums and collapse pure string enum unions to a single enum. Retain unrepresentable numeric bounds, pattern properties, and other constants as exact description constraints; preserve the original local JSON Schema.
 - Cache-warming `UsageEntry` records are local metadata, not legacy pi-server tree entries. Before sending a legacy tree, omit them and reconnect parent and leaf IDs across omitted usage entries.
 - When upstream removes an old eval harness or native dependency, accept the deletion only after checking fork-specific references; regenerate the root lockfile afterward so retained fork workspaces and aliases are represented.
+- Keep shared message types in the retained agent harness when upstream changes a role's fields. The coding-agent and harness must render the same persisted fields and use a single role declaration.
+- Stub Antigravity catalog discovery in tests for other server-owned accounts so an installed agy and its live login cannot change the fixture.
 
 ## User Override
 

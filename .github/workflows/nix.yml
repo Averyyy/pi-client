@@ -71,8 +71,8 @@ jobs:
         id: pin
         run: |
           set -euo pipefail
-          # A release tag must build with its committed pin; it cannot be changed.
-          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+          # Fork releases follow the catalog API of their pinned upstream tag.
+          if [[ "${GITHUB_REPOSITORY}" == "earendil-works/pi" && "${GITHUB_REF_TYPE}" != "tag" ]]; then
             node scripts/update-model-catalog-pin.mjs --if-stale
           fi
           revision="$(node -p 'require("./nix/model-catalog.json").revision')"

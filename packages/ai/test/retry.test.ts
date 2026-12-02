@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
 import { isRetryableAssistantError, type RetryPolicy, retryAssistantCall, retryDelayMs } from "../src/utils/retry.ts";
@@ -141,9 +142,28 @@ describe("provider retry classification", () => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 	});
 
+	it.each([
+		// Regression for #12227: gateway mid-stream `event: error` frames without a status code.
+		"The provider is temporarily unavailable. Retry shortly.",
+		"The upstream provider is temporarily unavailable. Try again shortly.",
+		"The provider ended the response before it was complete.",
+		"The connection to the provider was reset. Retry shortly.",
+		"The provider reported a failure while generating the response.",
+	])("matches gateway provider failure wording: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
 	it("matches gateway wording for a closed connection", () => {
 		// Regression for #12064.
 		const errorMessage = '{"type":"error","error":{"type":"api_error","message":"Connection closed."}}';
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it.each([
+		"Your request rate increased too quickly",
+		"Request rate increased too quickly. To ensure system stability, please adjust your client logic to scale requests more smoothly over time.",
+	])("matches request-rate throttle wording: %s", (errorMessage) => {
+		// Regression for #12240 and #2952.
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 	});
 
@@ -162,7 +182,7 @@ describe("provider retry classification", () => {
 		},
 	);
 
-	it.each(["This operation was aborted", "Request was cancelled"])(
+	it.each(["The operation was aborted", "This operation was aborted", "Request was cancelled"])(
 		"keeps cancellation errors non-retryable: %s",
 		(errorMessage) => {
 			expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
@@ -174,6 +194,10 @@ describe("provider retry classification", () => {
 			"invalid_api_key",
 			"Error: Upstream service temporarily unavailable. Please try again later.",
 			"Provider failed, please try again&#x20;",
+			"Provider unavailable for this model",
+			"The provider is unavailable in your region",
+			'{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}',
+			"Provider finish_reason: content_filter",
 		]) {
 			expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 		}
@@ -228,6 +252,14 @@ describe("provider retry classification", () => {
 				fauxAssistantMessage("", { stopReason: "error", errorMessage: "524 status code (no body)" }),
 			),
 		).toBe(true);
+		expect(
+			isRetryableAssistantError(
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "525 <!DOCTYPE html><title>SSL handshake failed</title>",
+				}),
+			),
+		).toBe(true);
 		expect(isRetryableAssistantError(fauxAssistantMessage("not an error"))).toBe(false);
 	});
 
@@ -236,6 +268,22 @@ describe("provider retry classification", () => {
 		"400 image exceeds 5 MB maximum: 5316784 bytes > 5242880 bytes",
 	])("retries non-limit provider errors with embedded numbers: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it.each([
+		"Unable to process request. Repeat the request later.",
+		"waited 73.4s in queue, reaching this model's admission ceiling of 60s; retry after the hinted delay",
+		'{"type":"error","error":{"details":null,"type":"api_error","message":"Unable to complete this request right now. Please try again."},"request_id":"req_011CgfE1bTgPTDsor4TsApFv"}',
+		"Provider finish_reason: error",
+		"Provider returned an empty response",
+		"Upstream error from Relace: The model stopped before completing the response.",
+	])("retries temporary provider failures: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it("does not retry wrapped quota errors", () => {
+		const errorMessage = '{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}';
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
 });
 
@@ -325,19 +373,22 @@ describe("retryAssistantCall", () => {
 		expect(onRetryScheduled.mock.calls.map((call) => call[2])).toEqual([10, 15, 15, 15]);
 	});
 
-	it("stops retrying once a call succeeds", async () => {
+	// Regression for #10506.
+	it("stops retrying once a call succeeds and removes backoff abort listeners", async () => {
+		const controller = new AbortController();
 		let n = 0;
 		const produce = vi.fn(async () => {
 			n++;
-			return n < 3
+			return n < 4
 				? fauxAssistantMessage("", { stopReason: "error", errorMessage: "terminated" })
 				: fauxAssistantMessage("recovered");
 		});
 		const onRetryFinished = vi.fn();
-		const res = await retryAssistantCall(produce, enabled, undefined, { onRetryFinished });
+		const res = await retryAssistantCall(produce, enabled, controller.signal, { onRetryFinished });
 		expect(res.content).toEqual([{ type: "text", text: "recovered" }]);
-		expect(produce).toHaveBeenCalledTimes(3);
-		expect(onRetryFinished).toHaveBeenCalledWith(true, 2);
+		expect(produce).toHaveBeenCalledTimes(4);
+		expect(onRetryFinished).toHaveBeenCalledWith(true, 3);
+		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
 	});
 
 	it("reports an aborted retried call as unsuccessful", async () => {

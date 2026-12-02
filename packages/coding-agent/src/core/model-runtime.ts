@@ -694,9 +694,17 @@ export class ModelRuntime implements Models {
 	}
 
 	getError(): string | undefined {
+		const configError = this.getConfigError();
+		const catalogError = this.getCatalogError();
+		return configError && catalogError ? `${configError}\n\n${catalogError}` : (configError ?? catalogError);
+	}
+
+	getConfigError(): string | undefined {
+		return this.config.getError();
+	}
+
+	getCatalogError(): string | undefined {
 		const errors: string[] = [];
-		const configError = this.config.getError();
-		if (configError) errors.push(configError);
 		for (const [providerId, error] of this.compositionErrors) {
 			errors.push(`Provider "${providerId}": ${error}`);
 		}
@@ -883,7 +891,12 @@ export class ModelRuntime implements Models {
 				: { configured: false };
 		}
 		if (this.credentials.hasRuntimeApiKey(providerId)) return { configured: true, source: "runtime" };
-		if (this.snapshot.storedProviders.has(providerId)) return { configured: true, source: "stored" };
+		// A stored credential owns the provider, so it is configured only when it resolves. A failing
+		// `!command` key leaves it unresolved, and requests fail with it (#12164). The source still says
+		// that a stored credential exists, so the UI can tell this apart from no credential at all.
+		if (this.snapshot.storedProviders.has(providerId)) {
+			return { configured: this.snapshot.configuredProviders.has(providerId), source: "stored" };
+		}
 		const configured = configuredRequestAuthStatus(
 			this.config.getProvider(providerId),
 			this.extensionProviders.get(providerId),

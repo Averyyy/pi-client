@@ -52,6 +52,8 @@ import {
 import { cloudflareWorkersAISystemOneApi } from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one.lazy";
 import { llamaCppClassifyApi } from "@earendil-works/pi-ai/api/llama-cpp-classify.lazy";
 import { openAIDecisionsApi } from "@earendil-works/pi-ai/api/openai-decisions.lazy";
+import { piDecisionApi } from "@earendil-works/pi-ai/api/pi-decision.lazy";
+import { piImageApi } from "@earendil-works/pi-ai/api/pi-image.lazy";
 import { typesafeSystemOneApi } from "@earendil-works/pi-ai/api/typesafe-system-one.lazy";
 import {
 	getBuiltinProviderForModel,
@@ -2037,6 +2039,7 @@ const CLASSIFIER_APIS: Record<string, ProviderClassifier> = {
 	"cloudflare-workers-ai-system-one": cloudflareWorkersAISystemOneApi(),
 	"llama-cpp-classify": llamaCppClassifyApi(),
 	"openai-decisions": openAIDecisionsApi(),
+	"pi-decision": piDecisionApi(),
 };
 
 interface ModelOperationBody {
@@ -2203,7 +2206,7 @@ function resolveOperationModels(models: Models, model: AnyModel, options?: Image
 		},
 	};
 	if (model.type === "image") {
-		const api = getImagesApiProvider(model.api);
+		const api = model.api === "pi-image" ? piImageApi() : getImagesApiProvider(model.api);
 		if (!api) throw new Error(`No image API registered on pi-server: ${model.api}`);
 		requestModels.setProvider(
 			createProvider({ id: model.provider, models: [model], auth, images: { [model.api]: api } }),

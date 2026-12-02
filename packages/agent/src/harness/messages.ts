@@ -24,6 +24,8 @@ export interface BashExecutionMessage {
 	cancelled: boolean;
 	truncated: boolean;
 	fullOutputPath?: string;
+	/** Why the full output could not be saved, when it was truncated. */
+	fullOutputError?: string;
 	timestamp: number;
 	excludeFromContext?: boolean;
 }
@@ -72,10 +74,17 @@ export function bashExecutionToText(msg: BashExecutionMessage): string {
 	} else if (msg.exitCode !== null && msg.exitCode !== undefined && msg.exitCode !== 0) {
 		text += `\n\nCommand exited with code ${msg.exitCode}`;
 	}
-	if (msg.truncated && msg.fullOutputPath) {
-		text += `\n\n[Output truncated. Full output: ${msg.fullOutputPath}]`;
+	if (msg.truncated) {
+		text += `\n\n[${bashTruncationNote(msg)}]`;
 	}
 	return text;
+}
+
+/** Describe where truncated bash output was saved or why the save failed. */
+export function bashTruncationNote(msg: Pick<BashExecutionMessage, "fullOutputPath" | "fullOutputError">): string {
+	if (msg.fullOutputPath) return `Output truncated. Full output: ${msg.fullOutputPath}`;
+	if (msg.fullOutputError) return `Output truncated. Could not save the full output: ${msg.fullOutputError}`;
+	return "Output truncated";
 }
 
 export function createBranchSummaryMessage(

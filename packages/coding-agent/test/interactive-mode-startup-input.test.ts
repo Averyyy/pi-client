@@ -37,7 +37,7 @@ type StartupRunContext = {
 	init: () => Promise<void>;
 	session: {
 		model?: { provider: string; id: string; api: string };
-		modelRuntime: Pick<ModelRuntime, "refresh" | "getError">;
+		modelRuntime: Pick<ModelRuntime, "refresh" | "getCatalogError">;
 	};
 	options: InteractiveModeOptions;
 	version: string;
@@ -135,7 +135,7 @@ describe("InteractiveMode startup model catalog", () => {
 			init: async () => {},
 			session: {
 				model: { provider: "unknown", id: "unknown", api: "unknown" },
-				modelRuntime: { refresh: vi.fn(refresh), getError: () => catalogError },
+				modelRuntime: { refresh: vi.fn(refresh), getCatalogError: () => catalogError },
 			},
 			options: {},
 			version: "1.0.0",

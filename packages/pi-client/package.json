@@ -4,8 +4,8 @@
 	"description": "Lightweight CLI wrapper that connects to a pi-server instance",
 	"type": "module",
 	"piClient": {
-		"basePiVersion": "1.6.0",
-		"basePiCommit": "faac585884ae2c013a6b1400f3e9e77f10b34bac"
+		"basePiVersion": "1.7.0",
+		"basePiCommit": "fb0fe823539f6d04850f6e34748c01f01f212e1f"
 	},
 	"bin": {
 		"pi-client": "bin/pi-client.js"
@@ -25,7 +25,7 @@
 		"prepublishOnly": "npm run build"
 	},
 	"dependencies": {
-		"@earendil-works/pi-coding-agent": "npm:@averyyy/pi-coding-agent@1.5.2-piclient.4"
+		"@earendil-works/pi-coding-agent": "npm:@averyyy/pi-coding-agent@1.6.0-piclient.10"
 	},
 	"devDependencies": {
 		"shx": "0.4.0",

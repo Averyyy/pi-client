@@ -39,7 +39,7 @@ import { createPiServer } from "../../pi-server/src/server.ts";
 import { clearAllSessions } from "../../pi-server/src/session-store.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
-import { resetAllSessionTracking } from "../src/core/pi-server-client.ts";
+import { classifyPiServer, generateImagesPiServer, resetAllSessionTracking } from "../src/core/pi-server-client.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -695,6 +695,48 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 		expect(runtime.getModel("native-client", "account-discovered")).toEqual(discovered[0]);
 		expect((await runtime.getAvailable("native-client"))[0]?.id).toBe("account-discovered");
 		expect(requests.every((request) => !request.path.startsWith("/api/models/providers/"))).toBe(true);
+	});
+
+	it("runs Pi Decision and Pi Image on pi-server for a client-defined provider", async () => {
+		const received: Record<string, unknown> = {};
+		const answers = { approved: { type: "bool", probability: 0.9 } };
+		const output = [{ type: "image", data: largePng, mimeType: "image/png" }];
+		const upstream = createServer(async (req, res) => {
+			const chunks: Buffer[] = [];
+			for await (const chunk of req) chunks.push(Buffer.from(chunk));
+			const route = req.url ?? "/";
+			received[route] = {
+				authorization: req.headers.authorization,
+				body: JSON.parse(Buffer.concat(chunks).toString()),
+			};
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify(route === "/decision" ? { answers } : { output }));
+		});
+		const baseUrl = await listen(upstream);
+		try {
+			const provider = "custom-pi-gateway";
+			const context = { state: { text: "Inspect this" }, questions };
+			const imageContext = { input: [{ type: "text" as const, text: "Draw a circle" }] };
+			const classified = await classifyPiServer({ ...classifier, api: "pi-decision", baseUrl, provider }, context, {
+				apiKey: "fixture-key",
+			});
+			const generated = await generateImagesPiServer(
+				{ ...image, api: "pi-image", baseUrl, provider },
+				imageContext,
+				{ apiKey: "fixture-key", aspectRatio: "16:9", size: "2K" },
+			);
+			expect(classified).toMatchObject({ stopReason: "stop", answers });
+			expect(generated).toMatchObject({ stopReason: "stop", output });
+			expect(received).toEqual({
+				"/decision": { authorization: "Bearer fixture-key", body: { model: classifier.id, context } },
+				"/image": {
+					authorization: "Bearer fixture-key",
+					body: { model: image.id, context: imageContext, options: { aspectRatio: "16:9", size: "2K" } },
+				},
+			});
+		} finally {
+			await close(upstream);
+		}
 	});
 
 	it("runs a registered OpenAI Decisions classifier remotely with oversized images and explicit auth", async () => {

@@ -107,7 +107,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -215,7 +215,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -305,7 +305,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -377,7 +377,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -481,7 +481,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -587,7 +587,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -698,7 +698,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -838,7 +838,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -933,7 +933,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -1006,7 +1006,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
 		const modelRuntime = await createTestModelRuntime(model!.provider);
 		const sessionManager = SessionManager.inMemory(cwd);
@@ -1109,7 +1109,7 @@ describe("AgentSession pi-server sync", () => {
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
-		const baseModel = getModel("anthropic", "claude-sonnet-4-5");
+		const baseModel = getModel("anthropic", "claude-sonnet-4-6");
 		expect(baseModel).toBeDefined();
 		const model = { ...baseModel!, contextWindow: 100, maxTokens: 20 };
 		const modelRuntime = await createTestModelRuntime(model.provider);

@@ -1915,6 +1915,8 @@ export async function generateImagesPiServer(
 				headers: options?.headers,
 				identity: options?.identity,
 				metadata: options?.metadata,
+				aspectRatio: options?.aspectRatio,
+				size: options?.size,
 				timeoutMs: options?.timeoutMs,
 				maxRetries: options?.maxRetries,
 				maxRetryDelayMs: options?.maxRetryDelayMs,

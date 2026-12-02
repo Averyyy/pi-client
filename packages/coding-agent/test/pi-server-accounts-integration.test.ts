@@ -18,6 +18,7 @@ import {
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ServerAccounts } from "../../pi-server/src/accounts.ts";
+import { AntigravityCatalog } from "../../pi-server/src/antigravity-catalog.ts";
 import { createPiServer } from "../../pi-server/src/server.ts";
 import { clearAllSessions } from "../../pi-server/src/session-store.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -67,6 +68,7 @@ describe("pi-server account ownership over HTTP", () => {
 	let originalFetch: typeof fetch;
 
 	beforeEach(async () => {
+		vi.spyOn(AntigravityCatalog.prototype, "refresh").mockResolvedValue({ models: null });
 		clearAllSessions();
 		resetAllSessionTracking();
 		catalog = [accountModel];

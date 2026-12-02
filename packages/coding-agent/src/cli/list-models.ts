@@ -31,12 +31,11 @@ export async function listModels(
 	searchPattern?: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const loadError = modelRuntime.getError();
+	const models = [...(await modelRuntime.getAvailable(undefined, { signal }))];
+	const loadError = modelRuntime.getCatalogError();
 	if (loadError) {
 		console.error(chalk.yellow(`Warning: model catalog error:\n${loadError}`));
 	}
-
-	const models = [...(await modelRuntime.getAvailable(undefined, { signal }))];
 
 	if (models.length === 0) {
 		console.log(formatNoModelsAvailableMessage());
