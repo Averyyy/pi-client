@@ -154,7 +154,7 @@ import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
 import { ArminComponent } from "./components/armin.ts";
-import { AssistantMessageComponent } from "./components/assistant-message.ts";
+import { AssistantMessageComponent, type AssistantMessageRenderOptions } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
@@ -563,6 +563,248 @@ function getDroppedReasoning(message: AssistantMessage): DroppedReasoning | unde
 	return undefined;
 }
 
+type AssistantContentBlock = AssistantMessage["content"][number];
+type AssistantNonToolBlock = Exclude<AssistantContentBlock, { type: "toolCall" }>;
+type AssistantToolCallBlock = Extract<AssistantContentBlock, { type: "toolCall" }>;
+
+type AssistantContentSegment =
+	| { kind: "blocks"; startIndex: number; blocks: AssistantNonToolBlock[] }
+	| { kind: "toolCall"; index: number; toolCall: AssistantToolCallBlock };
+
+interface MidStreamTool {
+	id: string;
+	contentIndex: number;
+	component: ToolExecutionComponent;
+}
+
+interface StreamingAssistantState {
+	segments: Map<number, AssistantMessageComponent>;
+	trailingNotice?: AssistantMessageComponent;
+	midStreamTools: MidStreamTool[];
+	tools: Map<string, ToolExecutionComponent>;
+	finishedTools: Set<string>;
+}
+
+interface StreamingAssistantHost {
+	chatContainer: Container;
+	pendingTools: Map<string, ToolExecutionComponent>;
+	hideThinkingBlock: boolean;
+	hiddenThinkingLabel: string;
+	outputPad: number;
+	toolOutputExpanded: boolean;
+	ui: TUI;
+	settingsManager: { getShowImages(): boolean; getImageWidthCells(): number };
+	sessionManager: { getCwd(): string };
+	getMarkdownThemeWithSettings(): ReturnType<typeof getMarkdownTheme>;
+	getMarkdownTransformers(): MarkdownTransformer[];
+	getRegisteredToolDefinition(toolName: string): ConstructorParameters<typeof ToolExecutionComponent>[4];
+}
+
+function partitionAssistantContent(content: AssistantMessage["content"]): AssistantContentSegment[] {
+	const segments: AssistantContentSegment[] = [];
+	let current: { kind: "blocks"; startIndex: number; blocks: AssistantNonToolBlock[] } | undefined;
+	for (let index = 0; index < content.length; index++) {
+		const block = content[index];
+		if (block.type === "toolCall") {
+			if (current) {
+				segments.push(current);
+				current = undefined;
+			}
+			segments.push({ kind: "toolCall", index, toolCall: block });
+		} else {
+			if (!current) {
+				current = { kind: "blocks", startIndex: index, blocks: [] };
+			}
+			current.blocks.push(block);
+		}
+	}
+	if (current) segments.push(current);
+	return segments;
+}
+
+function syncStreamingAssistantMessage(
+	host: StreamingAssistantHost,
+	state: StreamingAssistantState,
+	message: AssistantMessage,
+	isStreaming: boolean,
+): void {
+	const contentToolIds = new Set<string>();
+	for (const block of message.content) {
+		if (block.type === "toolCall") contentToolIds.add(block.id);
+	}
+	const ungraduatedByIndex = new Map<number, ToolExecutionComponent[]>();
+	for (const tool of state.midStreamTools) {
+		if (contentToolIds.has(tool.id)) continue;
+		const anchor = Math.min(tool.contentIndex, message.content.length);
+		const list = ungraduatedByIndex.get(anchor);
+		if (list) list.push(tool.component);
+		else ungraduatedByIndex.set(anchor, [tool.component]);
+	}
+
+	type DesiredItem =
+		| { kind: "segment"; startIndex: number; blocks: AssistantNonToolBlock[]; component: AssistantMessageComponent }
+		| { kind: "tool"; component: ToolExecutionComponent };
+
+	const desired: DesiredItem[] = [];
+	const usedSegmentStarts = new Set<number>();
+	let openSegment: { startIndex: number; blocks: AssistantNonToolBlock[] } | undefined;
+
+	const flushSegment = () => {
+		if (!openSegment) return;
+		let component = state.segments.get(openSegment.startIndex);
+		if (!component) {
+			component = new AssistantMessageComponent(
+				undefined,
+				host.hideThinkingBlock,
+				host.getMarkdownThemeWithSettings(),
+				host.hiddenThinkingLabel,
+				host.outputPad,
+				host.getMarkdownTransformers(),
+			);
+			state.segments.set(openSegment.startIndex, component);
+		}
+		usedSegmentStarts.add(openSegment.startIndex);
+		desired.push({
+			kind: "segment",
+			startIndex: openSegment.startIndex,
+			blocks: openSegment.blocks,
+			component,
+		});
+		openSegment = undefined;
+	};
+
+	const emitAnchoredTools = (index: number) => {
+		const anchored = ungraduatedByIndex.get(index);
+		if (!anchored) return;
+		flushSegment();
+		for (const component of anchored) {
+			desired.push({ kind: "tool", component });
+		}
+	};
+
+	for (let index = 0; index < message.content.length; index++) {
+		emitAnchoredTools(index);
+		const block = message.content[index];
+		if (block.type === "toolCall") {
+			flushSegment();
+			let component = state.tools.get(block.id);
+			if (!component) {
+				component = host.pendingTools.get(block.id);
+				if (!component) {
+					component = new ToolExecutionComponent(
+						block.name,
+						block.id,
+						block.arguments,
+						{
+							showImages: host.settingsManager.getShowImages(),
+							imageWidthCells: host.settingsManager.getImageWidthCells(),
+							outputPad: host.outputPad,
+						},
+						host.getRegisteredToolDefinition(block.name),
+						host.ui,
+						host.sessionManager.getCwd(),
+					);
+					component.setExpanded(host.toolOutputExpanded);
+					host.pendingTools.set(block.id, component);
+				}
+				state.tools.set(block.id, component);
+			} else if (!state.finishedTools.has(block.id)) {
+				host.pendingTools.get(block.id)?.updateArgs(block.arguments);
+			}
+			desired.push({ kind: "tool", component });
+		} else {
+			if (!openSegment) openSegment = { startIndex: index, blocks: [] };
+			openSegment.blocks.push(block);
+		}
+	}
+	flushSegment();
+	emitAnchoredTools(message.content.length);
+
+	const needsStopNotice =
+		!isStreaming &&
+		(message.stopReason === "length" ||
+			((message.stopReason === "aborted" || message.stopReason === "error") && host.pendingTools.size === 0));
+
+	if (needsStopNotice && desired.at(-1)?.kind !== "segment") {
+		state.trailingNotice ??= new AssistantMessageComponent(
+			undefined,
+			host.hideThinkingBlock,
+			host.getMarkdownThemeWithSettings(),
+			host.hiddenThinkingLabel,
+			host.outputPad,
+			host.getMarkdownTransformers(),
+		);
+		desired.push({ kind: "segment", startIndex: -1, blocks: [], component: state.trailingNotice });
+	} else if (state.trailingNotice) {
+		host.chatContainer.removeChild(state.trailingNotice);
+		state.trailingNotice = undefined;
+	}
+
+	let lastToolIndex = -1;
+	for (let i = 0; i < desired.length; i++) {
+		if (desired[i].kind === "tool") lastToolIndex = i;
+	}
+
+	for (let i = 0; i < desired.length; i++) {
+		const item = desired[i];
+		if (item.kind !== "segment") continue;
+		const hasTrailingToolCalls = i < lastToolIndex;
+		const showStopNotice = !hasTrailingToolCalls && needsStopNotice;
+		item.component.updateContent({ ...message, content: item.blocks }, isStreaming, {
+			hasTrailingToolCalls,
+			showStopNotice,
+		});
+	}
+
+	for (const [startIndex, component] of state.segments) {
+		if (!usedSegmentStarts.has(startIndex)) {
+			host.chatContainer.removeChild(component);
+			state.segments.delete(startIndex);
+		}
+	}
+
+	const children = host.chatContainer.children;
+	for (let i = 0; i < desired.length; i++) {
+		const item = desired[i];
+		let firstLaterPos: number | undefined;
+		for (let j = i + 1; j < desired.length; j++) {
+			if (item.kind === "tool" && desired[j].kind === "tool") continue;
+			const pos = children.indexOf(desired[j].component);
+			if (pos >= 0 && (firstLaterPos === undefined || pos < firstLaterPos)) {
+				firstLaterPos = pos;
+			}
+		}
+		const currentPos = children.indexOf(item.component);
+		if (currentPos < 0) {
+			if (firstLaterPos !== undefined) {
+				children.splice(firstLaterPos, 0, item.component);
+			} else {
+				host.chatContainer.addChild(item.component);
+			}
+		} else if (item.kind === "segment" && firstLaterPos !== undefined && currentPos > firstLaterPos) {
+			children.splice(currentPos, 1);
+			children.splice(firstLaterPos, 0, item.component);
+		}
+	}
+}
+
+function getFirstStreamingChild(
+	chatContainer: Container,
+	state: StreamingAssistantState | undefined,
+	streamingComponent: AssistantMessageComponent | undefined,
+): Component | undefined {
+	if (state) {
+		const segments = new Set<Component>(state.segments.values());
+		const tools = new Set<Component>(state.tools.values());
+		for (const child of chatContainer.children) {
+			if (child === state.trailingNotice || segments.has(child) || tools.has(child)) {
+				return child;
+			}
+		}
+	}
+	return streamingComponent;
+}
+
 export class InteractiveMode {
 	private runtimeHost: AgentSessionRuntime;
 	private renderer: TuiMainScreen | TuiAltScreen;
@@ -620,13 +862,12 @@ export class InteractiveMode {
 
 	// Streaming message tracking
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
+	private streamingAssistant: StreamingAssistantState | undefined = undefined;
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
 	private streamingMessage: AssistantMessage | undefined = undefined;
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
-	// Calls whose row finished while their reply was still streaming: runtimes such as Antigravity run tools mid-reply.
-	private readonly toolsFinishedInStreamingMessage = new Set<string>();
 
 	// Tool output expansion state
 	private toolOutputExpanded = false;
@@ -2467,6 +2708,7 @@ export class InteractiveMode {
 		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
 		this.streamingComponent = undefined;
+		this.streamingAssistant = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
 		this.renderInitialMessages();
@@ -3816,6 +4058,27 @@ export class InteractiveMode {
 		// happens after its message_end reaches listeners. The reply's message_start or the run's end sees it.
 		if (event.type === "message_start" || event.type === "agent_settled") this.programResume?.reportIfNone();
 
+		const syncStreaming = (state: StreamingAssistantState, message: AssistantMessage, isStreaming: boolean) =>
+			syncStreamingAssistantMessage(
+				{
+					chatContainer: this.chatContainer,
+					pendingTools: this.pendingTools,
+					hideThinkingBlock: this.hideThinkingBlock,
+					hiddenThinkingLabel: this.hiddenThinkingLabel,
+					outputPad: this.outputPad,
+					toolOutputExpanded: this.toolOutputExpanded,
+					ui: this.ui,
+					settingsManager: this.settingsManager,
+					sessionManager: this.sessionManager,
+					getMarkdownThemeWithSettings: () => this.getMarkdownThemeWithSettings(),
+					getMarkdownTransformers: () => this.getMarkdownTransformers(),
+					getRegisteredToolDefinition: (toolName) => this.getRegisteredToolDefinition(toolName),
+				},
+				state,
+				message,
+				isStreaming,
+			);
+
 		switch (event.type) {
 			case "working_state_changed":
 				if (event.working) {
@@ -3948,61 +4211,30 @@ export class InteractiveMode {
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
-					this.toolsFinishedInStreamingMessage.clear();
-					this.streamingComponent = new AssistantMessageComponent(
-						undefined,
-						this.hideThinkingBlock,
-						this.getMarkdownThemeWithSettings(),
-						this.hiddenThinkingLabel,
-						this.outputPad,
-						this.getMarkdownTransformers(),
-					);
+					this.streamingAssistant = {
+						segments: new Map(),
+						midStreamTools: [],
+						tools: new Map(),
+						finishedTools: new Set(),
+					};
+					this.streamingComponent = undefined;
 					this.streamingMessage = event.message;
-					this.chatContainer.addChild(this.streamingComponent);
-					this.streamingComponent.updateContent(this.streamingMessage, true);
+					syncStreaming(this.streamingAssistant, this.streamingMessage, true);
 					this.ui.requestRender();
 				}
 				break;
 
 			case "message_update":
-				if (this.streamingComponent && event.message.role === "assistant") {
+				if (this.streamingAssistant && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
-					this.streamingComponent.updateContent(this.streamingMessage, true);
-
-					for (const content of this.streamingMessage.content) {
-						if (content.type === "toolCall" && !this.toolsFinishedInStreamingMessage.has(content.id)) {
-							if (!this.pendingTools.has(content.id)) {
-								const component = new ToolExecutionComponent(
-									content.name,
-									content.id,
-									content.arguments,
-									{
-										showImages: this.settingsManager.getShowImages(),
-										imageWidthCells: this.settingsManager.getImageWidthCells(),
-										outputPad: this.outputPad,
-									},
-									this.getRegisteredToolDefinition(content.name),
-									this.ui,
-									this.sessionManager.getCwd(),
-								);
-								component.setExpanded(this.toolOutputExpanded);
-								this.chatContainer.addChild(component);
-								this.pendingTools.set(content.id, component);
-							} else {
-								const component = this.pendingTools.get(content.id);
-								if (component) {
-									component.updateArgs(content.arguments);
-								}
-							}
-						}
-					}
+					syncStreaming(this.streamingAssistant, this.streamingMessage, true);
 					this.ui.requestRender();
 				}
 				break;
 
 			case "message_end":
 				if (event.message.role === "user") break;
-				if (this.streamingComponent && event.message.role === "assistant") {
+				if (this.streamingAssistant && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;
 					if (this.streamingMessage.stopReason === "aborted") {
@@ -4013,7 +4245,7 @@ export class InteractiveMode {
 								: "Operation aborted";
 						this.streamingMessage.errorMessage = errorMessage;
 					}
-					this.streamingComponent.updateContent(this.streamingMessage, false);
+					syncStreaming(this.streamingAssistant, this.streamingMessage, false);
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
 						if (!errorMessage) {
@@ -4035,6 +4267,7 @@ export class InteractiveMode {
 						this.maybeShowThinkingDropNotice(this.streamingMessage);
 						this.maybeShowCacheMissNotice(this.streamingMessage);
 					}
+					this.streamingAssistant = undefined;
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
 					this.footer.invalidate();
@@ -4067,6 +4300,14 @@ export class InteractiveMode {
 					component.setExpanded(this.toolOutputExpanded);
 					this.chatContainer.addChild(component);
 					this.pendingTools.set(event.toolCallId, component);
+					if (this.streamingAssistant) {
+						this.streamingAssistant.tools.set(event.toolCallId, component);
+						this.streamingAssistant.midStreamTools.push({
+							id: event.toolCallId,
+							contentIndex: this.streamingMessage?.content.length ?? 0,
+							component,
+						});
+					}
 				}
 				component.markExecutionStarted();
 				this.ui.requestRender();
@@ -4088,13 +4329,23 @@ export class InteractiveMode {
 				if (component) {
 					component.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
 					this.pendingTools.delete(event.toolCallId);
-					if (this.streamingComponent) this.toolsFinishedInStreamingMessage.add(event.toolCallId);
+					if (this.streamingAssistant) this.streamingAssistant.finishedTools.add(event.toolCallId);
 					this.ui.requestRender();
 				}
 				break;
 			}
 
 			case "agent_end":
+				if (this.streamingAssistant) {
+					for (const component of this.streamingAssistant.segments.values()) {
+						this.chatContainer.removeChild(component);
+					}
+					if (this.streamingAssistant.trailingNotice) {
+						this.chatContainer.removeChild(this.streamingAssistant.trailingNotice);
+					}
+					this.streamingAssistant = undefined;
+					this.streamingMessage = undefined;
+				}
 				if (this.streamingComponent) {
 					this.chatContainer.removeChild(this.streamingComponent);
 					this.streamingComponent = undefined;
@@ -4321,8 +4572,13 @@ export class InteractiveMode {
 			return;
 		}
 
-		if (this.streamingComponent) {
-			const streamingIndex = this.chatContainer.children.indexOf(this.streamingComponent);
+		const streamingAnchor = getFirstStreamingChild(
+			this.chatContainer,
+			this.streamingAssistant,
+			this.streamingComponent,
+		);
+		if (streamingAnchor) {
+			const streamingIndex = this.chatContainer.children.indexOf(streamingAnchor);
 			if (streamingIndex >= 0) {
 				this.chatContainer.children.splice(streamingIndex, 0, component);
 				return;
@@ -4334,7 +4590,12 @@ export class InteractiveMode {
 
 	private addMessageToChat(
 		message: AgentMessage,
-		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string },
+		options?: {
+			populateHistory?: boolean;
+			messageId?: string;
+			timestamp?: string;
+			renderOptions?: AssistantMessageRenderOptions;
+		},
 	): void {
 		switch (message.role) {
 			case "bashExecution": {
@@ -4464,6 +4725,7 @@ export class InteractiveMode {
 					this.getMarkdownTransformers(),
 					options?.messageId,
 					options?.timestamp,
+					options?.renderOptions,
 				);
 				this.chatContainer.addChild(assistantComponent);
 				break;
@@ -4485,6 +4747,12 @@ export class InteractiveMode {
 	): void {
 		this.pendingTools.clear();
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
+		const toolResultIds = new Set<string>();
+		for (const item of items) {
+			if (!isCustomSessionEntry(item) && !isUsageSessionEntry(item) && !isCompactionCostNotice(item)) {
+				if (item.role === "toolResult") toolResultIds.add(item.toolCallId);
+			}
+		}
 		// Cache misses are not persisted, unlike successful cache-warming usage.
 		// Re-derive them and inject them after the assistant messages that paid for them.
 		const cacheMisses = this.settingsManager.getNotices().cacheMisses
@@ -4511,48 +4779,86 @@ export class InteractiveMode {
 			}
 
 			const message = item;
-			// Assistant messages need special handling for tool calls
+			// Assistant messages interleave thinking, text, and tool call components in chronological order.
 			if (message.role === "assistant") {
 				const meta = messageMeta?.get(message);
-				this.addMessageToChat(message, {
-					messageId: meta?.id,
-					timestamp: meta?.timestamp,
-				});
-				// Render tool call components
-				for (const content of message.content) {
-					if (content.type === "toolCall") {
-						const component = new ToolExecutionComponent(
-							content.name,
-							content.id,
-							content.arguments,
-							{
-								showImages: this.settingsManager.getShowImages(),
-								imageWidthCells: this.settingsManager.getImageWidthCells(),
-								outputPad: this.outputPad,
-							},
-							this.getRegisteredToolDefinition(content.name),
-							this.ui,
-							this.sessionManager.getCwd(),
-						);
-						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
+				const segments = partitionAssistantContent(message.content);
+				let lastToolSegmentIndex = -1;
+				for (let index = 0; index < segments.length; index++) {
+					if (segments[index].kind === "toolCall") lastToolSegmentIndex = index;
+				}
+				const hasUnresolvedErrorTool =
+					(message.stopReason === "aborted" || message.stopReason === "error") &&
+					message.content.some((c) => c.type === "toolCall" && !toolResultIds.has(c.id));
+				const hasTrailingStopNotice =
+					message.stopReason === "length" ||
+					((message.stopReason === "aborted" || message.stopReason === "error") && !hasUnresolvedErrorTool);
 
-						if (message.stopReason === "aborted" || message.stopReason === "error") {
-							let errorMessage: string;
-							if (message.stopReason === "aborted") {
-								const retryAttempt = this.session.retryAttempt;
-								errorMessage =
-									retryAttempt > 0
-										? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
-										: "Operation aborted";
-							} else {
-								errorMessage = message.errorMessage || "Error";
-							}
-							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
-						} else {
-							renderedPendingTools.set(content.id, component);
-						}
+				for (let index = 0; index < segments.length; index++) {
+					const segment = segments[index];
+					if (segment.kind === "blocks") {
+						const hasTrailingToolCalls = index < lastToolSegmentIndex;
+						this.addMessageToChat(
+							{ ...message, content: segment.blocks },
+							{
+								messageId: meta?.id,
+								timestamp: meta?.timestamp,
+								renderOptions: {
+									hasTrailingToolCalls,
+									showStopNotice: !hasTrailingToolCalls && hasTrailingStopNotice,
+								},
+							},
+						);
+						continue;
 					}
+					const content = segment.toolCall;
+					const component = new ToolExecutionComponent(
+						content.name,
+						content.id,
+						content.arguments,
+						{
+							showImages: this.settingsManager.getShowImages(),
+							imageWidthCells: this.settingsManager.getImageWidthCells(),
+							outputPad: this.outputPad,
+						},
+						this.getRegisteredToolDefinition(content.name),
+						this.ui,
+						this.sessionManager.getCwd(),
+					);
+					component.setExpanded(this.toolOutputExpanded);
+					this.chatContainer.addChild(component);
+
+					if (
+						(message.stopReason === "aborted" || message.stopReason === "error") &&
+						!toolResultIds.has(content.id)
+					) {
+						let errorMessage: string;
+						if (message.stopReason === "aborted") {
+							const retryAttempt = this.session.retryAttempt;
+							errorMessage =
+								retryAttempt > 0
+									? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
+									: "Operation aborted";
+						} else {
+							errorMessage = message.errorMessage || "Error";
+						}
+						component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
+					} else {
+						renderedPendingTools.set(content.id, component);
+					}
+				}
+				if (hasTrailingStopNotice && segments.at(-1)?.kind !== "blocks") {
+					this.addMessageToChat(
+						{ ...message, content: [] },
+						{
+							messageId: meta?.id,
+							timestamp: meta?.timestamp,
+							renderOptions: {
+								hasTrailingToolCalls: false,
+								showStopNotice: true,
+							},
+						},
+					);
 				}
 				if (message.stopReason !== "aborted" && message.stopReason !== "error") {
 					const miss = cacheMisses.get(message);

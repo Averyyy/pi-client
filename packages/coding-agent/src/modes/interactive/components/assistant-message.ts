@@ -25,6 +25,13 @@ interface MarkdownSlot {
 	markdown: Markdown;
 }
 
+export interface AssistantMessageRenderOptions {
+	/** Suppress OSC 133 final-answer zone markers when tool calls follow this segment. */
+	hasTrailingToolCalls?: boolean;
+	/** Whether this segment renders message-level stop notices (length / aborted / error). Defaults to true. */
+	showStopNotice?: boolean;
+}
+
 /**
  * Component that renders a complete assistant message
  */
@@ -37,6 +44,8 @@ export class AssistantMessageComponent extends Container {
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private lastMessage?: AssistantMessage;
 	private hasToolCalls = false;
+	private hasTrailingToolCalls = false;
+	private showStopNotice = true;
 	private isStreaming = false;
 	private messageId?: string;
 	private timestamp?: string;
@@ -53,6 +62,7 @@ export class AssistantMessageComponent extends Container {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		renderOptions?: AssistantMessageRenderOptions,
 	) {
 		super();
 
@@ -63,6 +73,10 @@ export class AssistantMessageComponent extends Container {
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
+		if (renderOptions) {
+			this.hasTrailingToolCalls = renderOptions.hasTrailingToolCalls ?? false;
+			this.showStopNotice = renderOptions.showStopNotice ?? true;
+		}
 
 		// Container for text/thinking content
 		this.contentContainer = new Container();
@@ -120,9 +134,17 @@ export class AssistantMessageComponent extends Container {
 		return this.zoneLines.lines;
 	}
 
-	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
+	updateContent(
+		message: AssistantMessage,
+		isStreaming = this.isStreaming,
+		options?: AssistantMessageRenderOptions,
+	): void {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
+		if (options) {
+			this.hasTrailingToolCalls = options.hasTrailingToolCalls ?? false;
+			this.showStopNotice = options.showStopNotice ?? true;
+		}
 
 		// Clear content container
 		this.contentContainer.clear();
@@ -240,8 +262,11 @@ export class AssistantMessageComponent extends Container {
 		// Check if incomplete/failed - show after partial content.
 		// For aborted/error tool calls, tool execution components show the error.
 		// Length stops can happen before a tool call is complete, so surface them here too.
-		const hasToolCalls = message.content.some((c) => c.type === "toolCall");
+		const hasToolCalls = this.hasTrailingToolCalls || message.content.some((c) => c.type === "toolCall");
 		this.hasToolCalls = hasToolCalls;
+		if (!this.showStopNotice) {
+			return;
+		}
 		if (message.stopReason === "length") {
 			this.contentContainer.addChild(new Spacer(1));
 			this.contentContainer.addChild(

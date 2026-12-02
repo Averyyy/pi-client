@@ -1365,11 +1365,7 @@
                   <div class="thinking-text">${escapeHtml(block.thinking)}</div>
                   <div class="thinking-collapsed">Thinking ...</div>
                 </div>`;
-              }
-            }
-
-            for (const block of msg.content) {
-              if (block.type === 'toolCall') {
+              } else if (block.type === 'toolCall') {
                 html += renderToolCall(block);
               }
             }

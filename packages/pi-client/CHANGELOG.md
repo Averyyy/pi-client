@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- Render interleaved assistant thinking, body text, and mid-turn tool calls in chronological order during live TUI streaming, session reload, and HTML export, and close active text/thinking blocks before Antigravity tools start.
 - Applied server-provided public model catalogs regardless of the bundled catalog's build timestamp, including cached models and OpenRouter personalization.
 - Read public model catalogs from pi-server's shared pi.dev cache only for providers with configured client authentication. Model availability and OpenRouter personalization remain client-owned; public catalog requests omit provider credentials. Transient catalog failures retain their cached models and ETag for the next refresh.
 - Restarted updated runtimes through `/reload` with the current session, branch, and startup options. Shared update generations let each active session switch runtimes, and runtime lookup or handoff errors remain visible without relaunching the old runtime.

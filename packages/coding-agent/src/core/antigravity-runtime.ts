@@ -126,6 +126,7 @@ interface Conversation {
 
 interface ActiveTurn {
 	client: AntigravityClient;
+	endBlock(): void;
 	executeTool?: AntigravityToolExecutor;
 	answerQuestion(request: AcpFormRequest): Promise<Awaited<ReturnType<typeof answerAntigravityQuestion>>["result"]>;
 	record(record: AntigravityToolRecord): void;
@@ -197,7 +198,7 @@ export class AntigravityRuntime {
 				stream.push({ type: "start", partial: output });
 				// agy serves a person driving an interactive Pi session, never Pi's own background requests.
 				if (!client) throw new Error(ANTIGRAVITY_SESSION_ONLY);
-				const reason = await this.prompt(model, context, options, client, output, emit.update, record);
+				const reason = await this.prompt(model, context, options, client, output, emit.update, emit.end, record);
 				if (reason === "cancelled") await this.close();
 				emit.end();
 				if (signal?.aborted || reason === "cancelled") throw new Error("Antigravity turn cancelled");
@@ -249,6 +250,7 @@ export class AntigravityRuntime {
 		client: AntigravityClient,
 		output: AssistantMessage,
 		onUpdate: (update: AcpUpdate) => void,
+		endBlock: () => void,
 		record: (record: AntigravityToolRecord) => void,
 	): Promise<string> {
 		const signal = operationSignal(options?.signal);
@@ -309,6 +311,7 @@ export class AntigravityRuntime {
 		const addToolResult = (outcome: AgentToolCallOutcome) => record({ type: "tool", outcome });
 		this.activeTurn = {
 			client,
+			endBlock,
 			signal,
 			update: onUpdate,
 			record,
@@ -321,6 +324,7 @@ export class AntigravityRuntime {
 				const answerQuestion = client.answerQuestion;
 				return track(
 					(async () => {
+						endBlock();
 						const { result, outcome } = await answerQuestion(request, questionSignal);
 						addToolResult(outcome);
 						return result;
@@ -331,6 +335,7 @@ export class AntigravityRuntime {
 				? (call) =>
 						track(
 							(async () => {
+								endBlock();
 								const outcome = await execute(call, output, signal);
 								addToolResult(outcome);
 								return outcome;
@@ -497,6 +502,7 @@ export class AntigravityRuntime {
 				!conversation.mcpToolIds.has(update.toolCallId)
 			) {
 				const change = conversation.nativeTools.apply(update as unknown as AcpToolCallUpdate);
+				if (change.display.type === "start") this.activeTurn?.endBlock();
 				this.activeTurn?.client.showToolCall?.(change.display);
 				if (change.record) this.activeTurn?.record(change.record);
 			}
