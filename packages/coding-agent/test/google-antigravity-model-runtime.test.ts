@@ -31,6 +31,7 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import { VIRTUAL_MODEL_API } from "../src/core/virtual-models.ts";
+import { createCodemodeExtension } from "../src/extensions/codemode/index.ts";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 import { createTestUiContext } from "./suite/harness.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
@@ -1989,4 +1990,155 @@ describe("Antigravity ACP", () => {
 			}),
 		);
 	});
+
+	it.each(["Pi", "PiServer"])(
+		"runs codemode nested tool calls during mid-stream %s Antigravity turns",
+		{ timeout: 20_000 },
+		async (host) => {
+			signedIn();
+			writeFileSync(join(cwd, "sample.txt"), "hello-codemode");
+			if (host === "PiServer") {
+				vi.stubEnv("PI_SERVER_MODE", "true");
+				vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+				vi.stubEnv(
+					"PI_SERVER_URL",
+					await listen(
+						createPiServer({
+							sessionStoreDir: serverStore("server"),
+							accountStoreDir: join(cwd, "accounts"),
+							authToken: "fixture",
+						}),
+					),
+				);
+			}
+			const runtime = await createRuntime();
+			const model = runtime.getModel(providerId, "gemini-test")!;
+			const nestedEvents: { toolName: string; parentToolCallId?: string }[] = [];
+			const extensionsResult = await createTestExtensionsResult(
+				[
+					createCodemodeExtension(),
+					(pi) => {
+						pi.registerTool({
+							name: "leaf",
+							label: "Leaf",
+							description: "Return a marker",
+							parameters: Type.Object({ value: Type.String() }),
+							execute: async (_id, params) => ({
+								content: [{ type: "text", text: `leaf:${params.value}` }],
+								details: {},
+							}),
+						});
+						pi.registerTool({
+							name: "middle",
+							label: "Middle",
+							description: "Call leaf via ctx.executeTool",
+							parameters: Type.Object({ value: Type.String() }),
+							execute: async (_id, params, signal, _onUpdate, ctx) => {
+								const nested = await ctx.executeTool("leaf", { value: params.value }, { signal });
+								if (nested.isError) return nested.result;
+								const text = nested.result.content.find((block) => block.type === "text")?.text ?? "";
+								return { content: [{ type: "text", text: `middle:${text}` }], details: {} };
+							},
+						});
+						pi.on("tool_call", (event) => {
+							if (event.parentToolCallId) {
+								nestedEvents.push({ toolName: event.toolName, parentToolCallId: event.parentToolCallId });
+							}
+						});
+					},
+				],
+				cwd,
+			);
+			const sessionManager = SessionManager.create(cwd, cwd);
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model,
+				modelRuntime: runtime,
+				sessionManager,
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: createTestResourceLoader({ extensionsResult }),
+				tools: ["read", "ls", "find", "codemode", "middle", "leaf"],
+				autoSessionName: false,
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			try {
+				await session.bindExtensions({ mode: "tui" });
+				const script = [
+					"const [lsRes, findRes, readRes, middleRes] = await Promise.allSettled([",
+					'  tools.ls({ toolSummary: "List workspace root" }),',
+					'  tools.find({ pattern: "*.txt", toolSummary: "Find text files" }),',
+					'  tools.read({ path: "sample.txt" }),',
+					'  tools.middle({ value: "nested" }),',
+					"]);",
+					"return {",
+					'  ls: lsRes.status === "fulfilled" ? lsRes.value : lsRes.reason.message,',
+					'  find: findRes.status === "fulfilled" ? findRes.value : findRes.reason.message,',
+					'  read: readRes.status === "fulfilled" ? readRes.value : readRes.reason.message,',
+					'  middle: middleRes.status === "fulfilled" ? middleRes.value : middleRes.reason.message,',
+					"};",
+				].join("\n");
+				// Turn 1: no committed assistant message in session.messages yet.
+				await session.prompt(`codemode ${script}`);
+
+				const toolResults = () =>
+					SessionManager.open(sessionManager.getSessionFile()!, cwd)
+						.getBranch()
+						.flatMap((entry) =>
+							entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : [],
+						);
+				const firstResult = toolResults()[0];
+				expect(firstResult).toBeDefined();
+				expect(firstResult.toolName).toBe("codemode");
+				expect(firstResult.isError).toBe(false);
+				const outputText = firstResult.content
+					.filter((block) => block.type === "text")
+					.map((block) => block.text)
+					.join("");
+				expect(outputText).not.toContain("No assistant message issued this call");
+				expect(outputText).toContain("sample.txt");
+				expect(outputText).toContain("hello-codemode");
+				expect(outputText).toContain("middle:leaf:nested");
+				expect(firstResult.nestedCalls?.complete).toBe(true);
+				expect(firstResult.nestedCalls?.calls.map((call) => [call.name, call.status])).toEqual([
+					["ls", "ok"],
+					["find", "ok"],
+					["read", "ok"],
+					["middle", "ok"],
+					["leaf", "ok"],
+				]);
+				const middleCallId = firstResult.nestedCalls?.calls.find((call) => call.name === "middle")?.id;
+				expect(middleCallId).toBeDefined();
+				expect(nestedEvents).toHaveLength(5);
+				expect(nestedEvents).toEqual(
+					expect.arrayContaining([
+						{ toolName: "ls", parentToolCallId: firstResult.toolCallId },
+						{ toolName: "find", parentToolCallId: firstResult.toolCallId },
+						{ toolName: "read", parentToolCallId: firstResult.toolCallId },
+						{ toolName: "middle", parentToolCallId: firstResult.toolCallId },
+						{ toolName: "leaf", parentToolCallId: middleCallId },
+					]),
+				);
+
+				// Turn 2: continues the agy session with a subsequent codemode call after turn 1 committed.
+				await session.prompt('codemode return await tools.read({ path: "sample.txt" });');
+				const secondResult = toolResults()[1];
+				expect(secondResult).toBeDefined();
+				expect(secondResult.isError).toBe(false);
+				expect(
+					secondResult.content
+						.filter((block) => block.type === "text")
+						.map((block) => block.text)
+						.join(""),
+				).toContain("hello-codemode");
+				expect(secondResult.nestedCalls?.calls.map((call) => [call.name, call.status])).toEqual([["read", "ok"]]);
+			} finally {
+				session.dispose();
+				await Promise.all([
+					...(host === "PiServer" ? [closePiServerObserver(session)] : []),
+					...close.mock.results.map(({ value }) => value),
+				]);
+			}
+		},
+	);
 });

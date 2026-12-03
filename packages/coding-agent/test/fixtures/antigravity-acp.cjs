@@ -211,6 +211,11 @@ function startAcp() {
 						["first", "second"].map((key) => callMcp("tools/call", { name: "lookup", arguments: { key } })),
 					);
 					update("agent_message_chunk", `${first.content[0].text}+${second.content[0].text}`);
+				} else if (text?.startsWith("codemode ")) {
+					const code = text.slice("codemode ".length);
+					await callMcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agy", version: "1.5.18" } });
+					const tool = await callMcp("tools/call", { name: "codemode", arguments: { code } });
+					update("agent_message_chunk", tool.content.map((block) => block.text ?? "").join(""));
 				} else if (text?.startsWith("read-skill ")) {
 					const name = text.slice("read-skill ".length);
 					const pattern = new RegExp(`<skill>\\s*<name>${name}</name>[\\s\\S]*?<location>([^<]+)</location>`);

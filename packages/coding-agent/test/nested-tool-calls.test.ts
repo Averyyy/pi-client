@@ -98,12 +98,14 @@ describe("NestedToolCallRunner", () => {
 	});
 
 	it("records calls of nested tools on the model-issued call", async () => {
+		const observedRoots: [string, string][] = [];
 		const leaf: AgentTool = {
 			name: "leaf",
 			label: "Leaf",
 			description: "Leaf",
 			parameters: Type.Object({}),
-			async execute() {
+			async execute(toolCallId) {
+				observedRoots.push([toolCallId, runner.rootToolCallId(toolCallId)]);
 				return { content: [], details: {} };
 			},
 		};
@@ -115,6 +117,7 @@ describe("NestedToolCallRunner", () => {
 			description: "Calls leaf",
 			parameters: Type.Object({}),
 			async execute(toolCallId) {
+				observedRoots.push([toolCallId, runner.rootToolCallId(toolCallId)]);
 				await runner.execute(toolCallId, "leaf", {});
 				return { content: [], details: {} };
 			},
@@ -122,6 +125,10 @@ describe("NestedToolCallRunner", () => {
 
 		await runner.execute("call", "middle", {});
 
+		expect(observedRoots).toEqual([
+			["call/1", "call"],
+			["call/1/1", "call"],
+		]);
 		expect(runner.takeRecord("call")?.calls?.calls.map((call) => call.id)).toEqual(["call/1", "call/1/1"]);
 	});
 

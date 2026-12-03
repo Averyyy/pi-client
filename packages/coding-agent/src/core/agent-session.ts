@@ -698,6 +698,8 @@ export class AgentSession {
 	private _toolRegistry: Map<string, AgentTool> = new Map();
 	/** Created on the first `ctx.executeTool()` call. */
 	private _nestedToolCalls: NestedToolCallRunner | undefined;
+	/** Issuing assistant message for each in-flight mid-stream Antigravity tool call. */
+	private readonly _antigravityToolAssistants = new Map<string, AssistantMessage>();
 	/** Declared tools whose declarations requests leave out, from `prepareLoadout` hooks. */
 	private _hiddenDeclarations: ReadonlySet<string> = new Set();
 	private _toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
@@ -1012,7 +1014,7 @@ export class AgentSession {
 			getTools: () => this._getCallableTools(),
 			isSequential: () => this.agent.toolExecution === "sequential",
 			runToolCall: (toolCall, parentId, signal, onUpdate) => {
-				const assistantMessage = this._findLastAssistantMessage();
+				const assistantMessage = this._findIssuingAssistantMessage(parentId);
 				if (!assistantMessage) {
 					return Promise.resolve({
 						toolCall,
@@ -1052,15 +1054,21 @@ export class AgentSession {
 		};
 		const started = performance.now();
 		await emit({ type: "tool_execution_start", ...call });
-		const outcome = await runToolCall(toolCall, {
-			tools: this.agent.state.tools,
-			assistantMessage,
-			context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
-			beforeToolCall: this.agent.beforeToolCall,
-			afterToolCall: this.agent.afterToolCall,
-			signal,
-			onUpdate: (partialResult) => emit({ type: "tool_execution_update", ...call, partialResult }),
-		});
+		this._antigravityToolAssistants.set(toolCall.id, assistantMessage);
+		let outcome: AgentToolCallOutcome;
+		try {
+			outcome = await runToolCall(toolCall, {
+				tools: this.agent.state.tools,
+				assistantMessage,
+				context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
+				beforeToolCall: this.agent.beforeToolCall,
+				afterToolCall: this.agent.afterToolCall,
+				signal,
+				onUpdate: (partialResult) => emit({ type: "tool_execution_update", ...call, partialResult }),
+			});
+		} finally {
+			this._antigravityToolAssistants.delete(toolCall.id);
+		}
 		const durationMs = Math.round(performance.now() - started);
 		await emit({
 			type: "tool_execution_end",
@@ -1686,6 +1694,16 @@ export class AgentSession {
 			if (entry) this._emit({ type: "entry_appended", entry });
 		}
 		this._refreshFinalizedContext();
+	}
+
+	/** Find the assistant message that issued a nested tool call, including mid-stream Antigravity turns. */
+	private _findIssuingAssistantMessage(parentToolCallId: string): AssistantMessage | undefined {
+		const rootId = this._nestedToolCalls?.rootToolCallId(parentToolCallId) ?? parentToolCallId;
+		const active = this._antigravityToolAssistants.get(rootId);
+		if (active) return active;
+		const streaming = this.agent.state.streamingMessage;
+		if (streaming?.role === "assistant") return streaming;
+		return this._findLastAssistantMessage();
 	}
 
 	/** Find the last assistant message in agent state (including aborted ones) */

@@ -145,6 +145,8 @@ export interface NestedToolCallHost {
 
 /** Calls below one model-issued call share its recorder. */
 interface CallScope {
+	/** Model-issued tool call id at the root of this call tree. */
+	rootId: string;
 	recorder: NestedCallRecorder;
 	nextId: number;
 	/** Set inside a call that holds the exclusive queue, so its own nested calls do not wait on it. */
@@ -181,7 +183,7 @@ export class NestedToolCallRunner {
 	): Promise<AgentToolCallOutcome> {
 		let scope = this.scopes.get(callerId);
 		if (!scope) {
-			scope = { recorder: new NestedCallRecorder(), nextId: 1, holdsQueue: false };
+			scope = { rootId: callerId, recorder: new NestedCallRecorder(), nextId: 1, holdsQueue: false };
 			this.scopes.set(callerId, scope);
 		}
 		const toolCall: AgentToolCall = {
@@ -212,6 +214,7 @@ export class NestedToolCallRunner {
 			await previous;
 		}
 		this.scopes.set(toolCall.id, {
+			rootId: scope.rootId,
 			recorder: scope.recorder,
 			nextId: 1,
 			holdsQueue: scope.holdsQueue || exclusive,
@@ -247,6 +250,11 @@ export class NestedToolCallRunner {
 			parentToolCallId: callerId,
 		});
 		return outcome;
+	}
+
+	/** Return the model-issued tool call id at the root of `callerId`. */
+	rootToolCallId(callerId: string): string {
+		return this.scopes.get(callerId)?.rootId ?? callerId;
 	}
 
 	/** Remove and return the record of the nested calls a model-issued call made. */
