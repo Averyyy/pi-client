@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextStore } from "../../pi-server/src/context-store.ts";
 import { createPiServer } from "../../pi-server/src/server.ts";
 import { ENV_AGENT_DIR, VERSION } from "../src/config.ts";
-import { getAntigravityOsUser } from "../src/core/antigravity-acp.ts";
+import { ANTIGRAVITY_COMPACTION_CUSTOM_TYPE, getAntigravityOsUser } from "../src/core/antigravity-acp.ts";
 import type { AntigravityToolDisplay } from "../src/core/antigravity-native-tools.ts";
 import { type AntigravityClient, AntigravityRuntime } from "../src/core/antigravity-runtime.ts";
 import { AntigravityWorkspace } from "../src/core/antigravity-workspace.ts";
@@ -495,10 +495,16 @@ describe("Antigravity ACP", () => {
 			]);
 			await session.prompt("permission");
 			expect(select).toHaveBeenCalledWith("Run native tool", ["Allow once"], { signal: expect.any(AbortSignal) });
-			// Pi's summaries never run on agy; compaction.model chooses another model for them.
-			const tracedBeforeCompaction = trace().length;
-			await expect(session.compact()).rejects.toThrow("compaction.model");
-			expect(trace()).toHaveLength(tracedBeforeCompaction);
+			// Manual /compact compacts the live agy conversation over ACP without touching Pi's session tree.
+			const newCallsBeforeCompact = trace().filter(({ method }) => method === "session/new").length;
+			await expect(session.compact()).resolves.toBeUndefined();
+			expect(trace().at(-1)).toMatchObject({
+				method: "session/prompt",
+				params: { sessionId: "mock-agy-session", prompt: [{ type: "text", text: "/compact" }] },
+			});
+			expect(trace().filter(({ method }) => method === "session/new")).toHaveLength(newCallsBeforeCompact);
+			expect(requests.some(({ path }) => path === "/api/antigravity/compact")).toBe(true);
+			expect(reopen().some((entry) => entry.type === "compaction")).toBe(false);
 			expect(reopen()).toContainEqual(expect.objectContaining({ type: "message", message: results[0] }));
 			expect(requests.some(({ path }) => path.startsWith("/api/session/tree/"))).toBe(false);
 			const callsBeforeAbort = trace().filter(({ method }) => method === "mock/tools/call").length;
@@ -970,57 +976,73 @@ describe("Antigravity ACP", () => {
 	it.each([
 		{ label: "an unknown context window", contextWindow: 0, automatic: false },
 		{ label: "a configured context window", contextWindow: 50_000, automatic: true },
-	])("keeps Pi's compaction summaries off agy with $label", async ({ contextWindow, automatic }) => {
-		signedIn();
-		let modelsPath: string | null = null;
-		if (contextWindow > 0) {
-			modelsPath = join(cwd, "models.json");
-			writeFileSync(
-				modelsPath,
-				JSON.stringify({ providers: { [providerId]: { modelOverrides: { "gemini-test": { contextWindow } } } } }),
-			);
-		}
-		const runtime = await createRuntime(undefined, modelsPath);
-		const model = runtime.getModel(providerId, "gemini-test")!;
-		expect(model.contextWindow).toBe(contextWindow);
-		const sessionManager = SessionManager.inMemory(cwd);
-		const { session } = await createAgentSession({
-			cwd,
-			agentDir: cwd,
-			model,
-			modelRuntime: runtime,
-			sessionManager,
-			settingsManager: SettingsManager.inMemory({
-				compaction: { enabled: true, reserveTokens: 49_000, keepRecentTokens: 1 },
-			}),
-			resourceLoader: createTestResourceLoader(),
-			noTools: "all",
-			autoSessionName: false,
-		});
-		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
-		const reasons: string[] = [];
-		session.subscribe((event) => {
-			if (event.type === "compaction_start") reasons.push(event.reason);
-		});
-		const large = "Retained fixture context. ".repeat(256);
-		try {
-			await session.bindExtensions({ mode: "tui" });
-			await session.prompt("Remember the initial requirement");
-			await session.prompt(large);
-			expect(reasons).toEqual(automatic ? ["threshold"] : []);
-			await expect(session.compact("Keep the initial requirement")).rejects.toThrow("compaction.model");
-			expect(sessionManager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(0);
-			// agy received the two user turns and nothing Pi generated.
-			expect(
-				trace()
-					.filter((entry) => entry.method === "session/prompt")
-					.map((entry) => (entry.params as { prompt: unknown }).prompt),
-			).toEqual([[{ type: "text", text: "Remember the initial requirement" }], [{ type: "text", text: large }]]);
-		} finally {
-			session.dispose();
-			await Promise.all(close.mock.results.map(({ value }) => value));
-		}
-	});
+	])(
+		"keeps auto-compaction off agy and sends manual /compact to agy with $label",
+		async ({ contextWindow, automatic }) => {
+			signedIn();
+			let modelsPath: string | null = null;
+			if (contextWindow > 0) {
+				modelsPath = join(cwd, "models.json");
+				writeFileSync(
+					modelsPath,
+					JSON.stringify({
+						providers: { [providerId]: { modelOverrides: { "gemini-test": { contextWindow } } } },
+					}),
+				);
+			}
+			const runtime = await createRuntime(undefined, modelsPath);
+			const model = runtime.getModel(providerId, "gemini-test")!;
+			expect(model.contextWindow).toBe(contextWindow);
+			const sessionManager = SessionManager.inMemory(cwd);
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model,
+				modelRuntime: runtime,
+				sessionManager,
+				settingsManager: SettingsManager.inMemory({
+					compaction: { enabled: true, reserveTokens: 49_000, keepRecentTokens: 1 },
+				}),
+				resourceLoader: createTestResourceLoader(),
+				noTools: "all",
+				autoSessionName: false,
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			const reasons: string[] = [];
+			session.subscribe((event) => {
+				if (event.type === "compaction_start") reasons.push(event.reason);
+			});
+			const large = "Retained fixture context. ".repeat(256);
+			try {
+				await session.bindExtensions({ mode: "tui" });
+				await session.prompt("Remember the initial requirement");
+				await session.prompt(large);
+				expect(reasons).toEqual(automatic ? ["threshold"] : []);
+				await expect(session.compact("Keep the initial requirement")).resolves.toBeUndefined();
+				expect(sessionManager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(0);
+				expect(
+					sessionManager
+						.getBranch()
+						.filter(
+							(entry) => entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE,
+						),
+				).toHaveLength(1);
+				// Auto-compaction never runs on agy; manual /compact runs inside the live agy session.
+				expect(
+					trace()
+						.filter((entry) => entry.method === "session/prompt")
+						.map((entry) => (entry.params as { prompt: unknown }).prompt),
+				).toEqual([
+					[{ type: "text", text: "Remember the initial requirement" }],
+					[{ type: "text", text: large }],
+					[{ type: "text", text: "/compact Keep the initial requirement" }],
+				]);
+			} finally {
+				session.dispose();
+				await Promise.all(close.mock.results.map(({ value }) => value));
+			}
+		},
+	);
 
 	it.each([
 		{ label: "no compaction model", piCompaction: false },
@@ -1075,6 +1097,11 @@ describe("Antigravity ACP", () => {
 			expect(sessionManager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(
 				piCompaction ? 1 : 0,
 			);
+			expect(
+				sessionManager
+					.getBranch()
+					.filter((entry) => entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE),
+			).toHaveLength(piCompaction ? 0 : 1);
 			// The agy session continues, and Pi's summary never reaches it.
 			await session.prompt("after");
 			const acp = trace().slice(discovery);
@@ -2138,6 +2165,622 @@ describe("Antigravity ACP", () => {
 					...(host === "PiServer" ? [closePiServerObserver(session)] : []),
 					...close.mock.results.map(({ value }) => value),
 				]);
+			}
+		},
+	);
+
+	it.each(["Pi", "PiServer"] as const)(
+		"actively compacts live %s Antigravity conversations without recreating the session",
+		{ timeout: 20_000 },
+		async (host) => {
+			signedIn();
+			if (host === "PiServer") {
+				vi.stubEnv("PI_SERVER_MODE", "true");
+				vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+				vi.stubEnv(
+					"PI_SERVER_URL",
+					await listen(
+						createPiServer({
+							sessionStoreDir: serverStore("server"),
+							accountStoreDir: join(cwd, "accounts"),
+							authToken: "fixture",
+						}),
+					),
+				);
+			}
+			const runtime = await createRuntime();
+			const discovery = trace().length;
+			const model = runtime.getModel(providerId, "gemini-test")!;
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model,
+				modelRuntime: runtime,
+				sessionManager: SessionManager.inMemory(cwd),
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: createTestResourceLoader(),
+				noTools: "all",
+				autoSessionName: false,
+			});
+			const events: Array<{
+				type: string;
+				reason?: string;
+				result?: unknown;
+				aborted?: boolean;
+				errorMessage?: string;
+			}> = [];
+			session.subscribe((event) => {
+				if (event.type === "compaction_start" || event.type === "compaction_end") events.push(event);
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			try {
+				await session.bindExtensions({ mode: "tui" });
+				await expect(session.compact()).rejects.toThrow("No active or resumable Antigravity conversation");
+				expect(
+					trace()
+						.slice(discovery)
+						.filter((entry) => entry.method === "session/new"),
+				).toHaveLength(0);
+
+				await session.prompt("Remember CODE=1111");
+				events.length = 0;
+
+				await expect(session.compact()).resolves.toBeUndefined();
+				await expect(session.compact("Keep CODE=1111")).resolves.toBeUndefined();
+				await expect(session.compact("updates")).resolves.toBeUndefined();
+				expect(events).toEqual([
+					{ type: "compaction_start", reason: "manual", model: undefined },
+					{ type: "compaction_end", reason: "manual", result: undefined, aborted: false, willRetry: false },
+					{ type: "compaction_start", reason: "manual", model: undefined },
+					{ type: "compaction_end", reason: "manual", result: undefined, aborted: false, willRetry: false },
+					{ type: "compaction_start", reason: "manual", model: undefined },
+					{ type: "compaction_end", reason: "manual", result: undefined, aborted: false, willRetry: false },
+				]);
+				expect(session.sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
+				const agyCompactions = session.sessionManager
+					.getBranch()
+					.filter((entry) => entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE);
+				expect(agyCompactions).toHaveLength(3);
+				expect(agyCompactions[0]).toMatchObject({
+					customType: ANTIGRAVITY_COMPACTION_CUSTOM_TYPE,
+					data: { reason: "manual", tokensBefore: expect.any(Number) },
+				});
+
+				await session.prompt("after compact");
+				expect(
+					trace()
+						.slice(discovery)
+						.filter((entry) => entry.method === "session/new"),
+				).toHaveLength(1);
+				expect(
+					trace()
+						.filter((entry) => entry.method === "session/prompt")
+						.map((entry) => (entry.params as { prompt: Array<{ text?: string }> }).prompt[0]?.text),
+				).toEqual([
+					"Remember CODE=1111",
+					"/compact",
+					"/compact Keep CODE=1111",
+					"/compact updates",
+					"after compact",
+				]);
+
+				const pendingCancel = session.compact("cancel");
+				await vi.waitFor(() => {
+					expect(
+						trace().some(
+							(entry) =>
+								entry.method === "session/prompt" &&
+								(entry.params as { prompt: Array<{ text?: string }> }).prompt[0]?.text === "/compact cancel",
+						),
+					).toBe(true);
+				});
+				session.abortCompaction();
+				await expect(pendingCancel).rejects.toThrow();
+				expect(events.at(-1)).toMatchObject({ type: "compaction_end", reason: "manual", aborted: true });
+
+				await session.prompt("recover session");
+				await expect(session.compact("fail")).rejects.toThrow("Antigravity compaction failed");
+				expect(events.at(-1)).toMatchObject({
+					type: "compaction_end",
+					reason: "manual",
+					aborted: false,
+					errorMessage: expect.stringContaining("Antigravity compaction failed"),
+				});
+			} finally {
+				session.dispose();
+				await Promise.all([
+					...(host === "PiServer" ? [closePiServerObserver(session)] : []),
+					...close.mock.results.map(({ value }) => value),
+				]);
+			}
+		},
+	);
+
+	it("resumes saved PiServer Antigravity sessions for /compact across restarts without calling session/new", async () => {
+		signedIn();
+		vi.stubEnv("PI_SERVER_MODE", "true");
+		vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+		const store = serverStore("restart-compact");
+		let backend = createPiServer({
+			sessionStoreDir: store,
+			accountStoreDir: join(cwd, "accounts"),
+			authToken: "fixture",
+		});
+		vi.stubEnv("PI_SERVER_URL", await listen(backend));
+
+		const runtime = await createRuntime();
+		const discovery = trace().length;
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		const sessionManager = SessionManager.inMemory(cwd);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model,
+			modelRuntime: runtime,
+			sessionManager,
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+			noTools: "all",
+			autoSessionName: false,
+		});
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			await session.prompt("initial before restart");
+
+			servers.splice(servers.indexOf(backend), 1);
+			backend.closeAllConnections();
+			await new Promise<void>((resolve, reject) => backend.close((error) => (error ? reject(error) : resolve())));
+			backend = createPiServer({
+				sessionStoreDir: store,
+				accountStoreDir: join(cwd, "accounts"),
+				authToken: "fixture",
+			});
+			vi.stubEnv("PI_SERVER_URL", await listen(backend));
+
+			await expect(session.compact("Keep initial")).resolves.toBeUndefined();
+			expect(
+				trace()
+					.slice(discovery)
+					.filter((entry) => entry.method === "session/new"),
+			).toHaveLength(1);
+			expect(
+				trace()
+					.slice(discovery)
+					.filter((entry) => entry.method === "session/load"),
+			).toHaveLength(1);
+			expect(trace().at(-1)).toMatchObject({
+				method: "session/prompt",
+				params: { sessionId: "mock-agy-session", prompt: [{ type: "text", text: "/compact Keep initial" }] },
+			});
+
+			await session.prompt("continue after resumed compact");
+			expect(
+				trace()
+					.slice(discovery)
+					.filter((entry) => entry.method === "session/new"),
+			).toHaveLength(1);
+			expect(
+				trace()
+					.slice(discovery)
+					.filter((entry) => entry.method === "session/load"),
+			).toHaveLength(2);
+			expect(session.getLastAssistantText()).toBe("gemini-test: continue after resumed compact");
+		} finally {
+			session.dispose();
+			await Promise.all([closePiServerObserver(session), ...close.mock.results.map(({ value }) => value)]);
+		}
+	});
+
+	it("handles manual /compact on agy when compaction.model is set to another model", async () => {
+		signedIn();
+		const runtime = await createRuntime();
+		const faux = fauxProvider({ models: [{ id: "summarizer", contextWindow: 1_000_000 }] });
+		runtime.registerNativeProvider({
+			...faux.provider,
+			auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
+		});
+		await runtime.refresh({ providers: [faux.provider.id], allowNetwork: false });
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		const sessionManager = SessionManager.inMemory(cwd);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model,
+			modelRuntime: runtime,
+			sessionManager,
+			settingsManager: SettingsManager.inMemory({
+				compaction: { model: `${faux.provider.id}/summarizer`, keepRecentTokens: 10_000 },
+			}),
+			resourceLoader: createTestResourceLoader(),
+			noTools: "all",
+			autoSessionName: false,
+		});
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			await session.prompt("short turn");
+			// Pi's own transcript is below keepRecentTokens, so manual /compact still compacts agy cleanly.
+			await expect(session.compact("focus")).resolves.toBeUndefined();
+			expect(sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(false);
+			expect(
+				sessionManager
+					.getBranch()
+					.filter((entry) => entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE),
+			).toHaveLength(1);
+
+			session.settingsManager.applyOverrides({
+				compaction: { model: `${faux.provider.id}/summarizer`, keepRecentTokens: 1 },
+			});
+			faux.setResponses([
+				fauxAssistantMessage("Pi history summary"),
+				fauxAssistantMessage("Pi split turn summary"),
+				fauxAssistantMessage("switched answer"),
+			]);
+			await session.prompt("Retained context ".repeat(256));
+			const result = await session.compact("focus both");
+			expect(result?.summary).toContain("Pi history summary");
+			expect(sessionManager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+			// No duplicate agy-only marker is added when compaction.model produced a real CompactionEntry.
+			expect(
+				sessionManager
+					.getBranch()
+					.filter((entry) => entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE),
+			).toHaveLength(1);
+			await session.setModel(runtime.getModel(faux.provider.id, "summarizer")!);
+			await session.prompt("after switch");
+			expect(session.getLastAssistantText()).toBe("switched answer");
+			expect(
+				trace()
+					.filter((entry) => entry.method === "session/prompt")
+					.map((entry) => (entry.params as { prompt: Array<{ text?: string }> }).prompt[0]?.text),
+			).toEqual(["short turn", "/compact focus", expect.any(String), "/compact focus both"]);
+		} finally {
+			session.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it.each(["Pi", "PiServer"] as const)(
+		"steers active %s Antigravity turns mid-tool without running skipped tools or reopening session",
+		{ timeout: 20_000 },
+		async (host) => {
+			signedIn();
+			if (host === "PiServer") {
+				vi.stubEnv("PI_SERVER_MODE", "true");
+				vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+				vi.stubEnv(
+					"PI_SERVER_URL",
+					await listen(
+						createPiServer({
+							sessionStoreDir: serverStore("server"),
+							accountStoreDir: join(cwd, "accounts"),
+							authToken: "fixture",
+						}),
+					),
+				);
+			}
+			const runtime = await createRuntime();
+			const discovery = trace().length;
+			const model = runtime.getModel(providerId, "gemini-test")!;
+			const keys: string[] = [];
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model,
+				modelRuntime: runtime,
+				sessionManager: SessionManager.inMemory(cwd),
+				settingsManager: SettingsManager.inMemory({ antigravity: { tools: ["lookup"] } }),
+				resourceLoader: createTestResourceLoader(),
+				noTools: "builtin",
+				autoSessionName: false,
+				customTools: [
+					{
+						name: "lookup",
+						label: "Lookup",
+						description: "Lookup a key",
+						parameters: Type.Object({ key: Type.String() }),
+						execute: async (_id: string, params: { key: string }) => {
+							keys.push(params.key);
+							if (params.key === "step1") {
+								await session.prompt("change direction", { streamingBehavior: "steer" });
+								await new Promise((resolve) => setTimeout(resolve, 25));
+							}
+							return { content: [{ type: "text", text: `ok:${params.key}` }], details: {} };
+						},
+					},
+				],
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			try {
+				await session.bindExtensions({ mode: "tui" });
+				await session.prompt("steer-tools");
+				expect(keys).toEqual(["step1"]);
+				expect(
+					trace()
+						.slice(discovery)
+						.filter((entry) => entry.method === "session/new"),
+				).toHaveLength(1);
+				expect(session.getLastAssistantText()).toBe("steered: change direction");
+				expect(
+					session.messages.map((message) => {
+						if (message.role === "system") return "system:";
+						if (message.role === "user") {
+							return `user:${typeof message.content === "string" ? message.content : message.content.map((c) => (c.type === "text" ? c.text : c.type)).join("")}`;
+						}
+						if (message.role === "toolResult") return `toolResult:${message.toolName}`;
+						if (message.role === "assistant") return `assistant:${message.content.map((c) => c.type).join(",")}`;
+						return message.role;
+					}),
+				).toEqual([
+					"system:",
+					"user:steer-tools",
+					"assistant:thinking,toolCall",
+					"toolResult:lookup",
+					"user:change direction",
+					"assistant:text",
+				]);
+			} finally {
+				session.dispose();
+				await Promise.all([
+					...(host === "PiServer" ? [closePiServerObserver(session)] : []),
+					...close.mock.results.map(({ value }) => value),
+				]);
+			}
+		},
+	);
+
+	it("keeps in-flight native Antigravity tools on Turn 1 when steered mid-turn", { timeout: 20_000 }, async () => {
+		signedIn();
+		writeFileSync(join(cwd, "notes.txt"), "line1\n");
+		const runtime = await createRuntime();
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+			noTools: "all",
+			autoSessionName: false,
+		});
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		let sentSteer = false;
+		session.subscribe((event) => {
+			if (!sentSteer && event.type === "tool_execution_start" && event.toolCallId === "native-slow") {
+				sentSteer = true;
+				void session.prompt("redirect native", { streamingBehavior: "steer" });
+			}
+		});
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			await session.prompt("steer-native");
+			expect(sentSteer).toBe(true);
+			const toolResult = session.messages.find((message) => message.role === "toolResult");
+			expect(toolResult).toMatchObject({ toolName: "read", isError: false });
+			expect(session.getLastAssistantText()).toBe("steered-native: redirect native");
+		} finally {
+			session.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it.each(["one-at-a-time", "all"] as const)(
+		"respects %s steeringMode during active Antigravity turns",
+		{ timeout: 20_000 },
+		async (steeringMode) => {
+			signedIn();
+			const runtime = await createRuntime();
+			const discovery = trace().length;
+			const model = runtime.getModel(providerId, "gemini-test")!;
+			const keys: string[] = [];
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model,
+				modelRuntime: runtime,
+				sessionManager: SessionManager.inMemory(cwd),
+				settingsManager: SettingsManager.inMemory({
+					steeringMode,
+					antigravity: { tools: ["lookup"] },
+				}),
+				resourceLoader: createTestResourceLoader(),
+				noTools: "builtin",
+				autoSessionName: false,
+				customTools: [
+					{
+						name: "lookup",
+						label: "Lookup",
+						description: "Lookup a key",
+						parameters: Type.Object({ key: Type.String() }),
+						execute: async (_id: string, params: { key: string }) => {
+							keys.push(params.key);
+							if (params.key === "step1") {
+								await session.prompt("first steer", { streamingBehavior: "steer" });
+								await session.prompt("second steer", { streamingBehavior: "steer" });
+								await new Promise((resolve) => setTimeout(resolve, 25));
+							}
+							return { content: [{ type: "text", text: `ok:${params.key}` }], details: {} };
+						},
+					},
+				],
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			try {
+				await session.bindExtensions({ mode: "tui" });
+				await session.prompt("steer-tools");
+				expect(keys).toEqual(["step1"]);
+				expect(
+					trace()
+						.slice(discovery)
+						.filter((entry) => entry.method === "session/new"),
+				).toHaveLength(1);
+				if (steeringMode === "one-at-a-time") {
+					expect(session.getLastAssistantText()).toBe("gemini-test: second steer");
+					expect(
+						session.messages
+							.filter((message) => message.role === "assistant")
+							.map((message) =>
+								message.content
+									.filter((block) => block.type === "text")
+									.map((block) => block.text)
+									.join(""),
+							),
+					).toEqual(["", "steered: first steer", "gemini-test: second steer"]);
+				} else {
+					expect(session.getLastAssistantText()).toBe("steered: first steer + second steer");
+				}
+			} finally {
+				session.dispose();
+				await Promise.all(close.mock.results.map(({ value }) => value));
+			}
+		},
+	);
+
+	it.each(["Pi", "PiServer"] as const)(
+		"delivers %s Antigravity followUp messages after multi-tool turns and after tool-call aborts",
+		{ timeout: 20_000 },
+		async (host) => {
+			signedIn();
+			if (host === "PiServer") {
+				vi.stubEnv("PI_SERVER_MODE", "true");
+				vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+				vi.stubEnv(
+					"PI_SERVER_URL",
+					await listen(
+						createPiServer({
+							sessionStoreDir: serverStore("server"),
+							accountStoreDir: join(cwd, "accounts"),
+							authToken: "fixture",
+						}),
+					),
+				);
+			}
+			const runtime = await createRuntime();
+			const discovery = trace().length;
+			const model = runtime.getModel(providerId, "gemini-test")!;
+			const keys: string[] = [];
+			let queueFollowUpOnStep1 = true;
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model,
+				modelRuntime: runtime,
+				sessionManager: SessionManager.inMemory(cwd),
+				settingsManager: SettingsManager.inMemory({ antigravity: { tools: ["lookup"] } }),
+				resourceLoader: createTestResourceLoader(),
+				noTools: "builtin",
+				autoSessionName: false,
+				customTools: [
+					{
+						name: "lookup",
+						label: "Lookup",
+						description: "Lookup a key",
+						parameters: Type.Object({ key: Type.String() }),
+						execute: async (_id: string, params: { key: string }) => {
+							keys.push(params.key);
+							if (queueFollowUpOnStep1 && params.key === "step1") {
+								await session.prompt("after both steps", { streamingBehavior: "followUp" });
+							}
+							return { content: [{ type: "text", text: `ok:${params.key}` }], details: {} };
+						},
+					},
+				],
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			try {
+				await session.bindExtensions({ mode: "tui" });
+				await session.prompt("steer-tools");
+				expect(keys).toEqual(["step1", "step2"]);
+				expect(session.getLastAssistantText()).toBe("gemini-test: after both steps");
+				expect(
+					trace()
+						.slice(discovery)
+						.filter((entry) => entry.method === "session/new"),
+				).toHaveLength(1);
+
+				queueFollowUpOnStep1 = false;
+				const traceBeforeCancel = trace().length;
+				const abortedRun = session.prompt("custom-cancel");
+				await vi.waitFor(() =>
+					expect(trace().slice(traceBeforeCancel)).toContainEqual(
+						expect.objectContaining({
+							method: "mock/tools/call",
+							result: expect.objectContaining({ isError: false }),
+						}),
+					),
+				);
+				const aborting = session.abort();
+				await session.prompt("continue after abort", { streamingBehavior: "followUp" });
+				await Promise.all([aborting, abortedRun]);
+				await session.waitForIdle();
+				expect(
+					session.messages.some(
+						(message) => message.role === "toolResult" && message.toolName === "lookup" && !message.isError,
+					),
+				).toBe(true);
+				expect(session.getLastAssistantText()).toBe("gemini-test: continue after abort");
+			} finally {
+				session.dispose();
+				await Promise.all([
+					...(host === "PiServer" ? [closePiServerObserver(session)] : []),
+					...close.mock.results.map(({ value }) => value),
+				]);
+			}
+		},
+	);
+
+	it(
+		"discards a diverged live agy session if a mid-turn steer is cleared before delivery",
+		{ timeout: 20_000 },
+		async () => {
+			signedIn();
+			const runtime = await createRuntime();
+			const discovery = trace().length;
+			const model = runtime.getModel(providerId, "gemini-test")!;
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model,
+				modelRuntime: runtime,
+				sessionManager: SessionManager.inMemory(cwd),
+				settingsManager: SettingsManager.inMemory({ antigravity: { tools: ["lookup"] } }),
+				resourceLoader: createTestResourceLoader(),
+				noTools: "builtin",
+				autoSessionName: false,
+				customTools: [
+					{
+						name: "lookup",
+						label: "Lookup",
+						description: "Lookup a key",
+						parameters: Type.Object({ key: Type.String() }),
+						execute: async (_id: string, params: { key: string }) => {
+							if (params.key === "step1") {
+								await session.prompt("dropped steer", { streamingBehavior: "steer" });
+								await new Promise((resolve) => setTimeout(resolve, 25));
+								session.clearQueue();
+							}
+							return { content: [{ type: "text", text: `ok:${params.key}` }], details: {} };
+						},
+					},
+				],
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			try {
+				await session.bindExtensions({ mode: "tui" });
+				await session.prompt("steer-tools");
+				await session.prompt("clean next prompt");
+				expect(
+					trace()
+						.slice(discovery)
+						.filter((entry) => entry.method === "session/new"),
+				).toHaveLength(2);
+				expect(session.getLastAssistantText()).toBe("gemini-test: clean next prompt");
+			} finally {
+				session.dispose();
+				await Promise.all(close.mock.results.map(({ value }) => value));
 			}
 		},
 	);

@@ -88,6 +88,12 @@ export class AntigravitySessions {
 		return true;
 	}
 
+	/** The runtime currently executing a turn for `sessionId`, or undefined when idle. */
+	active(sessionId: string): AntigravityRuntime | undefined {
+		const state = this.sessions.get(sessionId);
+		return state && !state.idleTimer ? state.runtime : undefined;
+	}
+
 	async close(): Promise<void> {
 		await Promise.all([...this.closing, ...[...this.sessions.keys()].map((sessionId) => this.release(sessionId))]);
 	}

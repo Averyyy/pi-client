@@ -364,7 +364,7 @@ describe("AgentSession virtual models", () => {
 
 		const result = await harness.session.compact();
 
-		expect(result.summary).toBe("extension summary");
+		expect(result?.summary).toBe("extension summary");
 		expect(reasons()).toEqual(["user", "user"]);
 	});
 
@@ -389,7 +389,7 @@ describe("AgentSession virtual models", () => {
 
 		const result = await harness.session.compact();
 
-		expect(result.summary).toContain("summary");
+		expect(result?.summary).toContain("summary");
 		expect(reasons()).toEqual(["user", "user", "direct"]);
 		// The router's model and thinking level apply. The provider layer sizes output from that model.
 		expect(summaries).toEqual(["large:low", "large:low"]);

@@ -16,6 +16,7 @@ export class CompactionSummaryMessageComponent extends Box {
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
 	private timestamp?: string;
+	private sourceLabel?: string;
 
 	constructor(
 		message: CompactionSummaryMessage,
@@ -24,6 +25,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		markdownTransformers: readonly MarkdownTransformer[] = [],
 		messageId?: string,
 		timestamp?: string,
+		options?: { sourceLabel?: string },
 	) {
 		super(outputPad, 1, (t) => theme.bg("customMessageBg", t));
 		this.message = message;
@@ -31,6 +33,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		this.markdownTransformers = markdownTransformers;
 		this.messageId = messageId;
 		this.timestamp = timestamp;
+		this.sourceLabel = options?.sourceLabel;
 		this.updateDisplay();
 	}
 
@@ -52,13 +55,23 @@ export class CompactionSummaryMessageComponent extends Box {
 		this.clear();
 		const content = new Container();
 
+		const summary = this.message.summary.trim();
 		const tokenStr = this.message.tokensBefore.toLocaleString();
+		const suffix = this.sourceLabel ? ` (${this.sourceLabel})` : "";
+		const headline =
+			this.message.tokensBefore > 0 ? `Compacted from ${tokenStr} tokens${suffix}` : `Compacted context${suffix}`;
 		const label = theme.fg("customMessageLabel", `\x1b[1m[compaction]\x1b[22m`);
 		content.addChild(new Text(label, 0, 0));
 		content.addChild(new Spacer(1));
 
+		if (!summary) {
+			content.addChild(new Text(theme.fg("customMessageText", headline), 0, 0));
+			this.addChild(content);
+			return;
+		}
+
 		if (this.expanded) {
-			const header = `**Compacted from ${tokenStr} tokens**\n\n`;
+			const header = `**${headline}**\n\n`;
 			const transform = createMarkdownTransform(
 				"summary",
 				() => false,
@@ -80,7 +93,7 @@ export class CompactionSummaryMessageComponent extends Box {
 		} else {
 			content.addChild(
 				new Text(
-					theme.fg("customMessageText", `Compacted from ${tokenStr} tokens (`) +
+					theme.fg("customMessageText", `${headline} (`) +
 						theme.fg("dim", keyText("app.tools.expand")) +
 						theme.fg("customMessageText", " to expand)"),
 					0,

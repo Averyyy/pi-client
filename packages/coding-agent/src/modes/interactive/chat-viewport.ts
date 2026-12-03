@@ -11,6 +11,7 @@ export interface ChatViewportOptions {
 	readonly scrollbar?: ScrollViewScrollbar;
 	readonly scrollbarTrackStyle?: (text: string) => string;
 	readonly scrollbarThumbStyle?: (text: string) => string;
+	readonly onTranscriptScroll?: (scrollTop: number) => void;
 }
 
 export interface ChatViewport {
@@ -24,6 +25,7 @@ export function createChatViewport(options: ChatViewportOptions): ChatViewport {
 		follow: "end",
 		primary: true,
 		overscroll: "chain",
+		...(options.onTranscriptScroll === undefined ? {} : { onScroll: options.onTranscriptScroll }),
 		scrollbar: options.scrollbar ?? "auto",
 		...(options.scrollbarTrackStyle === undefined ? {} : { scrollbarTrackStyle: options.scrollbarTrackStyle }),
 		...(options.scrollbarThumbStyle === undefined ? {} : { scrollbarThumbStyle: options.scrollbarThumbStyle }),

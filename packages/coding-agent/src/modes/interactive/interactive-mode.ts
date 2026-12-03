@@ -71,7 +71,11 @@ import {
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
-import { ANTIGRAVITY_PROVIDER } from "../../core/antigravity-acp.ts";
+import {
+	ANTIGRAVITY_COMPACTION_CUSTOM_TYPE,
+	ANTIGRAVITY_PROVIDER,
+	isAntigravityCompactionRecord,
+} from "../../core/antigravity-acp.ts";
 import {
 	CACHE_TTL_MS,
 	type CacheMiss,
@@ -126,6 +130,7 @@ import {
 	MissingSessionCwdError,
 } from "../../core/session-cwd.ts";
 import {
+	getLatestCompactionEntry,
 	type SessionEntry,
 	SessionManager,
 	sessionEntryToContextMessages,
@@ -310,6 +315,17 @@ function isCompactionCostNotice(item: RenderSessionItem): item is CompactionCost
 
 function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "usage" }> {
 	return "type" in item && item.type === "usage";
+}
+
+const TRANSCRIPT_LAZY_LOAD_BATCH_SIZE = 20;
+const TRANSCRIPT_VISIBLE_COMPACTIONS = 2;
+
+function isAntigravityCompactionEntry(entry: SessionEntry): boolean {
+	return entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE;
+}
+
+function isTranscriptCompactionEntry(entry: SessionEntry): boolean {
+	return entry.type === "compaction" || isAntigravityCompactionEntry(entry);
 }
 
 // EIO: tty reads/ioctls from an orphaned background process group, or writes after hangup.
@@ -814,6 +830,11 @@ export class InteractiveMode {
 	private chatContainer: Container;
 	private documentContainer: Container;
 	private transcriptScrollView: TuiLayouts.ScrollView | undefined;
+	private transcriptLazyEntries: SessionEntry[] = [];
+	private loadedTranscriptEntryIds = new Set<string>();
+	private transcriptWindowInitialized = false;
+	private transcriptLatestCompactionId: string | undefined;
+	private loadingEarlierTranscript = false;
 	private fullscreenLayoutRoot: Component | undefined;
 	private pendingMessagesContainer: Container;
 	private statusContainer: Container;
@@ -1373,6 +1394,7 @@ export class InteractiveMode {
 			scrollbar: this.settingsManager.getFullscreenScrollbar(),
 			scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
 			scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
+			onTranscriptScroll: (scrollTop) => this.handleTranscriptScroll(scrollTop),
 		});
 		this.transcriptScrollView = viewport.transcript;
 		this.fullscreenLayoutRoot = viewport.root;
@@ -3737,6 +3759,7 @@ export class InteractiveMode {
 		this.defaultEditor.onAction("app.session.resume", () => {
 			if (!this.session.isAborting) this.showSessionSelector();
 		});
+		this.defaultEditor.onAction("app.session.loadEarlier", () => this.loadEarlierTranscript());
 
 		this.defaultEditor.onChange = (text: string) => {
 			const wasBashMode = this.isBashMode;
@@ -4149,7 +4172,12 @@ export class InteractiveMode {
 			case "entry_appended":
 				if (this.entriesRenderedByBoundaryCompaction.delete(event.entry.id)) break;
 				if (event.entry.type === "custom") {
-					this.addCustomEntryToChat(event.entry);
+					if (isAntigravityCompactionEntry(event.entry) && !this.session.isStreaming) {
+						this.rebuildChatFromMessages();
+						this.footer.invalidate();
+					} else {
+						this.addCustomEntryToChat(event.entry);
+					}
 					this.ui.requestRender();
 				} else if (event.entry.type === "usage" && event.entry.kind === "cache_warm") {
 					this.addCacheWarmingUsage(event.entry);
@@ -4166,26 +4194,15 @@ export class InteractiveMode {
 					);
 					this.ui.requestRender();
 				} else if (event.entry.type === "compaction") {
-					const entries = this.sessionManager.buildContextEntries();
-					if (entries[0]?.id !== event.entry.id) break;
-					this.chatContainer.clear();
 					const branch = this.sessionManager.getBranch();
 					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
-					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
-					const retainedEntries = entries.slice(1);
-					this.renderSessionEntries(retainedEntries.filter((entry) => !entriesAfterCompaction.has(entry.id)));
-					this.addMessageToChat(
-						createCompactionSummaryMessage(event.entry.summary, event.entry.tokensBefore, event.entry.timestamp),
-					);
-					if (event.entry.usage) {
-						this.addCompactionCostNotice({
-							type: "compaction_cost",
-							kind: "compaction",
-							usage: event.entry.usage,
-						});
+					if (compactionIndex < 0) break;
+					const latestCompaction = getLatestCompactionEntry(branch);
+					if (latestCompaction?.id !== event.entry.id) break;
+					this.rebuildChatFromMessages();
+					for (const entry of branch.slice(compactionIndex + 1)) {
+						this.entriesRenderedByBoundaryCompaction.add(entry.id);
 					}
-					this.renderSessionEntries(retainedEntries.filter((entry) => entriesAfterCompaction.has(entry.id)));
-					for (const entryId of entriesAfterCompaction) this.entriesRenderedByBoundaryCompaction.add(entryId);
 					this.footer.invalidate();
 					this.ui.requestRender();
 				}
@@ -4396,27 +4413,10 @@ export class InteractiveMode {
 						this.showStatus("Auto-compaction cancelled");
 					}
 				} else if (event.result) {
-					const entries = this.sessionManager.buildContextEntries();
-					if (entries[0]?.type !== "compaction") {
+					if (!this.sessionManager.getBranch().some((entry) => entry.type === "compaction")) {
 						throw new Error("Completed compaction is missing from the session context");
 					}
-					this.chatContainer.clear();
-					// The latest compaction is prepended for model context; append it below at its chronological position.
-					this.renderSessionEntries(entries.slice(1));
-					this.addMessageToChat(
-						createCompactionSummaryMessage(
-							event.result.summary,
-							event.result.tokensBefore,
-							new Date().toISOString(),
-						),
-					);
-					if (event.result.usage) {
-						this.addCompactionCostNotice({
-							type: "compaction_cost",
-							kind: "compaction",
-							usage: event.result.usage,
-						});
-					}
+					this.rebuildChatFromMessages();
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
 					if (event.reason === "manual") {
@@ -4426,6 +4426,9 @@ export class InteractiveMode {
 						const errorMessage = event.errorMessage;
 						this.chatContainer.addChild(new ThemedText(() => theme.fg("error", errorMessage), 1, 0));
 					}
+				} else if (event.reason === "manual") {
+					this.rebuildChatFromMessages();
+					this.footer.invalidate();
 				}
 				if (this.session.isAborting) {
 					this.showAbortingStatusIndicator();
@@ -4561,7 +4564,39 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	private addAntigravityCompactionToChat(entry: Extract<SessionEntry, { type: "custom" }>): void {
+		const record = isAntigravityCompactionRecord(entry.data) ? entry.data : undefined;
+		const component = new CompactionSummaryMessageComponent(
+			createCompactionSummaryMessage("", record?.tokensBefore ?? 0, entry.timestamp),
+			this.getMarkdownThemeWithSettings(),
+			this.outputPad,
+			this.getMarkdownTransformers(),
+			entry.id,
+			entry.timestamp,
+			{ sourceLabel: "Antigravity" },
+		);
+		const spacer = new Spacer(1);
+		const streamingAnchor = getFirstStreamingChild(
+			this.chatContainer,
+			this.streamingAssistant,
+			this.streamingComponent,
+		);
+		if (streamingAnchor) {
+			const streamingIndex = this.chatContainer.children.indexOf(streamingAnchor);
+			if (streamingIndex >= 0) {
+				this.chatContainer.children.splice(streamingIndex, 0, spacer, component);
+				return;
+			}
+		}
+		this.chatContainer.addChild(spacer);
+		this.chatContainer.addChild(component);
+	}
+
 	private addCustomEntryToChat(entry: Extract<SessionEntry, { type: "custom" }>): void {
+		if (isAntigravityCompactionEntry(entry)) {
+			this.addAntigravityCompactionToChat(entry);
+			return;
+		}
 		const renderer = this.session.extensionRunner.getEntryRenderer(entry.customType);
 		if (!renderer) {
 			return;
@@ -5010,9 +5045,143 @@ export class InteractiveMode {
 		this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${label}: ${reBilled}`), 1, 0));
 	}
 
+	private isRenderableTranscriptEntry(entry: SessionEntry): boolean {
+		switch (entry.type) {
+			case "message":
+				return entry.message.role !== "system";
+			case "compaction":
+				return true;
+			case "branch_summary":
+				return Boolean(entry.summary);
+			case "custom_message":
+				return entry.display;
+			case "custom":
+				return (
+					isAntigravityCompactionEntry(entry) ||
+					Boolean(this.session?.extensionRunner?.getEntryRenderer(entry.customType))
+				);
+			case "usage":
+				return entry.kind === "cache_warm" && (this.settingsManager?.getNotices().cacheWarming ?? true);
+			default:
+				return false;
+		}
+	}
+
+	private getTranscriptEntriesForRender(reset = false): SessionEntry[] {
+		const branch = this.sessionManager.getBranch();
+		const compactionIndices: number[] = [];
+		for (let index = 0; index < branch.length; index++) {
+			if (isTranscriptCompactionEntry(branch[index]!)) {
+				compactionIndices.push(index);
+			}
+		}
+		const latestCompactionId =
+			compactionIndices.length > 0 ? branch[compactionIndices[compactionIndices.length - 1]!]!.id : undefined;
+
+		if (reset || (this.transcriptWindowInitialized && this.transcriptLatestCompactionId !== latestCompactionId)) {
+			this.loadedTranscriptEntryIds.clear();
+		}
+		this.transcriptWindowInitialized = true;
+		this.transcriptLatestCompactionId = latestCompactionId;
+
+		// Keep conversations back through the 2nd-most-recent compaction visible; fold older history.
+		let initialStartIndex =
+			compactionIndices.length >= TRANSCRIPT_VISIBLE_COMPACTIONS
+				? compactionIndices[compactionIndices.length - TRANSCRIPT_VISIBLE_COMPACTIONS]!
+				: 0;
+		if (initialStartIndex > 0) {
+			const contextEntryIds = new Set(this.sessionManager.buildContextEntries().map((entry) => entry.id));
+			for (let index = 0; index < initialStartIndex; index++) {
+				if (contextEntryIds.has(branch[index]!.id)) {
+					initialStartIndex = index;
+					break;
+				}
+			}
+		}
+
+		const earlierEntries = branch.slice(0, initialStartIndex);
+		const visibleEntries = branch.slice(initialStartIndex);
+		const unloaded = earlierEntries.filter((entry) => !this.loadedTranscriptEntryIds.has(entry.id));
+		if (!unloaded.some((entry) => this.isRenderableTranscriptEntry(entry))) {
+			this.transcriptLazyEntries = [];
+			return branch;
+		}
+
+		this.transcriptLazyEntries = unloaded;
+		const loadedEntries = earlierEntries.filter((entry) => this.loadedTranscriptEntryIds.has(entry.id));
+		return [...loadedEntries, ...visibleEntries];
+	}
+
+	private renderTranscriptEntries(
+		entries: SessionEntry[],
+		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+	): void {
+		if (this.transcriptLazyEntries.length > 0) {
+			const hiddenRenderableCount = this.transcriptLazyEntries.filter((entry) =>
+				this.isRenderableTranscriptEntry(entry),
+			).length;
+			const count = (
+				hiddenRenderableCount > 0 ? hiddenRenderableCount : this.transcriptLazyEntries.length
+			).toLocaleString();
+			this.chatContainer.addChild(
+				new ThemedText(
+					() =>
+						theme.fg(
+							"dim",
+							`${count} earlier transcript entries hidden (${keyText("app.session.loadEarlier")} to load)`,
+						),
+					1,
+					0,
+				),
+			);
+			this.chatContainer.addChild(new Spacer(1));
+		}
+		this.renderSessionEntries(entries, options);
+	}
+
+	private handleTranscriptScroll(scrollTop: number): void {
+		if (scrollTop === 0) {
+			this.loadEarlierTranscript();
+		}
+	}
+
+	private loadEarlierTranscript(): void {
+		if (this.loadingEarlierTranscript || this.session.isStreaming || this.transcriptLazyEntries.length === 0) {
+			return;
+		}
+
+		this.loadingEarlierTranscript = true;
+		try {
+			let firstLoadedIndex = Math.max(0, this.transcriptLazyEntries.length - TRANSCRIPT_LAZY_LOAD_BATCH_SIZE);
+			while (firstLoadedIndex > 0) {
+				const entry = this.transcriptLazyEntries[firstLoadedIndex];
+				if (entry?.type !== "message" || entry.message.role !== "toolResult") break;
+				firstLoadedIndex--;
+			}
+			const entriesToLoad = this.transcriptLazyEntries.slice(firstLoadedIndex);
+			for (const entry of entriesToLoad) {
+				this.loadedTranscriptEntryIds.add(entry.id);
+			}
+			const loadedCount = entriesToLoad.filter((entry) => this.isRenderableTranscriptEntry(entry)).length;
+			this.rebuildChatFromMessages();
+			this.transcriptScrollView?.scrollTo(0, { disableFollow: true });
+			const remainingCount = this.transcriptLazyEntries.filter((entry) =>
+				this.isRenderableTranscriptEntry(entry),
+			).length;
+			this.showStatus(
+				remainingCount > 0
+					? `Loaded ${loadedCount || entriesToLoad.length} earlier transcript entries (${remainingCount} remaining)`
+					: "Loaded the beginning of the transcript",
+			);
+			this.ui.requestRender();
+		} finally {
+			this.loadingEarlierTranscript = false;
+		}
+	}
+
 	renderInitialMessages(): void {
-		const entries = this.sessionManager.buildContextEntries();
-		this.renderSessionEntries(entries, {
+		const entries = this.getTranscriptEntriesForRender(true);
+		this.renderTranscriptEntries(entries, {
 			updateFooter: true,
 			populateHistory: true,
 		});
@@ -5020,7 +5189,7 @@ export class InteractiveMode {
 
 		// Show compaction info if session was compacted
 		const allEntries = this.sessionManager.getEntries();
-		const compactionCount = allEntries.filter((e) => e.type === "compaction").length;
+		const compactionCount = allEntries.filter((e) => isTranscriptCompactionEntry(e)).length;
 		if (compactionCount > 0) {
 			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
 			this.showStatus(`Session compacted ${times}`);
@@ -5064,7 +5233,7 @@ export class InteractiveMode {
 
 	private rebuildChatFromMessages(): void {
 		this.chatContainer.clear();
-		this.renderSessionEntries(this.sessionManager.buildContextEntries());
+		this.renderTranscriptEntries(this.getTranscriptEntriesForRender());
 	}
 
 	// =========================================================================

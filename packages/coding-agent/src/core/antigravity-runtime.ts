@@ -108,6 +108,21 @@ export interface AntigravitySavedConversation {
 	promptExtension?: string;
 }
 
+/** Result of an active manual compaction request on the session's agy conversation. */
+export interface AntigravityCompactResult {
+	compacted: boolean;
+	summary?: string;
+}
+
+/** Return the digest for the latest Antigravity assistant reply in `messages`. */
+export function latestAntigravityReplyDigest(messages: readonly Message[]): string | undefined {
+	const lastReply = messages.findLast(
+		(message): message is AssistantMessage =>
+			message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER,
+	);
+	return lastReply ? digestReply(lastReply) : undefined;
+}
+
 interface Conversation {
 	sessionId: string;
 	configOptions: AcpConfigOption[];
@@ -132,6 +147,23 @@ interface ActiveTurn {
 	record(record: AntigravityToolRecord): void;
 	signal: AbortSignal;
 	update(update: AcpUpdate): void;
+	compacting?: boolean;
+	canSteer?: boolean;
+	drainingForSteer?: boolean;
+}
+
+interface PendingSteer {
+	blocks: readonly (TextContent | ImageContent)[];
+	promise: Promise<{ stopReason: string }>;
+	updates: (AcpUpdate & JsonObject)[];
+	turnAttached: PromiseWithResolvers<ActiveTurn | undefined>;
+}
+
+interface CompactTracker {
+	error?: string;
+	cancelled: boolean;
+	compactionSummary: string;
+	messageText: string;
 }
 
 /** Why agy refuses standalone requests outside a Pi session turn. */
@@ -153,6 +185,7 @@ export class AntigravityRuntime {
 	private saved: AntigravitySavedConversation | undefined;
 	private toolServer: Awaited<ReturnType<typeof openAntigravityTools>> | undefined;
 	private activeTurn: ActiveTurn | undefined;
+	private pendingSteer: PendingSteer | undefined;
 
 	/** `cwd` is the agy session's working directory; `saved` is a conversation to resume when it still matches. */
 	constructor(cwd: string, host: "Pi" | "PiServer" = "Pi", saved?: AntigravitySavedConversation) {
@@ -164,6 +197,176 @@ export class AntigravityRuntime {
 	/** The conversation as of the last completed turn, for a host that resumes it in a new agy process. */
 	get savedConversation(): AntigravitySavedConversation | undefined {
 		return this.saved;
+	}
+
+	/** Inject a mid-turn steering prompt into the currently active agy conversation over ACP. */
+	steer(prompt: readonly (TextContent | ImageContent)[]): { steered: boolean } {
+		if (!this.acp || !this.conversation || !this.activeTurn?.canSteer || this.pendingSteer) {
+			return { steered: false };
+		}
+		if (prompt.length === 0) return { steered: false };
+		if (prompt.some((part) => part.type === "image") && !this.conversation.supportsImages) {
+			return { steered: false };
+		}
+		const promise = this.acp.request<{ stopReason: string }>("session/prompt", {
+			sessionId: this.conversation.sessionId,
+			prompt,
+		});
+		// Turn 2 adopts and awaits `promise`; attach a fallback rejection listener so an orphan abort does not crash Node.
+		promise.catch(() => {});
+		this.pendingSteer = {
+			blocks: [...prompt],
+			promise,
+			updates: [],
+			turnAttached: Promise.withResolvers<ActiveTurn | undefined>(),
+		};
+		return { steered: true };
+	}
+
+	/** Actively compact the live or resumable agy conversation via ACP without calling `session/new`. */
+	async compact(
+		model: Model<Api>,
+		reply: string,
+		options?: {
+			customInstructions?: string;
+			reasoning?: SimpleStreamOptions["reasoning"];
+			signal?: AbortSignal;
+			timeoutMs?: number;
+		},
+	): Promise<AntigravityCompactResult> {
+		if (this.pendingSteer) {
+			await this.close();
+			this.saved = undefined;
+			return { compacted: false };
+		}
+		const instructions = options?.customInstructions?.trim();
+		const text = instructions ? `/compact ${instructions}` : "/compact";
+		const signal = operationSignal(options?.signal);
+		const setupSignal = AbortSignal.any([signal, AbortSignal.timeout(options?.timeoutMs ?? 30_000)]);
+		const tracker: CompactTracker = { cancelled: false, compactionSummary: "", messageText: "" };
+
+		if (this.acp && this.conversation && this.conversation.reply === reply) {
+			const acp = this.acp;
+			const conversation = this.conversation;
+			this.activeTurn = {
+				client: {},
+				compacting: true,
+				endBlock: () => {},
+				record: () => {},
+				answerQuestion: () => Promise.reject(new McpError(-32601, "No interactive UI during compaction")),
+				signal,
+				update: (update) => applyCompactUpdate(update as AcpUpdate & JsonObject, tracker),
+			};
+			try {
+				return await this.runCompactPrompt(
+					acp,
+					conversation,
+					model.id,
+					options?.reasoning,
+					text,
+					signal,
+					setupSignal,
+					tracker,
+				);
+			} catch (error) {
+				await this.close();
+				throw this.formatError(error);
+			} finally {
+				this.activeTurn = undefined;
+			}
+		}
+
+		if (!this.acp && this.saved?.reply === reply) {
+			let activeConversation: Pick<Conversation, "sessionId" | "configOptions"> | undefined;
+			const tempAcp = new AntigravityAcp(this.cwd, [], (method, params) => {
+				if (method === "session/update") {
+					if (!activeConversation) return;
+					const { sessionId, update } = params as { sessionId: string; update: AcpUpdate & JsonObject };
+					if (sessionId !== activeConversation.sessionId) return;
+					if (update.sessionUpdate === "config_option_update" && update.configOptions) {
+						activeConversation.configOptions = update.configOptions;
+					}
+					applyCompactUpdate(update, tracker);
+					return;
+				}
+				if (method === "session/request_permission") {
+					return { outcome: { outcome: "cancelled" } } satisfies AcpPermissionResult;
+				}
+				throw new McpError(-32601, `Unsupported ACP client method ${method}`);
+			});
+			try {
+				const { agentCapabilities } = await tempAcp.initialize(setupSignal, {
+					workspace: false,
+					questions: false,
+					compaction: true,
+				});
+				const resumed = await this.resume(
+					tempAcp,
+					agentCapabilities,
+					{ cwd: this.cwd, mcpServers: [] },
+					this.saved.sessionId,
+					setupSignal,
+				);
+				if (!resumed) {
+					this.saved = undefined;
+					return { compacted: false };
+				}
+				activeConversation = {
+					sessionId: resumed.sessionId,
+					configOptions: resumed.configOptions ?? [],
+				};
+				return await this.runCompactPrompt(
+					tempAcp,
+					activeConversation,
+					model.id,
+					options?.reasoning,
+					text,
+					signal,
+					setupSignal,
+					tracker,
+				);
+			} catch (error) {
+				throw this.formatError(error);
+			} finally {
+				await tempAcp.close();
+			}
+		}
+
+		return { compacted: false };
+	}
+
+	private async runCompactPrompt(
+		acp: AntigravityAcp,
+		conversation: Pick<Conversation, "sessionId" | "configOptions">,
+		modelId: string,
+		reasoning: SimpleStreamOptions["reasoning"],
+		text: string,
+		signal: AbortSignal,
+		setupSignal: AbortSignal,
+		tracker: CompactTracker,
+	): Promise<AntigravityCompactResult> {
+		await selectModel(acp, conversation, modelId, reasoning, setupSignal);
+		setupSignal.throwIfAborted();
+		const result = await promptAcp(acp, conversation.sessionId, [{ type: "text", text }], signal);
+		if (signal.aborted || result.stopReason === "cancelled" || tracker.cancelled) {
+			throw new Error("Compaction cancelled");
+		}
+		if (tracker.error) {
+			throw new Error(tracker.error);
+		}
+		if (result.stopReason === "max_turn_requests") {
+			throw new Error("Antigravity reached its turn request limit");
+		}
+		const summary = (tracker.compactionSummary || tracker.messageText).trim();
+		return { compacted: true, ...(summary ? { summary } : {}) };
+	}
+
+	private formatError(error: unknown): Error {
+		if (isAntigravityAuthRequired(error)) {
+			const osUser = getAntigravityOsUser();
+			return new Error(`Sign in to agy${osUser ? ` as ${osUser}` : ""} on the machine running ${this.host}.`);
+		}
+		return error instanceof Error ? error : new Error(String(error));
 	}
 
 	stream(model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions, client?: AntigravityClient) {
@@ -220,12 +423,7 @@ export class AntigravityRuntime {
 				await this.close();
 				emit.end();
 				output.stopReason = signal?.aborted ? "aborted" : "error";
-				const osUser = getAntigravityOsUser();
-				output.errorMessage = isAntigravityAuthRequired(error)
-					? `Sign in to agy${osUser ? ` as ${osUser}` : ""} on the machine running ${this.host}.`
-					: error instanceof Error
-						? error.message
-						: String(error);
+				output.errorMessage = this.formatError(error).message;
 				stream.push({ type: "error", reason: output.stopReason, error: output });
 			} finally {
 				stream.end();
@@ -235,12 +433,27 @@ export class AntigravityRuntime {
 	}
 
 	async close(): Promise<void> {
+		if (this.pendingSteer) {
+			const pending = this.pendingSteer;
+			this.pendingSteer = undefined;
+			if (this.acp && this.conversation) {
+				this.acp.notify("session/cancel", { sessionId: this.conversation.sessionId });
+			}
+			pending.turnAttached.resolve(undefined);
+			pending.promise.catch(() => {});
+		}
 		this.toolServer?.close();
 		this.toolServer = undefined;
 		this.conversation = undefined;
 		const acp = this.acp;
 		this.acp = undefined;
 		await acp?.close();
+	}
+
+	private async waitForPendingSteerTurn(): Promise<ActiveTurn | undefined> {
+		const pending = this.pendingSteer;
+		if (!pending) return this.activeTurn;
+		return raceWithAbortSignal(pending.turnAttached.promise, AbortSignal.timeout(30_000)).catch(() => undefined);
 	}
 
 	private async prompt(
@@ -280,22 +493,49 @@ export class AntigravityRuntime {
 		const lastReply = lastAgyReplyIndex >= 0 ? (history[lastAgyReplyIndex] as AssistantMessage) : undefined;
 		const reply = lastReply && digestReply(lastReply);
 		const previous = this.conversation;
-		const reuse =
+		let reuse =
 			previous !== undefined &&
 			previous.reply !== undefined &&
 			previous.reply === reply &&
 			previous.toolDefinitions === toolDefinitions &&
 			previous.promptExtension === promptExtension;
-		const { conversation, continuing } = reuse
-			? { conversation: previous, continuing: true }
-			: await this.open(tools, toolDefinitions, promptExtension, reply, client, setupSignal);
-		const prompt = promptBlocks(history, lastAgyReplyIndex, continuing);
-		const acp = this.acp!;
-		await selectModel(acp, conversation, model.id, options?.reasoning, setupSignal);
-		if (prompt.some((part) => part.type === "image") && !conversation.supportsImages) {
-			throw new Error("Antigravity CLI does not support images over ACP");
+
+		let adoptedSteer: PendingSteer | undefined;
+		let prompt: (TextContent | ImageContent)[] | undefined;
+		if (this.pendingSteer) {
+			const candidatePrompt = reuse ? promptBlocks(history, lastAgyReplyIndex, true) : undefined;
+			if (reuse && candidatePrompt && promptBlocksStartWith(candidatePrompt, this.pendingSteer.blocks)) {
+				adoptedSteer = this.pendingSteer;
+				this.pendingSteer = undefined;
+				prompt = candidatePrompt;
+			} else {
+				await this.close();
+				this.saved = undefined;
+				reuse = false;
+			}
 		}
-		setupSignal.throwIfAborted();
+
+		let conversation: Conversation;
+		if (adoptedSteer) {
+			conversation = previous!;
+		} else {
+			const opened = reuse
+				? { conversation: previous!, continuing: true }
+				: await this.open(tools, toolDefinitions, promptExtension, reply, client, setupSignal);
+			conversation = opened.conversation;
+			prompt = promptBlocks(history, lastAgyReplyIndex, opened.continuing);
+		}
+		const acp = this.acp!;
+		try {
+			await selectModel(acp, conversation, model.id, options?.reasoning, setupSignal);
+			if (prompt!.some((part) => part.type === "image") && !conversation.supportsImages) {
+				throw new Error("Antigravity CLI does not support images over ACP");
+			}
+			setupSignal.throwIfAborted();
+		} catch (error) {
+			adoptedSteer?.turnAttached.resolve(undefined);
+			throw error;
+		}
 		const execute = client.executeTool;
 		const calls = new Set<Promise<unknown>>();
 		const questionController = new AbortController();
@@ -309,8 +549,9 @@ export class AntigravityRuntime {
 			}
 		};
 		const addToolResult = (outcome: AgentToolCallOutcome) => record({ type: "tool", outcome });
-		this.activeTurn = {
+		const turn: ActiveTurn = {
 			client,
+			canSteer: true,
 			endBlock,
 			signal,
 			update: onUpdate,
@@ -343,11 +584,44 @@ export class AntigravityRuntime {
 						)
 				: undefined,
 		};
+		this.activeTurn = turn;
 		try {
-			const result = await promptAcp(acp, conversation.sessionId, prompt, signal);
+			let result: { stopReason: string };
+			if (adoptedSteer) {
+				for (const bufferedUpdate of adoptedSteer.updates) {
+					this.trackUpdate(conversation, bufferedUpdate);
+					onUpdate(bufferedUpdate);
+				}
+				adoptedSteer.turnAttached.resolve(turn);
+				const extraBlocks = prompt!.slice(adoptedSteer.blocks.length);
+				result =
+					extraBlocks.length > 0
+						? await promptAcp(acp, conversation.sessionId, extraBlocks, signal)
+						: await awaitAcpPrompt(acp, conversation.sessionId, adoptedSteer.promise, signal);
+			} else {
+				result = await promptAcp(acp, conversation.sessionId, prompt!, signal);
+			}
+			turn.canSteer = false;
+			if (this.pendingSteer) {
+				turn.drainingForSteer = true;
+				questionController.abort();
+				await Promise.allSettled(calls);
+				if (conversation.nativeTools.hasOpenCalls()) {
+					await raceWithAbortSignal(
+						Promise.race([
+							conversation.nativeTools.waitUntilIdle(),
+							this.pendingSteer.promise.then(
+								() => undefined,
+								() => undefined,
+							),
+						]),
+						signal,
+					).catch(() => {});
+				}
+			}
 			return result.stopReason;
 		} finally {
-			this.activeTurn = undefined;
+			if (this.activeTurn === turn) this.activeTurn = undefined;
 			questionController.abort();
 			await Promise.allSettled(calls);
 			for (const change of conversation.nativeTools.finish("Antigravity ended the turn before this tool finished")) {
@@ -373,7 +647,17 @@ export class AntigravityRuntime {
 		await this.close();
 		if (tools.length > 0) {
 			if (!client.executeTool) throw new Error("Antigravity custom tools require a client tool executor");
-			this.toolServer = await openAntigravityTools(tools, () => this.activeTurn?.executeTool);
+			this.toolServer = await openAntigravityTools(tools, () => {
+				if (this.activeTurn && !this.activeTurn.drainingForSteer) return this.activeTurn.executeTool;
+				if (this.pendingSteer) {
+					return async (call) => {
+						const turn = await this.waitForPendingSteerTurn();
+						if (!turn?.executeTool) throw new McpError(-32000, "No active Antigravity turn");
+						return turn.executeTool(call);
+					};
+				}
+				return undefined;
+			});
 		}
 		// Standalone Pi runs agy on the user's own host with auto-approved tools.
 		// PiServer runs agy in default mode without --dangerously-skip-permissions so host file/shell
@@ -459,20 +743,43 @@ export class AntigravityRuntime {
 			const { sessionId, update } = params as { sessionId: string; update: AcpUpdate & JsonObject };
 			// Updates replayed by session/load arrive before the conversation exists and are skipped.
 			if (sessionId !== this.conversation?.sessionId) return;
+			const turn = this.activeTurn;
+			if (this.pendingSteer && (!turn || turn.drainingForSteer)) {
+				const drainingOpenNative =
+					turn?.drainingForSteer &&
+					(update.sessionUpdate === "tool_call_update" || update.sessionUpdate === "tool_call") &&
+					update.toolCallId !== undefined &&
+					(this.conversation.nativeTools.hasOpenCall(update.toolCallId) ||
+						this.conversation.mcpToolIds.has(update.toolCallId) ||
+						this.conversation.questionToolIds.has(update.toolCallId));
+				if (!drainingOpenNative) {
+					this.pendingSteer.updates.push(update);
+					return;
+				}
+			}
 			this.trackUpdate(this.conversation, update);
-			this.activeTurn?.update(update);
+			turn?.update(update);
 			return;
 		}
 		if (method === "session/request_permission") return this.answerPermission(params as AcpPermission);
 		if (method === "elicitation/create") {
 			const request = params as AcpFormRequest;
-			if (request.sessionId !== this.conversation?.sessionId || !this.activeTurn) {
+			if (request.sessionId !== this.conversation?.sessionId) {
 				throw new McpError(-32602, "Antigravity elicitation requires an active interactive session");
 			}
-			return this.activeTurn.answerQuestion(request);
+			const turn =
+				this.activeTurn && !this.activeTurn.drainingForSteer
+					? this.activeTurn
+					: this.pendingSteer
+						? await this.waitForPendingSteerTurn()
+						: undefined;
+			if (!turn) {
+				throw new McpError(-32602, "Antigravity elicitation requires an active interactive session");
+			}
+			return turn.answerQuestion(request);
 		}
 		if (method.startsWith("fs/") || method.startsWith("terminal/")) {
-			const turn = this.activeTurn;
+			const turn = this.activeTurn ?? (this.pendingSteer ? await this.waitForPendingSteerTurn() : undefined);
 			if (!turn?.client.workspace) throw new McpError(-32601, `${method} requires an active workspace turn`);
 			const request = params as JsonObject;
 			const result = await turn.client.workspace({ method, params: request, root: this.cwd }, turn.signal);
@@ -486,6 +793,7 @@ export class AntigravityRuntime {
 		if (update.sessionUpdate === "config_option_update" && update.configOptions) {
 			conversation.configOptions = update.configOptions;
 		}
+		if (this.activeTurn?.compacting) return;
 		if (update.sessionUpdate === "compaction_update" || update.sessionUpdate === "compaction_summary_chunk") {
 			this.activeTurn?.client.showCompaction?.(update as unknown as AcpCompactionUpdate);
 		}
@@ -524,13 +832,19 @@ export class AntigravityRuntime {
 	}
 
 	private async answerPermission(request: AcpPermission): Promise<AcpPermissionResult> {
+		const turn =
+			this.activeTurn && !this.activeTurn.drainingForSteer
+				? this.activeTurn
+				: this.pendingSteer
+					? await this.waitForPendingSteerTurn()
+					: undefined;
 		const toolCall = request.toolCall ?? request.subject?.toolCall;
 		const title = request.title ?? toolCall?.title;
 		const isQuestion =
 			toolCall?.name === "ask_question" ||
 			(toolCall?.toolCallId && this.conversation?.questionToolIds.has(toolCall.toolCallId));
-		if (isQuestion && title && request.sessionId && this.activeTurn?.client.answerQuestion) {
-			const answer = await this.activeTurn.answerQuestion({
+		if (isQuestion && title && request.sessionId && turn?.client.answerQuestion) {
+			const answer = await turn.answerQuestion({
 				sessionId: request.sessionId,
 				mode: "form",
 				message: title,
@@ -555,6 +869,7 @@ export class AntigravityRuntime {
 		}
 		if (this.host === "PiServer") {
 			const isClientMcpTool =
+				turn?.executeTool !== undefined &&
 				this.toolServer !== undefined &&
 				(toolCall?.name?.startsWith(ANTIGRAVITY_MCP_TOOL_PREFIX) ||
 					(toolCall?.toolCallId !== undefined && this.conversation?.mcpToolIds.has(toolCall.toolCallId)));
@@ -567,13 +882,49 @@ export class AntigravityRuntime {
 				return { outcome: deny ? { outcome: "selected", optionId: deny.optionId } : { outcome: "cancelled" } };
 			}
 		}
-		return askPermission(request, title, this.activeTurn?.client, this.activeTurn?.signal);
+		return askPermission(request, title, turn?.client, turn?.signal);
 	}
+}
+
+function applyCompactUpdate(update: AcpUpdate & JsonObject, tracker: CompactTracker): void {
+	if (update.sessionUpdate === "compaction_update") {
+		const status = (update as unknown as Extract<AcpCompactionUpdate, { sessionUpdate: "compaction_update" }>).status;
+		const error = (update as unknown as Extract<AcpCompactionUpdate, { sessionUpdate: "compaction_update" }>).error;
+		if (status === "failed") {
+			tracker.error = error ?? "Antigravity could not compact its context";
+		} else if (status === "cancelled") {
+			tracker.cancelled = true;
+		}
+		return;
+	}
+	if (update.content?.type !== "text") return;
+	if (update.sessionUpdate === "compaction_summary_chunk") {
+		tracker.compactionSummary += update.content.text;
+	} else if (update.sessionUpdate === "agent_message_chunk") {
+		tracker.messageText += update.content.text;
+	}
+}
+
+function promptBlockEquals(a: TextContent | ImageContent, b: TextContent | ImageContent): boolean {
+	if (a.type === "text" && b.type === "text") return a.text === b.text;
+	if (a.type === "image" && b.type === "image") return a.data === b.data && a.mimeType === b.mimeType;
+	return false;
+}
+
+function promptBlocksStartWith(
+	blocks: readonly (TextContent | ImageContent)[],
+	prefix: readonly (TextContent | ImageContent)[],
+): boolean {
+	if (blocks.length < prefix.length) return false;
+	for (let i = 0; i < prefix.length; i++) {
+		if (!promptBlockEquals(blocks[i], prefix[i])) return false;
+	}
+	return true;
 }
 
 async function selectModel(
 	acp: AntigravityAcp,
-	conversation: Conversation,
+	conversation: Pick<Conversation, "sessionId" | "configOptions">,
 	model: string,
 	reasoning: SimpleStreamOptions["reasoning"],
 	signal: AbortSignal,
@@ -614,10 +965,19 @@ async function setConfigOption(
 async function promptAcp(
 	acp: AntigravityAcp,
 	sessionId: string,
-	prompt: (TextContent | ImageContent)[],
+	prompt: readonly (TextContent | ImageContent)[],
 	signal: AbortSignal,
 ) {
 	const pending = acp.request<{ stopReason: string }>("session/prompt", { sessionId, prompt });
+	return awaitAcpPrompt(acp, sessionId, pending, signal);
+}
+
+async function awaitAcpPrompt(
+	acp: AntigravityAcp,
+	sessionId: string,
+	pending: Promise<{ stopReason: string }>,
+	signal: AbortSignal,
+) {
 	try {
 		return await raceWithAbortSignal(pending, signal);
 	} catch (error) {

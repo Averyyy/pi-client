@@ -9,6 +9,26 @@ import { killProcessTree } from "../utils/shell.ts";
 
 export const ANTIGRAVITY_PROVIDER = "google-antigravity" as const;
 
+/** CustomEntry type marking an Antigravity-only compaction without altering Pi's non-agy model context. */
+export const ANTIGRAVITY_COMPACTION_CUSTOM_TYPE = "antigravity_compaction" as const;
+
+export interface AntigravityCompactionRecord {
+	reason: "manual" | "threshold";
+	tokensBefore: number;
+}
+
+/** Narrow persisted CustomEntry.data at the session-file trust boundary. */
+export function isAntigravityCompactionRecord(value: unknown): value is AntigravityCompactionRecord {
+	if (typeof value !== "object" || value === null) return false;
+	const record = value as Record<string, unknown>;
+	return (
+		(record.reason === "manual" || record.reason === "threshold") &&
+		typeof record.tokensBefore === "number" &&
+		Number.isFinite(record.tokensBefore) &&
+		record.tokensBefore >= 0
+	);
+}
+
 /**
  * How this client names itself to agy: in ACP `clientInfo`, as its MCP server, and in agy's rule
  * file. It is the Averyyy fork, not upstream Pi, so it does not report Pi's name.

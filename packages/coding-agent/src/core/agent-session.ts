@@ -73,9 +73,18 @@ import { processImage } from "../utils/image-process.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
-import { ANTIGRAVITY_PROVIDER } from "./antigravity-acp.ts";
+import {
+	ANTIGRAVITY_COMPACTION_CUSTOM_TYPE,
+	ANTIGRAVITY_PROVIDER,
+	type AntigravityCompactionRecord,
+} from "./antigravity-acp.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
-import { type AcpCompactionUpdate, ANTIGRAVITY_SESSION_ONLY } from "./antigravity-runtime.ts";
+import {
+	type AcpCompactionUpdate,
+	ANTIGRAVITY_SESSION_ONLY,
+	type AntigravityCompactResult,
+	latestAntigravityReplyDigest,
+} from "./antigravity-runtime.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
@@ -376,6 +385,18 @@ export interface AgentSessionConfig {
 	sessionStartEvent?: SessionStartEvent;
 	/** Whether to generate a display name with an extra provider request after the first turn. */
 	autoSessionName?: boolean;
+	/** Actively compact the session's live or resumable Antigravity conversation. */
+	compactAntigravity?: (
+		model: Model<any>,
+		reply: string,
+		options: {
+			customInstructions?: string;
+			reasoning?: SimpleStreamOptions["reasoning"];
+			signal?: AbortSignal;
+		},
+	) => Promise<AntigravityCompactResult>;
+	/** Inject a mid-turn steering prompt into the active Antigravity conversation. */
+	steerAntigravity?: (prompt: readonly (TextContent | ImageContent)[]) => Promise<{ steered: boolean }>;
 }
 
 export interface ExtensionBindings {
@@ -688,6 +709,8 @@ export class AgentSession {
 
 	private _modelRuntime: ModelRuntime;
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	private _compactAntigravity?: AgentSessionConfig["compactAntigravity"];
+	private _steerAntigravity?: AgentSessionConfig["steerAntigravity"];
 	/** The agent's current stream function, for Pi's own one-off requests. */
 	private readonly _streamOneOff: StreamFn = (model, context, options) => {
 		const marked: SessionStreamOptions = { ...options, [oneOffRequest]: true };
@@ -740,6 +763,8 @@ export class AgentSession {
 		this._baseToolsOverride = config.baseToolsOverride;
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
 		this._autoSessionNameEnabled = config.autoSessionName ?? true;
+		this._compactAntigravity = config.compactAntigravity;
+		this._steerAntigravity = config.steerAntigravity;
 
 		if (isPiServerMode()) {
 			this._detachPiServerTerminalAssistantFailure();
@@ -3092,17 +3117,30 @@ export class AgentSession {
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._steeringMessages.push(text);
+		const steerAntigravity =
+			this.model?.provider === ANTIGRAVITY_PROVIDER && this.isStreaming && !this._isAborting
+				? this._steerAntigravity
+				: undefined;
+		let normalizedText = text;
+		let contentImages = images;
+		if (steerAntigravity && images?.length) {
+			const normalized = await this._normalizePromptImages(images);
+			normalizedText = normalized.hints.length > 0 ? `${text}\n\n${normalized.hints.join("\n")}` : text;
+			contentImages = normalized.images;
+		}
+		this._steeringMessages.push(normalizedText);
 		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-		if (images) {
-			content.push(...images);
+		const content: (TextContent | ImageContent)[] = [{ type: "text", text: normalizedText }];
+		if (contentImages) {
+			content.push(...contentImages);
 		}
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
-		if (images?.length) this._queuedImageContents.add(content);
+		if (!steerAntigravity && images?.length) this._queuedImageContents.add(content);
 		this.agent.steer(message);
 		if (this._isAborting) {
 			this._continueAfterAbortRequested = true;
+		} else if (steerAntigravity) {
+			await steerAntigravity(content).catch(() => {});
 		}
 	}
 
@@ -3194,6 +3232,16 @@ export class AgentSession {
 				this.agent.steer(appMessage);
 				if (this._isAborting) {
 					this._continueAfterAbortRequested = true;
+				} else if (this.model?.provider === ANTIGRAVITY_PROVIDER && this._steerAntigravity) {
+					const blocks =
+						typeof appMessage.content === "string"
+							? appMessage.content
+								? [{ type: "text" as const, text: appMessage.content }]
+								: []
+							: appMessage.content;
+					if (blocks.length > 0) {
+						await this._steerAntigravity(blocks).catch(() => {});
+					}
 				}
 			}
 		} else if (options?.triggerTurn) {
@@ -3807,12 +3855,21 @@ export class AgentSession {
 		this._resolveIdleWaitIfIdle();
 	}
 
+	private _recordAntigravityCompaction(reason: "manual" | "threshold"): SessionEntry | undefined {
+		const data: AntigravityCompactionRecord = {
+			reason,
+			tokensBefore: estimateContextTokens(this.agent.state.messages).tokens,
+		};
+		const entryId = this.sessionManager.appendCustomEntry(ANTIGRAVITY_COMPACTION_CUSTOM_TYPE, data);
+		return this.sessionManager.getEntry(entryId);
+	}
+
 	/**
 	 * Manually compact the session context.
 	 * Aborts current agent operation first.
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
-	async compact(customInstructions?: string): Promise<CompactionResult> {
+	async compact(customInstructions?: string): Promise<CompactionResult | undefined> {
 		await this.abort();
 		this._compactionAbortController = new AbortController();
 		let fromExtension = false;
@@ -3834,6 +3891,52 @@ export class AgentSession {
 			const summaryModel = this._getCompactionModel(model);
 			const summaryModelLabel = this._compactionModelLabel(summaryModel);
 			this._emit({ type: "compaction_start", reason: "manual", model: summaryModelLabel });
+
+			if (model.provider === ANTIGRAVITY_PROVIDER) {
+				const reply = latestAntigravityReplyDigest(convertToLlm(this.agent.state.messages));
+				let agyCompacted = false;
+				if (reply && this._compactAntigravity) {
+					const agyResult = await this._compactAntigravity(model, reply, {
+						customInstructions,
+						reasoning: toProviderReasoning(this.thinkingLevel),
+						signal: this._compactionAbortController.signal,
+					});
+					agyCompacted = agyResult.compacted;
+					if (this._compactionAbortController.signal.aborted) {
+						throw new Error("Compaction cancelled");
+					}
+				}
+				if (summaryModel.provider === ANTIGRAVITY_PROVIDER) {
+					if (!agyCompacted) {
+						throw new Error(
+							"No active or resumable Antigravity conversation to compact. Send a message with Antigravity first, or configure compaction.model to compact Pi's transcript with another model.",
+						);
+					}
+					this._recordAntigravityCompaction("manual");
+					this._clearManualCompactionState();
+					this._emit({
+						type: "compaction_end",
+						reason: "manual",
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+					});
+					return undefined;
+				}
+				if (agyCompacted && !prepareCompaction(this.sessionManager.getBranch(), settings)) {
+					this._recordAntigravityCompaction("manual");
+					this._clearManualCompactionState();
+					this._emit({
+						type: "compaction_end",
+						reason: "manual",
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+					});
+					return undefined;
+				}
+			}
+
 			const serverRequest =
 				isPiServerMode() && (isVirtualModel(summaryModel) || summaryModel.provider !== ANTIGRAVITY_PROVIDER)
 					? await this._getSummarizationRequestAuth(summaryModel, this._compactionAbortController.signal)
@@ -4085,14 +4188,30 @@ export class AgentSession {
 	): Promise<boolean> {
 		if (externalSignal?.aborted) return false;
 		const settings = this.settingsManager.getCompactionSettings(this.model);
-		if (!settings.enabled) return false;
 		if (this._antigravityCompacted) {
 			this._antigravityCompacted = false;
 			// Pi's summary needs a model other than agy; "none" would mean the session model, agy itself.
-			if (this.settingsManager.getCompactionModel() !== "none" && assistantMessage.stopReason === "stop") {
-				return this._runAutoCompaction("threshold", false, undefined, undefined, externalSignal);
+			if (
+				settings.enabled &&
+				this.settingsManager.getCompactionModel() !== "none" &&
+				assistantMessage.stopReason === "stop"
+			) {
+				const previousCompactionId = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+				const shouldContinue = await this._runAutoCompaction(
+					"threshold",
+					false,
+					undefined,
+					undefined,
+					externalSignal,
+				);
+				if (getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== previousCompactionId) {
+					return shouldContinue;
+				}
 			}
+			const entry = this._recordAntigravityCompaction("threshold");
+			if (entry) this._emit({ type: "entry_appended", entry });
 		}
+		if (!settings.enabled) return false;
 
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;

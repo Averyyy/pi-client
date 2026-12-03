@@ -12,6 +12,7 @@ import { describe, expect, it } from "vitest";
 import {
 	Agent,
 	type AgentEvent,
+	type AgentMessage,
 	type AgentTool,
 	type AgentToolUpdateCallback,
 	type StreamFn,
@@ -1224,6 +1225,92 @@ describe("Agent", () => {
 			{ attribution: PI_ATTRIBUTION },
 			{ attribution: acme, userAgent: "short" },
 			{ attribution: PI_ATTRIBUTION, userAgent: "short" },
+		]);
+	});
+
+	it.each(["stop", "aborted", "error"] as const)(
+		"continue() drains queued steering and followUp when trailing toolResults follow a %s assistant reply",
+		async (stopReason) => {
+			const prompts: string[][] = [];
+			const agent = new Agent({
+				streamFn: (_model, context) => {
+					prompts.push(
+						context.messages.flatMap((message) =>
+							message.role === "user" && typeof message.content === "string" ? [message.content] : [],
+						),
+					);
+					const stream = createAssistantMessageEventStream();
+					queueMicrotask(() => {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Continued") });
+					});
+					return stream;
+				},
+			});
+
+			const assistant: AssistantMessage = {
+				...createAssistantMessage("Partial output"),
+				stopReason,
+				content: [{ type: "toolCall", id: "call-1", name: "lookup", arguments: { q: "x" } }],
+			};
+			const toolResult: AgentMessage = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "lookup",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: Date.now(),
+			};
+			agent.state.messages = [createUserMessage("Initial"), assistant, toolResult];
+			agent.followUp(createUserMessage("Queued follow-up"));
+
+			await expect(agent.continue()).resolves.toBeUndefined();
+			expect(prompts).toHaveLength(1);
+			expect(prompts[0]).toContain("Queued follow-up");
+
+			// Also verify steering takes precedence over follow-up on toolResult tail after non-toolUse stopReason.
+			agent.state.messages = [createUserMessage("Initial"), assistant, toolResult];
+			agent.followUp(createUserMessage("Later follow-up"));
+			agent.steer(createUserMessage("Immediate steer"));
+			await expect(agent.continue()).resolves.toBeUndefined();
+			expect(prompts).toHaveLength(3);
+			expect(prompts[1]).toContain("Immediate steer");
+			expect(prompts[2]).toContain("Later follow-up");
+		},
+	);
+
+	it("continue() keeps runContinuation() when trailing toolResults follow a toolUse assistant reply", async () => {
+		const seenRoles: string[][] = [];
+		const agent = new Agent({
+			streamFn: (_model, context) => {
+				seenRoles.push(context.messages.map((message) => message.role));
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("Tool follow-up done") });
+				});
+				return stream;
+			},
+		});
+
+		const assistant: AssistantMessage = {
+			...createAssistantMessage(""),
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "call-2", name: "lookup", arguments: { q: "y" } }],
+		};
+		const toolResult: AgentMessage = {
+			role: "toolResult",
+			toolCallId: "call-2",
+			toolName: "lookup",
+			content: [{ type: "text", text: "tool-output" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		agent.state.messages = [createUserMessage("Initial"), assistant, toolResult];
+		agent.followUp(createUserMessage("After tool loop"));
+
+		await expect(agent.continue()).resolves.toBeUndefined();
+		expect(seenRoles).toEqual([
+			["user", "assistant", "toolResult"],
+			["user", "assistant", "toolResult", "assistant", "user"],
 		]);
 	});
 });

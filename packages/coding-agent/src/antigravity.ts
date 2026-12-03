@@ -12,8 +12,10 @@ export {
 export type { AntigravityInstructions } from "./core/antigravity-instructions.ts";
 export {
 	type AntigravityClient,
+	type AntigravityCompactResult,
 	AntigravityRuntime,
 	type AntigravitySavedConversation,
+	latestAntigravityReplyDigest,
 } from "./core/antigravity-runtime.ts";
 
 export type AntigravityCallback =

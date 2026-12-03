@@ -33,6 +33,7 @@ import {
 	type DeferredCancelOptions,
 	type DeferredHandle,
 	type ImageApi,
+	type ImageContent,
 	type ImageModel,
 	type ImagesContext,
 	type ImagesOptions,
@@ -47,6 +48,7 @@ import {
 	type ProviderStreamOptions,
 	type ProviderStreams,
 	type SimpleStreamOptions,
+	type TextContent,
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { cloudflareWorkersAISystemOneApi } from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one.lazy";
@@ -68,6 +70,7 @@ import {
 	ANTIGRAVITY_PROVIDER,
 	type AntigravityCallback,
 	type AntigravityClient,
+	type AntigravityCompactResult,
 	type AntigravityInstructions,
 	type AntigravityRuntime,
 	logoutAntigravity,
@@ -272,6 +275,7 @@ interface StreamRunRecord {
 	operationResult?:
 		| AssistantImages
 		| ClassifierResult
+		| AntigravityCompactResult
 		| { cancelled: true; stopReason: "stop" | "aborted"; errorMessage?: string };
 	errorMessage?: string;
 	createdAt: number;
@@ -1812,6 +1816,156 @@ async function handleStream(
 	})();
 }
 
+interface AntigravityCompactBody {
+	sessionId?: unknown;
+	runId?: unknown;
+	model?: unknown;
+	reply?: unknown;
+	customInstructions?: unknown;
+	options?: { reasoning?: SimpleStreamOptions["reasoning"]; timeoutMs?: number };
+}
+
+function isPromptBlock(value: unknown): value is TextContent | ImageContent {
+	if (!value || typeof value !== "object") return false;
+	const part = value as { type?: unknown; text?: unknown; data?: unknown; mimeType?: unknown };
+	if (part.type === "text") return typeof part.text === "string";
+	if (part.type === "image") return typeof part.data === "string" && typeof part.mimeType === "string";
+	return false;
+}
+
+async function handleAntigravityCompact(config: ServerRuntime, body: unknown, res: ServerResponse): Promise<void> {
+	if (!body || typeof body !== "object") {
+		sendError(res, 400, "Antigravity compaction request must be an object", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	const request = body as AntigravityCompactBody;
+	if (
+		typeof request.sessionId !== "string" ||
+		!request.sessionId ||
+		typeof request.runId !== "string" ||
+		!request.runId ||
+		typeof request.reply !== "string" ||
+		!request.reply
+	) {
+		sendError(res, 400, "sessionId, runId, and reply are required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
+		return;
+	}
+	const model = request.model as Partial<Model<string>> | undefined;
+	if (
+		!model ||
+		typeof model !== "object" ||
+		model.provider !== ANTIGRAVITY_PROVIDER ||
+		model.api !== ANTIGRAVITY_PROVIDER ||
+		typeof model.id !== "string" ||
+		!model.id
+	) {
+		sendError(res, 400, "Antigravity compaction requires an antigravity model", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	if (request.customInstructions !== undefined && typeof request.customInstructions !== "string") {
+		sendError(res, 400, "customInstructions must be a string", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+
+	cleanupExpiredStreamRuns(Date.now());
+	const existing = getStreamRun(request.sessionId, request.runId);
+	if (existing?.status === "aborted") {
+		sendError(res, 409, "Antigravity compaction was aborted", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	if (existing && existing.kind !== "compact") {
+		sendError(res, 409, "runId belongs to a different operation", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	if (existing?.status === "running") {
+		sendError(res, 409, "A run with this runId is already in progress", PiServerErrorCode.RUN_IN_PROGRESS);
+		return;
+	}
+	if (existing?.status === "failed") {
+		sendError(res, 409, existing.errorMessage ?? "Antigravity compaction failed", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	if (existing?.operationResult) {
+		res.writeHead(200, {
+			"Content-Type": "text/event-stream",
+			"Cache-Control": "no-cache",
+			Connection: "keep-alive",
+		});
+		res.flushHeaders();
+		res.write(STREAM_HEARTBEAT);
+		writeServerSentEvent(res, "result", existing.operationResult);
+		endStreamResponse(res);
+		return;
+	}
+
+	let agySession: ReturnType<AntigravitySessions["begin"]>;
+	try {
+		agySession = config.antigravity.begin(request.sessionId, config.antigravity.cwd());
+	} catch (error) {
+		const { message, code } = error as PiServerError;
+		sendError(res, 409, message, code);
+		return;
+	}
+
+	const run = startStreamRun(request.sessionId, request.runId, "compact");
+	const activityVersion = config.requestVersion;
+	recordSessionActivity(config, request.sessionId, activityVersion);
+	res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+	res.flushHeaders();
+	res.write(STREAM_HEARTBEAT);
+	const heartbeat = setInterval(() => {
+		touchStreamRun(run);
+		if (!res.destroyed && !res.writableEnded) res.write(STREAM_HEARTBEAT);
+	}, STREAM_HEARTBEAT_INTERVAL_MS);
+	heartbeat.unref();
+
+	try {
+		const result = await agySession.runtime.compact(model as Model<string>, request.reply, {
+			customInstructions: request.customInstructions,
+			reasoning: request.options?.reasoning,
+			timeoutMs: request.options?.timeoutMs,
+			signal: run.controller.signal,
+		});
+		if (run.cancelRequested) {
+			throw new Error("Compaction cancelled");
+		}
+		agySession.complete();
+		run.operationResult = result;
+		run.status = "completed";
+		run.errorMessage = undefined;
+		run.updatedAt = Date.now();
+		if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "result", result);
+	} catch (error) {
+		await config.antigravity.forget(request.sessionId);
+		const message = error instanceof Error ? error.message : String(error);
+		failStreamRun(run, message);
+		if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "error", { error: message });
+	} finally {
+		clearInterval(heartbeat);
+		recordSessionActivity(config, request.sessionId, activityVersion);
+		settleRun(run);
+		endStreamResponse(res);
+	}
+}
+
+function handleAntigravitySteer(config: ServerRuntime, body: unknown, res: ServerResponse): void {
+	if (!body || typeof body !== "object") {
+		sendError(res, 400, "Antigravity steer request must be an object", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	const request = body as { sessionId?: unknown; prompt?: unknown };
+	if (typeof request.sessionId !== "string" || !request.sessionId) {
+		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
+		return;
+	}
+	if (!Array.isArray(request.prompt) || request.prompt.length === 0 || !request.prompt.every(isPromptBlock)) {
+		sendError(res, 400, "prompt must be a non-empty array of content blocks", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	const runtime = config.antigravity.active(request.sessionId);
+	sendJson(res, 200, { steered: runtime ? runtime.steer(request.prompt).steered : false });
+}
+
 async function handlePostRequest(
 	config: ServerRuntime,
 	pathname: string,
@@ -1863,6 +2017,14 @@ async function handlePostRequest(
 		}
 		const released = await config.antigravity.releaseIdle(sessionId);
 		sendJson(res, 200, { released });
+		return true;
+	}
+	if (pathname === "/api/antigravity/compact") {
+		await handleAntigravityCompact(config, body, res);
+		return true;
+	}
+	if (pathname === "/api/antigravity/steer") {
+		handleAntigravitySteer(config, body, res);
 		return true;
 	}
 	const accountRequest = body as {

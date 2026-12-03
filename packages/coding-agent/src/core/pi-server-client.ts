@@ -28,6 +28,7 @@ import {
 	type DeferredHandle,
 	getModelType,
 	type ImageApi,
+	type ImageContent,
 	type ImageModel,
 	type ImagesContext,
 	type ImagesOptions,
@@ -40,12 +41,13 @@ import {
 	registerSessionResourceCleanup,
 	type SimpleStreamOptions,
 	type StreamOptions,
+	type TextContent,
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import type { AntigravityCallback } from "../antigravity.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
-import type { AcpCompactionUpdate, AntigravityClient } from "./antigravity-runtime.ts";
+import type { AcpCompactionUpdate, AntigravityClient, AntigravityCompactResult } from "./antigravity-runtime.ts";
 import {
 	appendPiServerContextHash,
 	buildPiServerTreePrefixHashes,
@@ -423,6 +425,7 @@ interface PiServerRunResponse {
 	operationResult?:
 		| AssistantImages
 		| ClassifierResult
+		| AntigravityCompactResult
 		| { cancelled: true; stopReason: "stop" | "aborted"; errorMessage?: string };
 	errorMessage?: string;
 }
@@ -1188,6 +1191,74 @@ export async function releasePiServerAntigravity(sessionId: string): Promise<voi
 		sessionId,
 	});
 	await readPiServerJson(response, "PiServer Antigravity session cleanup failed");
+}
+
+/** Compact a session's active or resumable Antigravity conversation on PiServer. */
+export async function compactPiServerAntigravity(
+	model: Model<any>,
+	reply: string,
+	options: {
+		sessionId: string;
+		customInstructions?: string;
+		reasoning?: SimpleStreamOptions["reasoning"];
+		timeoutMs?: number;
+		signal?: AbortSignal;
+	},
+): Promise<AntigravityCompactResult> {
+	const signal = options.signal;
+	const runId = randomUUID();
+	const operation = registerPiServerOperation(options.sessionId, options.sessionId, runId, signal);
+	const request = createPiServerRequest(signal);
+	try {
+		const response = await request.postJson("/api/antigravity/compact", {
+			sessionId: options.sessionId,
+			runId,
+			model: { ...model, headers: undefined },
+			reply,
+			customInstructions: options.customInstructions,
+			options: {
+				reasoning: options.reasoning,
+				timeoutMs: options.timeoutMs,
+			},
+		});
+		if (!response.ok)
+			return await readPiServerJson<AntigravityCompactResult>(response, "Antigravity compaction failed");
+		await ensurePiServerEventStream(response);
+		try {
+			return await readPiServerEventStreamJson<AntigravityCompactResult>(response, "Antigravity compaction failed");
+		} catch (error) {
+			if (signal?.aborted || error instanceof PiServerResponseError) throw error;
+			const recovered = await waitForPiServerRunCompletion(options.sessionId, runId, request, { signal });
+			if (recovered?.status === "completed" && recovered.operationResult) {
+				return recovered.operationResult as AntigravityCompactResult;
+			}
+			if (recovered?.errorMessage) throw new Error(recovered.errorMessage);
+			throw error;
+		}
+	} catch (error) {
+		if (signal?.aborted && operation && !operation.cancelConfirmed) {
+			await cancelPiServerOperation(operation);
+		}
+		throw error;
+	} finally {
+		await finishPiServerOperation(operation, signal?.aborted === true);
+	}
+}
+
+/** Inject a mid-turn steering prompt into an active Antigravity conversation on PiServer. */
+export async function steerPiServerAntigravity(
+	sessionId: string,
+	prompt: readonly (TextContent | ImageContent)[],
+	signal?: AbortSignal,
+): Promise<{ steered: boolean }> {
+	const response = await createPiServerRequest(signal ?? AbortSignal.timeout(5_000)).postJson(
+		"/api/antigravity/steer",
+		{
+			sessionId,
+			prompt,
+		},
+	);
+	return readPiServerJson<{ steered: boolean }>(response, "PiServer Antigravity steer failed");
 }
 
 function buildPiServerContextPrefixes(hashes: readonly string[]): string[] {

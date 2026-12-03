@@ -35,6 +35,7 @@ function startAcp() {
 	let clientCapabilities;
 	let sessionCwd;
 	let appendedSystemPrompt;
+	let inFlightSteer;
 	let nextClientRequest = 0;
 	const clientRequests = new Map();
 	const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
@@ -138,11 +139,108 @@ function startAcp() {
 			case "session/prompt": {
 				assert.equal(params.sessionId, sessionId);
 				const text = params.prompt.filter((part) => part.type === "text").at(-1)?.text;
+				const steerText = params.prompt
+					.filter((part) => part.type === "text")
+					.map((part) => part.text)
+					.join("\n");
+				if (inFlightSteer) {
+					const previousReplyId = inFlightSteer.steered ? inFlightSteer.replyId : inFlightSteer.turnId;
+					inFlightSteer.steered = true;
+					inFlightSteer.texts.push(steerText);
+					inFlightSteer.replyId = id;
+					send({ id: previousReplyId, result: { stopReason: "end_turn" } });
+					break;
+				}
 				if (text === "cancel") {
 					cancelId = id;
 					break;
 				}
+				if (text === "/compact") {
+					// Real agy 1.5.18 compacts with no agent_message_chunk output.
+					reply({ stopReason: "end_turn" });
+					break;
+				}
+				if (text === "/compact cancel") {
+					cancelId = id;
+					break;
+				}
+				if (text === "/compact fail") {
+					updateNative({ sessionUpdate: "compaction_update", compactionId: "compact-fail", status: "in_progress" });
+					updateNative({
+						sessionUpdate: "compaction_update",
+						compactionId: "compact-fail",
+						status: "failed",
+						error: "Antigravity compaction failed",
+					});
+					reply({ stopReason: "end_turn" });
+					break;
+				}
+				if (text === "/compact updates") {
+					updateNative({ sessionUpdate: "compaction_update", compactionId: "compact-updates", status: "in_progress" });
+					updateNative({
+						sessionUpdate: "compaction_summary_chunk",
+						compactionId: "compact-updates",
+						content: { type: "text", text: "agy manual summary" },
+					});
+					updateNative({ sessionUpdate: "compaction_update", compactionId: "compact-updates", status: "completed" });
+					reply({ stopReason: "end_turn" });
+					break;
+				}
+				if (text?.startsWith("/compact ")) {
+					update("agent_message_chunk", `Compacted: ${text.slice("/compact ".length)}`);
+					reply({ stopReason: "end_turn" });
+					break;
+				}
 				update("agent_thought_chunk", "Planning");
+				if (text === "steer-tools") {
+					const active = { turnId: id, replyId: id, steered: false, texts: [] };
+					inFlightSteer = active;
+					try {
+						await callMcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agy", version: "1.5.18" } });
+						await callMcp("tools/call", { name: "lookup", arguments: { key: "step1" } });
+						if (active.steered) {
+							await new Promise((resolve) => setTimeout(resolve, 40));
+							update("agent_message_chunk", `steered: ${active.texts.join(" + ")}`);
+							send({ id: active.replyId, result: { stopReason: "end_turn" } });
+						} else {
+							await callMcp("tools/call", { name: "lookup", arguments: { key: "step2" } });
+							update("agent_message_chunk", "all-steps");
+							reply({ stopReason: "end_turn" });
+						}
+					} finally {
+						if (inFlightSteer === active) inFlightSteer = undefined;
+					}
+					break;
+				}
+				if (text === "steer-native") {
+					const active = { turnId: id, replyId: id, steered: false, texts: [] };
+					inFlightSteer = active;
+					try {
+						updateNative({
+							sessionUpdate: "tool_call",
+							toolCallId: "native-slow",
+							title: "Slow native read",
+							kind: "read",
+							status: "in_progress",
+							locations: [{ path: `${sessionCwd}/notes.txt`, line: 1 }],
+						});
+						while (!active.steered) {
+							await new Promise((resolve) => setTimeout(resolve, 10));
+						}
+						await new Promise((resolve) => setTimeout(resolve, 30));
+						updateNative({
+							sessionUpdate: "tool_call_update",
+							toolCallId: "native-slow",
+							status: "completed",
+							rawOutput: { lines: 1 },
+						});
+						update("agent_message_chunk", `steered-native: ${active.texts.join(" + ")}`);
+						send({ id: active.replyId, result: { stopReason: "end_turn" } });
+					} finally {
+						if (inFlightSteer === active) inFlightSteer = undefined;
+					}
+					break;
+				}
 				if (text === "custom" || text === "custom-error" || text === "custom-cancel" || text === "interactions") {
 					await callMcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agy", version: "1.5.9" } });
 					const { tools } = await callMcp("tools/list");
@@ -275,7 +373,15 @@ function startAcp() {
 			}
 			case "session/cancel":
 				assert.equal(params.sessionId, sessionId);
-				send({ id: cancelId, result: { stopReason: "cancelled" } });
+				if (cancelId !== undefined) {
+					const targetId = cancelId;
+					cancelId = undefined;
+					send({ id: targetId, result: { stopReason: "cancelled" } });
+				} else if (inFlightSteer) {
+					const targetId = inFlightSteer.steered ? inFlightSteer.replyId : inFlightSteer.turnId;
+					inFlightSteer = undefined;
+					send({ id: targetId, result: { stopReason: "cancelled" } });
+				}
 				break;
 			case "logout":
 				if (existsSync(join(dir, "signed-in"))) unlinkSync(join(dir, "signed-in"));

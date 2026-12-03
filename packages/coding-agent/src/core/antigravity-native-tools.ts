@@ -64,10 +64,29 @@ export class AntigravityNativeTools {
 	private readonly root: string;
 	private readonly calls = new Map<string, NativeCall>();
 	private readonly terminals = new Map<string, PiTerminal>();
+	private idleWaiters: Array<() => void> = [];
 
 	/** `root` is the agy session's working directory; paths under it are recorded relative to the workspace. */
 	constructor(root: string) {
 		this.root = root;
+	}
+
+	/** Whether any native tool call is still in flight. */
+	hasOpenCalls(): boolean {
+		return this.calls.size > 0;
+	}
+
+	/** Whether a specific native tool call is currently open. */
+	hasOpenCall(toolCallId: string): boolean {
+		return this.calls.has(toolCallId);
+	}
+
+	/** Resolve once all currently open native tool calls have finished. */
+	waitUntilIdle(): Promise<void> {
+		if (this.calls.size === 0) return Promise.resolve();
+		return new Promise((resolve) => {
+			this.idleWaiters.push(resolve);
+		});
 	}
 
 	/** Apply one update; ACP sends only the fields that changed and replaces the content and location lists. */
@@ -81,6 +100,7 @@ export class AntigravityNativeTools {
 		if (update.locations) call.locations = update.locations;
 		if (update.status === "completed" || update.status === "failed") {
 			this.calls.delete(update.toolCallId);
+			this.notifyIdleIfEmpty();
 			return this.end(update.toolCallId, call, known !== undefined, update.status === "failed");
 		}
 		this.calls.set(update.toolCallId, call);
@@ -120,7 +140,15 @@ export class AntigravityNativeTools {
 		);
 		this.calls.clear();
 		this.terminals.clear();
+		this.notifyIdleIfEmpty();
 		return changes;
+	}
+
+	private notifyIdleIfEmpty(): void {
+		if (this.calls.size > 0 || this.idleWaiters.length === 0) return;
+		const waiters = this.idleWaiters;
+		this.idleWaiters = [];
+		for (const resolve of waiters) resolve();
 	}
 
 	private end(

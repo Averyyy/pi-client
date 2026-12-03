@@ -21,9 +21,11 @@ import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import {
+	compactPiServerAntigravity,
 	type PiServerHistorySnapshot,
 	type PiServerStreamOptions,
 	releasePiServerAntigravity,
+	steerPiServerAntigravity,
 	streamPiServer,
 	streamPiServerAntigravity,
 } from "./pi-server-client.ts";
@@ -657,6 +659,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		extensionRunnerRef,
 		sessionStartEvent: options.sessionStartEvent,
 		autoSessionName: options.autoSessionName,
+		compactAntigravity: (compactModel, reply, compactOptions) =>
+			antigravity
+				? antigravity.compact(compactModel, reply, compactOptions)
+				: compactPiServerAntigravity(compactModel, reply, {
+						...compactOptions,
+						sessionId: sessionManager.getSessionId(),
+					}),
+		steerAntigravity: (prompt) =>
+			antigravity
+				? Promise.resolve(antigravity.steer(prompt))
+				: steerPiServerAntigravity(sessionManager.getSessionId(), prompt),
 	});
 	agentSession = session;
 	session.subscribe((event) => {

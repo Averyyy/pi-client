@@ -199,7 +199,7 @@ describe("pi-client session features through a 64 KiB HTTP proxy", () => {
 			await session.prompt(largeText);
 			faux.appendResponses([fauxAssistantMessage("Compacted operational state")]);
 			const compacted = await session.compact();
-			expect(compacted.summary).toContain("Compacted operational state");
+			expect(compacted?.summary).toContain("Compacted operational state");
 			expect(session.sessionManager.getBranch().at(-1)?.type).toBe("compaction");
 			expect(requests.some((request) => request.path === "/api/session/compact")).toBe(true);
 			expect(requests.every((request) => request.bytes <= MAX_REQUEST_BYTES)).toBe(true);
