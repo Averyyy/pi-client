@@ -158,9 +158,11 @@ describe("installPlugin (slice 12 §5)", () => {
 		);
 		const root = await tempRoot();
 		const tools = await tempRoot();
-		const npmCommand = await fakeNpm(tools, 0);
+		const fakeCommand = await fakeNpm(tools, 0);
 		expect(
-			await installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, { npmCommand }),
+			await installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, {
+				npmCommand: fakeCommand,
+			}),
 		).toEqual(["@bob/hello"]);
 		expect(JSON.parse(await readFile(join(tools, "record.json"), "utf8")).cwd).toBe(
 			await realpath(join(root, "hello")),
@@ -221,7 +223,7 @@ describe("installPlugin (slice 12 §5)", () => {
 			"package.json": JSON.stringify({ name: "@bob/clock", version: "1.2.0" }),
 			"worker.ts": "export default { setup: () => {} };",
 		});
-		const packed = execFileSync("npm", ["pack", "--silent", "--pack-destination", source], {
+		const packed = execFileSync(npmCommand, [...npmPrefix, "pack", "--silent", "--pack-destination", source], {
 			cwd: source,
 			encoding: "utf8",
 		}).trim();
@@ -242,9 +244,11 @@ describe("installPlugin (slice 12 §5)", () => {
 			].join("\n"),
 		});
 		const root = await tempRoot();
-		const npmCommand = [process.execPath, script];
+		const fakeCommand = [process.execPath, script];
 		expect(
-			await installPlugin({ kind: "npm", npm: "@bob/clock", version: "1.2.0" }, root, context, { npmCommand }),
+			await installPlugin({ kind: "npm", npm: "@bob/clock", version: "1.2.0" }, root, context, {
+				npmCommand: fakeCommand,
+			}),
 		).toEqual(["@bob/clock"]);
 		expect(JSON.parse(await readFile(join(root, "@bob", "clock", "package.json"), "utf8"))).toMatchObject({
 			version: "1.2.0",
@@ -310,10 +314,10 @@ describe("installPlugin (slice 12 §5)", () => {
 		const repository = await gitRepository("hello", { "package.json": JSON.stringify({ name: "@bob/hello" }) }, "v1");
 		const root = await tempRoot();
 		const tools = await tempRoot();
-		const npmCommand = await fakeNpm(tools, 0);
+		const fakeCommand = await fakeNpm(tools, 0);
 		const both = await Promise.allSettled([
-			installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, { npmCommand }),
-			installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, { npmCommand }),
+			installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, { npmCommand: fakeCommand }),
+			installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, { npmCommand: fakeCommand }),
 		]);
 		expect(both.map((each) => each.status).sort()).toEqual(["fulfilled", "rejected"]);
 		expect(both.find((each) => each.status === "rejected")).toMatchObject({
