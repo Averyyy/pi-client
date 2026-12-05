@@ -2221,6 +2221,8 @@ interface ModelOperationBody {
 }
 
 interface ImageOperationBody extends ModelOperationBody {
+	/** Pi 1.7 used openrouter-images for chat completions. */
+	openrouterImageEndpoint?: "/images";
 	model: ImageModel<ImageApi>;
 	context: ImagesContext;
 	options?: ImagesOptions & { authSource?: "server-account" };
@@ -2261,6 +2263,14 @@ async function handleModelOperation(
 		);
 		return;
 	}
+	const legacyOpenRouterImage =
+		body.kind === "image" &&
+		body.model.provider === "openrouter" &&
+		body.model.api === "openrouter-images" &&
+		body.openrouterImageEndpoint === undefined;
+	const operation = legacyOpenRouterImage
+		? { ...body, model: { ...body.model, api: "openrouter-chat-images" } }
+		: body;
 	const existing = getStreamRun(body.sessionId, body.runId);
 	if (existing && existing.kind !== body.kind) {
 		sendError(res, 409, "runId belongs to a different operation", PiServerErrorCode.INVALID_REQUEST);
@@ -2319,21 +2329,29 @@ async function handleModelOperation(
 				signal: run.controller.signal,
 			};
 			const requestModels =
-				body.options?.authSource === "server-account" || body.kind === "deferred-cancel"
+				operation.options?.authSource === "server-account" || operation.kind === "deferred-cancel"
 					? models
-					: resolveOperationModels(models, body.model, body.options);
+					: resolveOperationModels(models, operation.model, operation.options);
 			const result =
-				body.kind === "deferred-cancel"
+				operation.kind === "deferred-cancel"
 					? await requestModels
-							.cancelDeferred(body.model, body.handle, { ...body.options, ...options })
+							.cancelDeferred(operation.model, operation.handle, { ...operation.options, ...options })
 							.then(() => ({ cancelled: true as const, stopReason: "stop" as const }))
-					: body.kind === "image"
-						? await requestModels.generateImages(body.model, body.context, { ...body.options, ...options })
-						: await requestModels.classify(body.model, body.context, { ...body.options, ...options });
+					: operation.kind === "image"
+						? await requestModels.generateImages(operation.model, operation.context, {
+								...operation.options,
+								...options,
+							})
+						: await requestModels.classify(operation.model, operation.context, {
+								...operation.options,
+								...options,
+							});
 			if (result.stopReason === "error") logFailure("result");
 			run.operationResult = run.cancelRequested
 				? { ...result, stopReason: "aborted", errorMessage: "Model operation aborted" }
-				: result;
+				: legacyOpenRouterImage
+					? { ...result, api: body.model.api }
+					: result;
 			run.status =
 				run.cancelRequested || result.stopReason === "aborted"
 					? "aborted"

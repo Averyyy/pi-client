@@ -1975,6 +1975,8 @@ export async function generateImagesPiServer(
 	return postPiServerModelOperation<AssistantImages, ImageModel<ImageApi>>(
 		"/api/generate-images",
 		{
+			openrouterImageEndpoint:
+				model.provider === "openrouter" && model.api === "openrouter-images" ? "/images" : undefined,
 			model,
 			context,
 			options: {

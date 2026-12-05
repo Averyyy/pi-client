@@ -132,6 +132,8 @@ describe("provider retry classification", () => {
 		"upstream_error: Upstream request failed",
 		"upstream_stream_read_error: Upstream response stream was interrupted",
 		"Upstream HTTP/2 stream failed",
+		// Regression for #12605.
+		"upstream_error: upstream SSE stream failed",
 	])("matches gateway upstream failure wording: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 	});
@@ -197,14 +199,13 @@ describe("provider retry classification", () => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
 
-	it("retries errors without usage text by default", () => {
+	it("retries unclassified errors by default", () => {
 		for (const errorMessage of [
 			"invalid_api_key",
 			"Error: Upstream service temporarily unavailable. Please try again later.",
 			"Provider failed, please try again&#x20;",
 			"Provider unavailable for this model",
 			"The provider is unavailable in your region",
-			'{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}',
 		]) {
 			expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 		}
@@ -282,14 +283,35 @@ describe("provider retry classification", () => {
 		"waited 73.4s in queue, reaching this model's admission ceiling of 60s; retry after the hinted delay",
 		'{"type":"error","error":{"details":null,"type":"api_error","message":"Unable to complete this request right now. Please try again."},"request_id":"req_011CgfE1bTgPTDsor4TsApFv"}',
 		"Provider finish_reason: error",
+		// Regression for #12622: transient Gemini malformed-response stops on native Google adapters.
+		"Provider stopped with: MALFORMED_RESPONSE",
 		"Provider returned an empty response",
 		"Upstream error from Relace: The model stopped before completing the response.",
 	])("retries temporary provider failures: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
 	});
 
-	it("does not retry wrapped quota errors", () => {
-		const errorMessage = '{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}';
+	// Regression for #12573: the token throttle was not retried, while the request throttle was.
+	it.each([
+		"Throttling error: Too many tokens, please wait before trying again.",
+		"Throttling error: Too many requests, please wait before trying again.",
+	])("retries Bedrock throttling: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it.each([
+		// A cancellation, usually the user's.
+		"The operation was aborted",
+		// Only Anthropic's internal error is retried, not other error types.
+		'{"type":"error","error":{"type":"invalid_request_error","message":"messages: at least one message is required"}}',
+		// A refusal ends the stream with a finish reason other than `error`.
+		"Provider finish_reason: content_filter",
+		// Non-transient native Google finish reasons (#12622).
+		"Provider stopped with: MALFORMED_FUNCTION_CALL",
+		"Provider stopped with: SAFETY",
+		// The quota exclusions are checked before the retryable patterns.
+		'{"type":"error","error":{"type":"api_error","message":"Monthly quota exceeded"}}',
+	])("does not retry: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
 });

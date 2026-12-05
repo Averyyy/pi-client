@@ -51,6 +51,7 @@
 		"publish:averyyy:dry": "node scripts/publish-averyyy-npm.mjs --dry-run",
 		"release:local": "node scripts/local-release.mjs",
 		"release:p3:local": "node --disable-warning=ExperimentalWarning apps/p3/scripts/release-local.ts",
+		"release:p4:local": "node --disable-warning=ExperimentalWarning apps/p4/scripts/release-local.ts",
 		"pack:packages": "node scripts/pack-packages.mjs",
 		"install-lock:coding-agent": "node scripts/generate-coding-agent-install-lock.mjs",
 		"release:patch": "node scripts/release.mjs patch",
@@ -76,7 +77,7 @@
 	},
 	"version": "0.0.3",
 	"overrides": {
-		"minimatch@10.2.6": "11.0.3",
+		"minimatch@10.2.6": "11.0.9",
 		"protobufjs": "7.6.6",
 		"undici@^6.0.0": "6.29.1",
 		"undici@^8.0.0": "8.12.4"

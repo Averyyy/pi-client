@@ -82,9 +82,16 @@ function notesPackage(label: string): Record<string, string> {
 	};
 }
 
+const npmInvocation =
+	process.platform === "win32"
+		? ([process.execPath, join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")] as const)
+		: (["npm"] as const);
+const [npmCommand, ...npmPrefix] = npmInvocation;
+
 // npm 12 refuses git dependencies by default (`allow-git` is `none`: EALLOWGIT). Whether the installer opts in is not
 // decided yet; until then these run on npm 11 and earlier only.
-const NPM_REFUSES_GIT = Number(execFileSync("npm", ["--version"], { encoding: "utf8" }).split(".")[0]) >= 12;
+const NPM_REFUSES_GIT =
+	Number(execFileSync(npmCommand, [...npmPrefix, "--version"], { encoding: "utf8" }).split(".")[0]) >= 12;
 
 describe("installDependencies: git dependencies (slice 12 §2)", () => {
 	it.skipIf(NPM_REFUSES_GIT)(
@@ -106,7 +113,6 @@ describe("installDependencies: git dependencies (slice 12 §2)", () => {
 			expect(source).toContain("notes at v1");
 			expect(source).not.toContain("notes at v2");
 		},
-		60_000,
 	);
 
 	it.skipIf(NPM_REFUSES_GIT)(
@@ -140,7 +146,6 @@ describe("installDependencies: git dependencies (slice 12 §2)", () => {
 			await installDependencies(plugins[0]!, context);
 			expect(await workerOf(root, "@test/stats")).toContain("notes inside a repository of several");
 		},
-		60_000,
 	);
 });
 
@@ -194,12 +199,7 @@ describe("installPlugin (slice 12 §5)", () => {
 			"package.json": JSON.stringify({ name: "@bob/clock", version: "1.2.0" }),
 			"worker.ts": "export default { setup: () => {} };",
 		});
-		const command = process.platform === "win32" ? process.execPath : "npm";
-		const prefix =
-			process.platform === "win32"
-				? [join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")]
-				: [];
-		const packed = execFileSync(command, [...prefix, "pack", "--silent", "--pack-destination", source], {
+		const packed = execFileSync(npmCommand, [...npmPrefix, "pack", "--silent", "--pack-destination", source], {
 			cwd: source,
 			encoding: "utf8",
 		}).trim();
@@ -213,7 +213,7 @@ describe("installPlugin (slice 12 §5)", () => {
 		expect(JSON.parse(await readFile(join(root, "@bob", "clock", "package.json"), "utf8"))).toMatchObject({
 			version: "1.2.0",
 		});
-	}, 60_000);
+	});
 
 	it("reads npm 12's pack output, the packed tarballs by package name", async () => {
 		const source = await tempRoot();
@@ -249,7 +249,7 @@ describe("installPlugin (slice 12 §5)", () => {
 		expect(JSON.parse(await readFile(join(root, "@bob", "clock", "package.json"), "utf8"))).toMatchObject({
 			version: "1.2.0",
 		});
-	}, 60_000);
+	});
 
 	it("installs exactly the folders a package's chord.plugins lists", async () => {
 		const repository = await gitRepository(

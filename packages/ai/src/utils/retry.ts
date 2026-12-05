@@ -34,11 +34,13 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	'"code"\\s*:\\s*"?1308(?![0-9])',
 ]);
 
-const NON_RETRYABLE_CONTENT_BLOCK_PATTERN = buildProviderErrorPattern([
+const NON_RETRYABLE_REQUEST_ERROR_PATTERN = buildProviderErrorPattern([
 	// Google Generative AI and Vertex prompt blocks are deterministic policy rejections (#12330).
 	"^Google(?: Vertex)? prompt blocked:",
 	// OpenAI-compatible content filter stops are deterministic policy rejections (#12206).
 	"Provider finish_reason:\\s*content_filter\\b",
+	"^Provider stopped with: (?:MALFORMED_FUNCTION_CALL|SAFETY)\\b",
+	'"type"\\s*:\\s*"invalid_request_error"',
 ]);
 
 /**
@@ -179,7 +181,7 @@ export async function retryAssistantCall(
  * Classifies whether a failed assistant message looks like a transient provider
  * or transport error, so callers can decide if the last assistant turn should be
  * restarted. Account limits (usage, quota, or balance) and deterministic
- * content/prompt blocks are non-retryable; all other error text is retryable by default.
+ * request errors are non-retryable; all other error text is retryable by default.
  *
  * This does not implement retry policy. Callers should first handle context
  * overflow separately, then apply their own retry budget, backoff, and reporting
@@ -191,7 +193,7 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (/^(?:(?:the|this) operation was aborted|request was cancel(?:led|ed))$/i.test(errorMessage.trim())) return false;
 	// Account limits and deterministic content blocks are terminal; other errors use the caller's retry budget and phase policy.
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
-	if (NON_RETRYABLE_CONTENT_BLOCK_PATTERN.test(errorMessage)) return false;
+	if (NON_RETRYABLE_REQUEST_ERROR_PATTERN.test(errorMessage)) return false;
 	// Azure peak-load responses mention usage size while still representing a
 	// transient capacity failure (upstream regression #9669).
 	if (/currently experiencing high demand|peak load/i.test(errorMessage)) return true;

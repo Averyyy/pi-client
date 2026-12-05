@@ -45,5 +45,5 @@ describe("a worker's directory", () => {
 		again.release();
 		other.release();
 		await app.close(context);
-	}, 60_000);
+	});
 });

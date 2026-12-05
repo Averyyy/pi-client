@@ -308,6 +308,46 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 		return runtime;
 	}
 
+	it("preserves the OpenRouter image endpoint across the Pi 1.7 and 1.8 wire formats", async () => {
+		const current = { ...image, provider: "openrouter", api: "openrouter-images" } as const;
+		const chatImages = { ...current, id: "chat-images", api: "openrouter-chat-images" } as const;
+		const generateImages = vi.fn(
+			async (model: ImageModel<string>): Promise<AssistantImages> => ({
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				output: [],
+				usage,
+				stopReason: "stop",
+				timestamp: 1,
+			}),
+		);
+		models.setProvider(
+			createProvider({
+				id: "openrouter",
+				models: [current, chatImages],
+				auth: { apiKey: { name: "Fixture key", resolve: async () => ({ auth: { apiKey: "fixture" } }) } },
+				images: {
+					"openrouter-images": { generateImages },
+					"openrouter-chat-images": { generateImages },
+				},
+			}),
+		);
+		const context = { input: [{ type: "text", text: "draw" }] } as const;
+		const legacy = await fetch(`${process.env.PI_SERVER_URL}/api/generate-images`, {
+			method: "POST",
+			headers: { Authorization: "Bearer fixture-proxy-token", "Content-Type": "application/json" },
+			body: JSON.stringify({ model: current, context, sessionId: "legacy", runId: "legacy", ephemeral: true }),
+		});
+
+		expect(await legacy.text()).toContain('"api":"openrouter-images"');
+		expect((await generateImagesPiServer(current, { input: [...context.input] })).api).toBe("openrouter-images");
+		expect(generateImages.mock.calls.map(([model]) => model.api)).toEqual([
+			"openrouter-chat-images",
+			"openrouter-images",
+		]);
+	});
+
 	it("uses client model types and availability while routing operations through the server", async () => {
 		const runtime = await createRuntime();
 		expect(await runtime.listCredentials()).toEqual([]);

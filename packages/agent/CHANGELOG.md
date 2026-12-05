@@ -6,6 +6,7 @@
 
 - Preserved uncommitted steering and follow-up messages when next-turn preparation fails, keeping queue order and explicit queue clears.
 - Preserved active telemetry parents across experimental harness provider requests, summaries, deferred polls, and cancellation.
+## [1.8.0] - 2026-12-03
 
 ## [1.7.0] - 2026-11-27
 

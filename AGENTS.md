@@ -100,6 +100,7 @@ Binding for Chord v2 (`packages/chord/src/`) and its tests, when writing and whe
 - Track queued image normalization by its shared content array: provisional queue messages carry lease metadata in a shallow copy. Normalize that array in place so a restored queue selection retains the same resized images and hints.
 - Estimate one-hour cache misses with the native API's retention and compatibility contract plus `Usage.cacheWrite1h`. A model's `promptCache` lifetime is a conservative scheduling hint, not a billing tier.
 - Test request limits with a real HTTP proxy that counts raw UTF-8 bytes and rejects bodies above 65,536 bytes. Cover Unicode payloads and chunk envelopes; successful provider fixtures without a byte-rejecting transport do not establish this limit.
+- PiServer image requests with OpenRouter's `openrouter-images` API identify `/images` explicitly. Pi 1.7 used the same API name for chat completions and sends no endpoint field.
 - Image/classifier operation endpoints need heartbeat streaming, completed-run recovery, and cancellation acknowledgment after provider cleanup. Register every new POST target in the chunk transport allowlist.
 - A session's own `/api/stream` requests send the exact projected `context.messages` as a `context` delta against PiServer's per-session context store (`context-store.ts`): messages keyed by the hash of their exact JSON plus a prefix hash chain. Send the longest acknowledged prefix as `base`, then each message or the hash of a stored one. Server-side tree projection cannot replace this: extension `context` hooks and client transforms only run on the client. On `CONTEXT_NOT_FOUND`, upload the whole context once. Only the agent loop's conversation turns use `store: "record"`; cache warm replays and Pi's one-off requests under the session ID use `store: "read"`, which references stored messages and records neither new messages nor the reply. Requests under other session IDs stay inline `contextOverlay`, skip `/api/session/init`, and send `ephemeral: true`; so do requests without a session ID and every image/classifier/deferred-cancel operation (pi-client gives each its own random ID). PiServer keeps no session, persisted file, or viewer thread for an `ephemeral` request, so one-off requests persist nothing. Do not synchronize the durable session tree before or after provider calls; full tree synchronization is reserved for operations that require tree state, such as server-side compaction.
 - PiServer stores each successful reply with the `thinkingLevel` the agent loop records on its copy; the client marks the same hash known on `done`. A projection that differs is uploaded on the next turn, so the hash inputs, not the server, decide reuse.
@@ -338,9 +339,13 @@ When closing issues via commit:
 
 Before writing or reviewing plugin code in `apps/p2` (server and worker facets, contracts, stores), read [apps/p2/docs/plugin-practices.md](apps/p2/docs/plugin-practices.md) in full and follow it.
 
+## Working on p4
+
+Work on p4 (`apps/p4`: its base, its plugins, its docs) starts by reading [apps/p4/docs/README.md](apps/p4/docs/README.md), then the guides it lists, in its order, in full, and the target API it names. Follow them.
+
 ## Working on p3 (Pi Roam) packages
 
-Work on a p3 (Pi Roam) package in `apps/p3` starts by reading [apps/p3/docs/README.md](apps/p3/docs/README.md), then the guides it lists, in its order, in full. Follow them.
+Work on a p3 (Pi Roam) package in `apps/p3` starts by reading [apps/p3/docs/README.md](apps/p3/docs/README.md), then the guides it lists, in its order, in full. Follow them. p3's guides moved to `apps/p4/docs/` with the target API; its README points there.
 
 ## Building p2's web UI
 
