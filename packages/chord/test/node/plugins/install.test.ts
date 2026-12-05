@@ -86,12 +86,12 @@ const npmInvocation =
 	process.platform === "win32"
 		? ([process.execPath, join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")] as const)
 		: (["npm"] as const);
-const [npmCommand, ...npmPrefix] = npmInvocation;
+const [npmExecutable, ...npmPrefix] = npmInvocation;
 
 // npm 12 refuses git dependencies by default (`allow-git` is `none`: EALLOWGIT). Whether the installer opts in is not
 // decided yet; until then these run on npm 11 and earlier only.
 const NPM_REFUSES_GIT =
-	Number(execFileSync(npmCommand, [...npmPrefix, "--version"], { encoding: "utf8" }).split(".")[0]) >= 12;
+	Number(execFileSync(npmExecutable, [...npmPrefix, "--version"], { encoding: "utf8" }).split(".")[0]) >= 12;
 
 describe("installDependencies: git dependencies (slice 12 §2)", () => {
 	it.skipIf(NPM_REFUSES_GIT)(
@@ -169,7 +169,9 @@ describe("installPlugin (slice 12 §5)", () => {
 		);
 		// No updating in place.
 		expect(
-			await rejection(installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, { npmCommand })),
+			await rejection(
+				installPlugin({ kind: "git", git: repository.url, ref: "v1" }, root, context, { npmCommand: fakeCommand }),
+			),
 		).toMatchObject({
 			message: `installPlugin: ${join(root, "hello")} exists already`,
 		});
@@ -201,7 +203,7 @@ describe("installPlugin (slice 12 §5)", () => {
 			"package.json": JSON.stringify({ name: "@bob/clock", version: "1.2.0" }),
 			"worker.ts": "export default { setup: () => {} };",
 		});
-		const packed = execFileSync(npmCommand, [...npmPrefix, "pack", "--silent", "--pack-destination", source], {
+		const packed = execFileSync(npmExecutable, [...npmPrefix, "pack", "--silent", "--pack-destination", source], {
 			cwd: source,
 			encoding: "utf8",
 		}).trim();
@@ -223,7 +225,7 @@ describe("installPlugin (slice 12 §5)", () => {
 			"package.json": JSON.stringify({ name: "@bob/clock", version: "1.2.0" }),
 			"worker.ts": "export default { setup: () => {} };",
 		});
-		const packed = execFileSync(npmCommand, [...npmPrefix, "pack", "--silent", "--pack-destination", source], {
+		const packed = execFileSync(npmExecutable, [...npmPrefix, "pack", "--silent", "--pack-destination", source], {
 			cwd: source,
 			encoding: "utf8",
 		}).trim();
