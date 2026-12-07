@@ -414,11 +414,15 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 			},
 			rejected: () => rejected,
 			// PiServer persists context files asynchronously; wait for the writer queue before reading.
-			storedContext: async () => {
+			storedContext: async (expectedText = "real answer") => {
 				return await vi.waitFor(() => {
 					const [file] = readdirSync(join(directory, "server")).filter((name) => name.endsWith(".context.jsonl"));
 					if (!file) throw new Error("Expected context JSONL file to be persisted");
-					return readFileSync(join(directory, "server", file), "utf8");
+					const content = readFileSync(join(directory, "server", file), "utf8");
+					if (!content.includes(expectedText) || !content.endsWith("\n")) {
+						throw new Error("Expected context JSONL writes to finish");
+					}
+					return content;
 				});
 			},
 		};
