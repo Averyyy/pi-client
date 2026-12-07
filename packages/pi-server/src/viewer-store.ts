@@ -10,7 +10,6 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { setImmediate } from "node:timers/promises";
 import type { SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, type TextSignatureV1 } from "@earendil-works/pi-ai";
 import { getSession, getSessionBranch, listSessions, type SessionState } from "./session-store.ts";
@@ -144,7 +143,9 @@ export class ViewerStore {
 	private readonly running = new Map<string, ThreadSummary>();
 	readonly catalogListeners = new Set<() => void>();
 	readonly removedListeners = new Set<(id: string) => void>();
+	readonly watchStartListeners = new Set<(id: string) => void>();
 	private readonly pendingOperations = new Map<string, Promise<unknown>>();
+	private dirReady = false;
 
 	constructor(sessionStoreDir: string) {
 		this.directory = join(sessionStoreDir, ".viewer", "threads");
@@ -258,7 +259,12 @@ export class ViewerStore {
 		return {
 			...summary,
 			legacy: !stored || (stored.length === 0 && Boolean(session?.entries.length)),
-			live: stored ? structuredClone(stored.thread.live) : { message: null, tools: [] },
+			live: stored
+				? {
+						message: stored.thread.live.message,
+						tools: stored.thread.live.tools.map((tool) => ({ ...tool })),
+					}
+				: { message: null, tools: [] },
 			...(subagents !== undefined ? { subagents } : {}),
 		};
 	}
@@ -274,7 +280,7 @@ export class ViewerStore {
 		stored.serverLastActiveAt = Date.now();
 		stored.thread.lastActiveAt = stored.serverLastActiveAt;
 		void this.enqueue(id, async () => {
-			await fs.mkdir(this.directory, { recursive: true });
+			await this.ensureDir();
 			const committed = this.threads.get(id);
 			if (initialLog && committed?.logId === stored.logId) await fs.writeFile(initialLog, "");
 			if (committed) {
@@ -314,13 +320,21 @@ export class ViewerStore {
 		});
 	}
 
+	hasListeners(id: string): boolean {
+		return (this.listeners.get(id)?.size ?? 0) > 0;
+	}
+
 	subscribe(id: string, listener: (update: ViewerUpdate) => void): () => void {
 		let listeners = this.listeners.get(id);
+		const startedWatching = !listeners || listeners.size === 0;
 		if (!listeners) {
 			listeners = new Set();
 			this.listeners.set(id, listeners);
 		}
 		listeners.add(listener);
+		if (startedWatching) {
+			for (const onWatchStart of this.watchStartListeners) onWatchStart(id);
+		}
 		return () => {
 			listeners.delete(listener);
 			if (listeners.size === 0) this.listeners.delete(id);
@@ -498,7 +512,7 @@ export class ViewerStore {
 				metadataChanged ||
 				statusChanged ||
 				body.subagents !== undefined;
-			if (persisted) await fs.mkdir(this.directory, { recursive: true });
+			if (persisted) await this.ensureDir();
 			const lines: string[] = [];
 			for (const message of messages) {
 				if (!stored.rounds.length || message.role === "user")
@@ -577,13 +591,15 @@ export class ViewerStore {
 		await fs.rename(`${path}.tmp`, path);
 	}
 
+	private async ensureDir(): Promise<void> {
+		if (this.dirReady) return;
+		await fs.mkdir(this.directory, { recursive: true });
+		this.dirReady = true;
+	}
+
 	private enqueue<T>(id: string, operation: () => Promise<T>): Promise<T> {
 		const previous = this.pendingOperations.get(id);
-		const run = async () => {
-			await setImmediate();
-			return operation();
-		};
-		const next = previous ? previous.then(run, run) : Promise.resolve().then(run);
+		const next = previous ? previous.then(operation, operation) : Promise.resolve().then(operation);
 		this.pendingOperations.set(id, next);
 		void next.then(
 			() => {

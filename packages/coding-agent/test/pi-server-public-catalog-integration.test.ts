@@ -8,9 +8,11 @@ import { huggingfaceProvider } from "@earendil-works/pi-ai/providers/huggingface
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ServerAccounts } from "../../pi-server/src/accounts.ts";
+import { AntigravityCatalog } from "../../pi-server/src/antigravity-catalog.ts";
 import { PublicModelCatalog } from "../../pi-server/src/public-model-catalog.ts";
 import { createPiServer } from "../../pi-server/src/server.ts";
 import { VERSION } from "../src/config.ts";
+import { createAgentSessionServices } from "../src/core/agent-session-services.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 
 async function listen(server: Server): Promise<string> {
@@ -20,11 +22,11 @@ async function listen(server: Server): Promise<string> {
 	return `http://127.0.0.1:${address.port}`;
 }
 
-function catalogModels(id: string): AnyModel[] {
+function catalogModels(id: string, provider = "openai"): AnyModel[] {
 	const common = {
 		id,
 		name: id,
-		provider: "openai",
+		provider,
 		baseUrl: "https://inference.invalid/v1",
 		input: ["text"] as const,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -45,6 +47,7 @@ describe("ModelRuntime public catalog through pi-server HTTP", () => {
 	let revision: number;
 	let upstreamRequests: { url: URL; headers: IncomingHttpHeaders }[];
 	let clientRequests: { url: URL; headers: IncomingHttpHeaders }[];
+	let accountRequests: URL[];
 
 	beforeEach(async () => {
 		directory = mkdtempSync(join(tmpdir(), "pi-catalog-integration-"));
@@ -54,6 +57,7 @@ describe("ModelRuntime public catalog through pi-server HTTP", () => {
 		vi.stubEnv("PI_OFFLINE", undefined);
 		vi.stubEnv("OPENAI_API_KEY", undefined);
 		vi.stubEnv("HF_TOKEN", undefined);
+		vi.spyOn(AntigravityCatalog.prototype, "snapshot").mockResolvedValue({ models: null });
 		vi.spyOn(builtinProviderCatalog, "getBuiltinModelDataGeneratedAt").mockReturnValue(
 			Date.parse("2026-10-30T07:58:53.845Z"),
 		);
@@ -65,14 +69,17 @@ describe("ModelRuntime public catalog through pi-server HTTP", () => {
 		revision = 1;
 		upstreamRequests = [];
 		clientRequests = [];
+		accountRequests = [];
 		upstream = createServer((req, res) => {
-			upstreamRequests.push({ url: new URL(req.url ?? "", "http://fixture"), headers: req.headers });
+			const reqUrl = new URL(req.url ?? "", "http://fixture");
+			upstreamRequests.push({ url: reqUrl, headers: req.headers });
+			const providerId = reqUrl.pathname.split("/").pop() ?? "openai";
 			res.writeHead(status, {
 				"Content-Type": "application/json",
 				ETag: `"catalog-${revision}"`,
 				"Last-Modified": "Thu, 29 Oct 2026 13:12:00 GMT",
 			});
-			res.end(status === 304 ? undefined : JSON.stringify(catalogModels(`public-${revision}`)));
+			res.end(status === 304 ? undefined : JSON.stringify(catalogModels(`public-${revision}`, providerId)));
 		});
 		const upstreamUrl = await listen(upstream);
 		const serverCredentials = new InMemoryCredentialStore();
@@ -93,7 +100,10 @@ describe("ModelRuntime public catalog through pi-server HTTP", () => {
 		serverUrl = await listen(server);
 		server.prependListener("request", (req) => {
 			const url = new URL(req.url ?? "", serverUrl);
-			if (url.pathname.startsWith("/api/model-catalog/")) clientRequests.push({ url, headers: req.headers });
+			if (url.pathname === "/api/model-catalog" || url.pathname.startsWith("/api/model-catalog/")) {
+				clientRequests.push({ url, headers: req.headers });
+			}
+			if (url.pathname === "/api/accounts") accountRequests.push(url);
 		});
 		vi.stubEnv("PI_SERVER_URL", serverUrl);
 		const networkFetch = globalThis.fetch;
@@ -172,5 +182,29 @@ describe("ModelRuntime public catalog through pi-server HTTP", () => {
 		expect((await runtime.refresh()).errors.size).toBe(0);
 		expect(clientRequests).toHaveLength(4);
 		expect(upstreamRequests).toHaveLength(3);
+	});
+
+	it("batches multiple configured providers into one GET /api/model-catalog request during ModelRuntime refresh", async () => {
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify("openai", async () => ({ type: "api_key", key: "fixture-client-openai-key" }));
+		await credentials.modify("huggingface", async () => ({ type: "api_key", key: "fixture-client-hf-key" }));
+		const runtime = await ModelRuntime.create({
+			credentials,
+			modelsPath: null,
+			modelsStore: new InMemoryModelsStore(),
+			allowModelNetwork: true,
+		});
+		expect(runtime.getError()).toBeUndefined();
+		expect(clientRequests).toHaveLength(1);
+		expect(clientRequests[0].url.pathname).toBe("/api/model-catalog");
+		expect(clientRequests[0].url.searchParams.get("providers")?.split(",").sort()).toEqual(["huggingface", "openai"]);
+		expect(runtime.getModel("openai", "public-1")).toBeDefined();
+		expect(runtime.getModel("huggingface", "public-1")).toBeDefined();
+	});
+
+	it("fetches /api/accounts only once across createAgentSessionServices and startup refresh", async () => {
+		const services = await createAgentSessionServices({ cwd: directory, agentDir: directory });
+		await services.modelRuntime.refresh({ allowNetwork: false });
+		expect(accountRequests).toHaveLength(1);
 	});
 });

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildSystemPrompt } from "../../coding-agent/src/core/system-prompt.ts";
-import { loadPersistedSessions, savePersistedSession } from "../src/session-persistence.ts";
+import { flushPersistedSessions, loadPersistedSessions, savePersistedSession } from "../src/session-persistence.ts";
 import {
 	appendSessionEntries,
 	clearAllSessions,
@@ -99,6 +99,7 @@ describe("server session archives in the viewer", () => {
 			directory,
 			setStaticContext("remote", { systemPrompt: "Pi instructions\nCurrent working directory: D:\\qhk\\jev\n" }),
 		);
+		await flushPersistedSessions();
 		expect(readdirSync(directory).some((file) => file.endsWith(".wal"))).toBe(true);
 		clearAllSessions();
 		loadPersistedSessions(directory);
@@ -167,6 +168,7 @@ describe("server session archives in the viewer", () => {
 			"ssh",
 		);
 		savePersistedSession(directory, session);
+		await flushPersistedSessions();
 		clearAllSessions();
 		loadPersistedSessions(directory);
 		const store = new ViewerStore(directory);
@@ -282,6 +284,7 @@ describe("server session archives in the viewer", () => {
 			"next",
 		);
 		savePersistedSession(directory, getSession("refresh")!);
+		await flushPersistedSessions();
 		await store.refreshSession("refresh");
 		expect(catalog).toHaveBeenCalledTimes(2);
 		expect(updates).toHaveLength(1);
@@ -296,6 +299,7 @@ describe("server session archives in the viewer", () => {
 		setStaticContext("history", { systemPrompt: "Instructions\nCurrent working directory: D:/qhk/history" });
 		const entries = Array.from({ length: 7 }, (_, index) => user(`u${index}`, index ? `u${index - 1}` : null));
 		savePersistedSession(directory, replaceSessionTree("history", entries, "u6"));
+		await flushPersistedSessions();
 		clearAllSessions();
 		loadPersistedSessions(directory);
 		const store = new ViewerStore(directory);

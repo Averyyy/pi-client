@@ -2,14 +2,14 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { buildLegacySessionContext, convertToLlm, type SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, type Message, type Tool } from "@earendil-works/pi-ai";
-import { PiServerError, PiServerErrorCode } from "./error-codes.ts";
 import {
 	appendPiServerTreeHash,
 	buildPiServerTreePrefixHashes,
 	hashPiServerSessionEntries,
 	hashPiServerStaticContext,
 	hashPiServerTreeEntry,
-} from "./pi-server-protocol.ts";
+} from "@earendil-works/pi-coding-agent/pi-server-protocol";
+import { PiServerError, PiServerErrorCode } from "./error-codes.ts";
 
 export interface SessionStaticContext {
 	systemPrompt?: string;
@@ -21,6 +21,7 @@ export interface SessionState {
 	staticContext: SessionStaticContext | undefined;
 	staticContextHash: string;
 	entries: SessionTreeEntry[];
+	entriesById: Map<string, SessionTreeEntry>;
 	leafId: string | null;
 	treeHash: string;
 	prefixHashes: string[];
@@ -70,6 +71,7 @@ export function getOrCreateSession(sessionId: string): SessionState {
 			staticContext: undefined,
 			staticContextHash: "",
 			entries: [],
+			entriesById: new Map(),
 			leafId: null,
 			treeHash: hashPiServerSessionEntries([]),
 			prefixHashes: buildPiServerTreePrefixHashes([]),
@@ -121,15 +123,18 @@ export function exportSessionState(session: SessionState): PersistedSessionState
 }
 
 export function restoreSessionState(persisted: PersistedSessionState): SessionState {
-	assertValidLeaf(persisted.entries, persisted.leafId);
+	const entries = persisted.entries.map((entry) => ({ ...entry }));
+	const entriesById = new Map(entries.map((entry) => [entry.id, entry]));
+	assertValidLeaf(entriesById, persisted.leafId);
 	const session: SessionState = {
 		sessionId: persisted.sessionId,
 		staticContext: persisted.staticContext,
 		staticContextHash: hashStaticContext(persisted.staticContext),
-		entries: persisted.entries.map((entry) => ({ ...entry })),
+		entries,
+		entriesById,
 		leafId: persisted.leafId,
-		treeHash: hashSessionEntries(persisted.entries),
-		prefixHashes: buildPiServerTreePrefixHashes(persisted.entries),
+		treeHash: hashSessionEntries(entries),
+		prefixHashes: buildPiServerTreePrefixHashes(entries),
 		messages: [],
 		revision: persisted.revision,
 		createdAt: persisted.createdAt,
@@ -153,20 +158,9 @@ export function setStaticContext(sessionId: string, context: SessionStaticContex
 	return session;
 }
 
-function entryToMessageEntry(message: Message, parentId: string | null): SessionTreeEntry {
-	return {
-		type: "message",
-		id: randomUUID(),
-		parentId,
-		timestamp: new Date(message.timestamp).toISOString(),
-		message,
-	};
-}
-
 export function getSessionBranch(session: SessionState): SessionTreeEntry[] {
-	const byId = new Map(session.entries.map((entry) => [entry.id, entry]));
 	const branch: SessionTreeEntry[] = [];
-	let current = session.leafId ? byId.get(session.leafId) : undefined;
+	let current = session.leafId ? session.entriesById.get(session.leafId) : undefined;
 	const seen = new Set<string>();
 	while (current) {
 		if (seen.has(current.id)) {
@@ -174,7 +168,7 @@ export function getSessionBranch(session: SessionState): SessionTreeEntry[] {
 		}
 		seen.add(current.id);
 		branch.push(current);
-		current = current.parentId ? byId.get(current.parentId) : undefined;
+		current = current.parentId ? session.entriesById.get(current.parentId) : undefined;
 	}
 	branch.reverse();
 	return branch;
@@ -201,9 +195,9 @@ function appendTreeHashes(session: SessionState, entries: SessionTreeEntry[]): v
 	}
 }
 
-function assertValidLeaf(entries: SessionTreeEntry[], leafId: string | null): void {
+function assertValidLeaf(entriesById: Map<string, SessionTreeEntry>, leafId: string | null): void {
 	if (leafId === null) return;
-	if (!entries.some((entry) => entry.id === leafId)) {
+	if (!entriesById.has(leafId)) {
 		throw new PiServerError(`leafId ${leafId} does not exist in session tree`, PiServerErrorCode.LEAF_ID_NOT_FOUND, {
 			leafId,
 		});
@@ -215,9 +209,12 @@ export function replaceSessionTree(
 	entries: SessionTreeEntry[],
 	leafId: string | null,
 ): SessionState {
-	assertValidLeaf(entries, leafId);
+	const nextEntries = entries.map((entry) => ({ ...entry }));
+	const nextById = new Map(nextEntries.map((entry) => [entry.id, entry]));
+	assertValidLeaf(nextById, leafId);
 	const session = getOrCreateSession(sessionId);
-	session.entries = entries.map((entry) => ({ ...entry }));
+	session.entries = nextEntries;
+	session.entriesById = nextById;
 	session.leafId = leafId;
 	refreshTreeHashes(session);
 	session.revision++;
@@ -233,10 +230,10 @@ export function appendSessionEntries(
 	leafId: string | null,
 ): SessionState {
 	const session = getOrCreateSession(sessionId);
-	const knownEntries = new Map(session.entries.map((entry) => [entry.id, entry]));
+	const stagedById = new Map<string, SessionTreeEntry>();
 	const entriesToAppend: SessionTreeEntry[] = [];
 	for (const entry of entries) {
-		const knownEntry = knownEntries.get(entry.id);
+		const knownEntry = session.entriesById.get(entry.id) ?? stagedById.get(entry.id);
 		if (knownEntry) {
 			if (!isDeepStrictEqual(knownEntry, entry)) {
 				throw new PiServerError(`entry ${entry.id} already exists`, PiServerErrorCode.ENTRY_ALREADY_EXISTS, {
@@ -245,7 +242,7 @@ export function appendSessionEntries(
 			}
 			continue;
 		}
-		if (entry.parentId !== null && !knownEntries.has(entry.parentId)) {
+		if (entry.parentId !== null && !session.entriesById.has(entry.parentId) && !stagedById.has(entry.parentId)) {
 			throw new PiServerError(
 				`parent entry ${entry.parentId} does not exist`,
 				PiServerErrorCode.PARENT_ENTRY_NOT_FOUND,
@@ -254,9 +251,9 @@ export function appendSessionEntries(
 		}
 		const entryToAppend = { ...entry };
 		entriesToAppend.push(entryToAppend);
-		knownEntries.set(entryToAppend.id, entryToAppend);
+		stagedById.set(entryToAppend.id, entryToAppend);
 	}
-	if (leafId !== null && !knownEntries.has(leafId)) {
+	if (leafId !== null && !session.entriesById.has(leafId) && !stagedById.has(leafId)) {
 		throw new PiServerError(`leafId ${leafId} does not exist in session tree`, PiServerErrorCode.LEAF_ID_NOT_FOUND, {
 			leafId,
 		});
@@ -265,6 +262,7 @@ export function appendSessionEntries(
 		return session;
 	}
 	session.entries.push(...entriesToAppend);
+	for (const entry of entriesToAppend) session.entriesById.set(entry.id, entry);
 	session.leafId = leafId;
 	appendTreeHashes(session, entriesToAppend);
 	session.revision++;
@@ -276,7 +274,7 @@ export function appendSessionEntries(
 
 export function switchSessionLeaf(sessionId: string, leafId: string | null): SessionState {
 	const session = getOrCreateSession(sessionId);
-	assertValidLeaf(session.entries, leafId);
+	assertValidLeaf(session.entriesById, leafId);
 	session.leafId = leafId;
 	session.revision++;
 	session.updatedAt = Date.now();
@@ -304,6 +302,7 @@ export function appendCompactionEntry(
 		...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
 	};
 	session.entries.push(entry);
+	session.entriesById.set(entry.id, entry);
 	session.leafId = entry.id;
 	appendTreeHashes(session, [entry]);
 	session.revision++;
@@ -311,39 +310,6 @@ export function appendCompactionEntry(
 	refreshActiveMessages(session);
 	markWalPersistenceChange(session, [entry]);
 	return { session, entry };
-}
-
-export function appendMessages(sessionId: string, delta: Message[]): SessionState {
-	const session = getOrCreateSession(sessionId);
-	const entries = delta.map((message) => {
-		const entry = entryToMessageEntry(message, session.leafId);
-		session.leafId = entry.id;
-		return entry;
-	});
-	session.entries.push(...entries);
-	appendTreeHashes(session, entries);
-	session.revision++;
-	session.updatedAt = Date.now();
-	refreshActiveMessages(session);
-	markWalPersistenceChange(session, entries);
-	return session;
-}
-
-export function replaceMessages(sessionId: string, messages: Message[]): SessionState {
-	const session = getOrCreateSession(sessionId);
-	let parentId: string | null = null;
-	session.entries = messages.map((message) => {
-		const entry = entryToMessageEntry(message, parentId);
-		parentId = entry.id;
-		return entry;
-	});
-	session.leafId = parentId;
-	refreshTreeHashes(session);
-	session.revision++;
-	session.updatedAt = Date.now();
-	refreshActiveMessages(session);
-	session.persistenceChange = { kind: "snapshot" };
-	return session;
 }
 
 export function deleteSession(sessionId: string): boolean {

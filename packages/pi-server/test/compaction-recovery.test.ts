@@ -16,6 +16,11 @@ import {
 	type Model,
 	type Usage,
 } from "@earendil-works/pi-ai";
+import {
+	hashPiServerProviderMessages as hashClientProviderMessages,
+	hashPiServerProviderMessages as hashServerProviderMessages,
+} from "@earendil-works/pi-coding-agent/pi-server-protocol";
+import { decodePiServerBody } from "@earendil-works/pi-coding-agent/pi-server-request";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { compactWithRequest } from "../../agent/src/harness/compaction/compaction.ts";
 import { BACKGROUND_CONTEXT } from "../../agent/src/harness/context.ts";
@@ -23,12 +28,23 @@ import {
 	compactPiServer,
 	hashStaticContext,
 	resetAllSessionTracking,
-	syncPiServerTree,
 } from "../../coding-agent/src/core/pi-server-client.ts";
-import { hashPiServerProviderMessages as hashClientProviderMessages } from "../../coding-agent/src/core/pi-server-protocol.ts";
-import { hashPiServerProviderMessages as hashServerProviderMessages } from "../src/pi-server-protocol.ts";
 import { createPiServer } from "../src/server.ts";
-import { clearAllSessions, getSession } from "../src/session-store.ts";
+import {
+	appendSessionEntries,
+	clearAllSessions,
+	getSession,
+	replaceSessionTree,
+	setStaticContext,
+} from "../src/session-store.ts";
+
+function parseCompactSseResult(raw: string): unknown {
+	const marker = "\ndata: ";
+	const index = raw.lastIndexOf(marker);
+	if (index === -1) throw new Error(`Expected SSE result payload, got: ${raw}`);
+	const end = raw.indexOf("\n", index + marker.length);
+	return JSON.parse(raw.slice(index + marker.length, end === -1 ? raw.length : end));
+}
 
 vi.mock("@earendil-works/pi-agent-core", async (importOriginal) => ({
 	...(await importOriginal<typeof AgentCore>()),
@@ -150,15 +166,19 @@ it("reconciles a lost checkpoint after tracking reset and returns it without Not
 
 it("validates known prefix contents instead of accepting modified entries with cached IDs", async () => {
 	const sessionId = "modified-prefix";
-	await syncPiServerTree(sessionId, context, { entries, leafId: "u2" });
-	const changed = structuredClone(entries);
+	const initial = await compactPiServer(model, context, {
+		sessionId,
+		settings: compactSettings,
+		sessionTree: { entries, leafId: "u2" },
+	});
+	const changed = structuredClone(initial.entries);
 	const first = changed[0];
 	if (first.type !== "message") throw new Error("Expected message");
 	first.message = { role: "user", content: "changed by projection", timestamp: 0 };
 	changed.push({
 		type: "custom",
 		id: "metadata",
-		parentId: "u2",
+		parentId: initial.leafId,
 		timestamp: new Date().toISOString(),
 		customType: "test",
 		data: {},
@@ -215,7 +235,6 @@ it("syncs context edits as raw entries and compacts their projected messages", a
 	};
 	const sessionId = "context-edit-compact";
 	const tree = { entries: [omitted, replaced, omitEdit, replaceEdit, kept], leafId: kept.id };
-	await syncPiServerTree(sessionId, context, tree);
 
 	const result = await compactPiServer(model, context, {
 		sessionId,
@@ -250,10 +269,18 @@ it("uses exact compact prefixes with server static context and rejects divergent
 	const compactBodies: Array<Record<string, unknown>> = [];
 	vi.stubGlobal("fetch", async (input: Parameters<typeof fetch>[0] | URL, init?: RequestInit) => {
 		const requestUrl = input instanceof Request ? input.url : input instanceof URL ? input.href : input;
-		if (new URL(requestUrl).pathname === "/api/session/compact" && typeof init?.body === "string") {
-			const parsed: unknown = JSON.parse(init.body);
-			if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-				compactBodies.push(parsed as Record<string, unknown>);
+		if (new URL(requestUrl).pathname === "/api/session/compact" && init?.body) {
+			const bodyText =
+				typeof init.body === "string"
+					? init.body
+					: init.body instanceof Uint8Array
+						? decodePiServerBody(Buffer.from(init.body))
+						: undefined;
+			if (bodyText !== undefined) {
+				const parsed: unknown = JSON.parse(bodyText);
+				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+					compactBodies.push(parsed as Record<string, unknown>);
+				}
 			}
 		}
 		return realFetch(input, init);
@@ -364,10 +391,11 @@ it("uses exact compact prefixes with server static context and rejects divergent
 	});
 	expect(summaryRequests[0]?.context.messages.at(-1)?.role).toBe("user");
 	expect(result.compaction.details).toMatchObject({ cachePath: { mode: "exact_prefix" } });
+	const { tree: _tree, ...withoutTree } = compactBodies[0];
 	expect(compactBodies[0]).not.toHaveProperty("cacheContext");
 	expect(compactBodies[0]?.cacheContextHash).toMatch(/^[a-f0-9]{64}$/);
 	expect(compactBodies[0]?.cacheStaticContextHash).toMatch(/^[a-f0-9]{64}$/);
-	expect(JSON.stringify(compactBodies[0])).not.toContain("old work");
+	expect(JSON.stringify(withoutTree)).not.toContain("old work");
 	expect(preparation?.cachePrefixMessages?.map((message) => JSON.stringify(message)).join("\n")).toContain("old work");
 	expect(JSON.stringify(preparation?.cachePrefixMessages)).not.toContain("retained tail");
 
@@ -450,7 +478,6 @@ it("stores the effective system prompt and tools on a remote compaction checkpoi
 	};
 	const sessionId = "system-checkpoint-compact";
 	const tree = { entries: [system, oldUser, user], leafId: user.id };
-	await syncPiServerTree(sessionId, context, tree);
 	await compactPiServer(model, context, {
 		sessionId,
 		settings: compactSettings,
@@ -476,16 +503,17 @@ it("stores the effective system prompt and tools on a remote compaction checkpoi
 
 it("replays a completed run without compacting messages appended afterward", async () => {
 	const sessionId = "replay";
-	await syncPiServerTree(sessionId, context, { entries, leafId: "u2" });
+	setStaticContext(sessionId, context);
+	replaceSessionTree(sessionId, entries, "u2");
 	const body = { sessionId, runId: "same-run", model, settings: compactSettings };
 	const firstResponse = await fetch(`${url}/api/session/compact`, { method: "POST", body: JSON.stringify(body) });
-	const first: unknown = await firstResponse.json();
+	const first = parseCompactSseResult(await firstResponse.text());
 	const session = getSession(sessionId);
 	if (!session) throw new Error("Missing session");
 	resetAllSessionTracking();
-	await syncPiServerTree(sessionId, context, {
-		entries: [
-			...session.entries,
+	appendSessionEntries(
+		sessionId,
+		[
 			{
 				type: "message",
 				id: "later",
@@ -494,8 +522,8 @@ it("replays a completed run without compacting messages appended afterward", asy
 				message: { role: "user", content: "later", timestamp: 3 },
 			},
 		],
-		leafId: "later",
-	});
+		"later",
+	);
 	const replay = await fetch(`${url}/api/session/compact`, { method: "POST", body: JSON.stringify(body) });
 	expect(await replay.json()).toEqual(first);
 	expect(getSession(sessionId)?.leafId).toBe("later");

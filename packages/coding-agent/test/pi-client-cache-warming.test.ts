@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -27,12 +28,13 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { CacheWarmer } from "../src/core/cache-warmer.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { resetAllSessionTracking } from "../src/core/pi-server-client.ts";
+import { decodePiServerBody } from "../src/core/pi-server-request.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { type CacheWarmingMode, SettingsManager } from "../src/core/settings-manager.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
-const largeText = "汉字😀".repeat(20000);
+const largeText = randomBytes(70_000).toString("base64");
 const model: Model<"cache-fixture"> = {
 	id: "cached",
 	name: "Cached fixture",
@@ -204,27 +206,28 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 		);
 		servers.push(backend);
 		const backendUrl = await listen(backend);
-		type RecordedBody = { sessionId?: string; context?: unknown; ephemeral?: boolean };
+		type RecordedBody = { sessionId?: string; context?: unknown; ephemeral?: boolean; staticContext?: unknown };
 		const requests: ({ path: string; bytes: number } & RecordedBody)[] = [];
 		let rejected = 0;
 		const proxy = createServer(async (request, response) => {
 			const chunks: Buffer[] = [];
 			for await (const chunk of request) chunks.push(Buffer.from(chunk));
 			const body = Buffer.concat(chunks);
-			const target =
-				request.url === "/api/request/chunk"
-					? (JSON.parse(body.toString("utf8")) as { target: string }).target
-					: request.url;
-			// Direct stream and session-init bodies are small enough to inspect; chunked ones are not.
-			const recorded =
-				request.url === "/api/stream" || request.url === "/api/session/init"
-					? (JSON.parse(body.toString("utf8")) as RecordedBody)
-					: undefined;
+			const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+			const path = parsedUrl.pathname;
+			const target = path === "/api/request/chunk" ? (parsedUrl.searchParams.get("t") ?? path) : path;
+			// Direct stream bodies are small enough to inspect; chunked ones are not.
+			const recorded = path === "/api/stream" ? (JSON.parse(decodePiServerBody(body)) as RecordedBody) : undefined;
 			requests.push({
-				path: request.url ?? "/",
+				path,
 				bytes: body.length,
 				...(recorded
-					? { sessionId: recorded.sessionId, context: recorded.context, ephemeral: recorded.ephemeral }
+					? {
+							sessionId: recorded.sessionId,
+							context: recorded.context,
+							ephemeral: recorded.ephemeral,
+							staticContext: recorded.staticContext,
+						}
 					: {}),
 			});
 			if (body.length > 65536) {
@@ -249,7 +252,10 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 			try {
 				const upstream = await fetch(`${backendUrl}${request.url}`, {
 					method: request.method,
-					headers: { authorization: request.headers.authorization ?? "", "content-type": "application/json" },
+					headers: {
+						authorization: request.headers.authorization ?? "",
+						"content-type": request.headers["content-type"] ?? "application/json",
+					},
 					...(body.length ? { body } : {}),
 					signal: controller.signal,
 				});
@@ -407,10 +413,13 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 				holdWarm = true;
 			},
 			rejected: () => rejected,
-			// PiServer keeps one append-only context file per session.
-			storedContext: () => {
-				const [file] = readdirSync(join(directory, "server")).filter((name) => name.endsWith(".context.jsonl"));
-				return readFileSync(join(directory, "server", file), "utf8");
+			// PiServer persists context files asynchronously; wait for the writer queue before reading.
+			storedContext: async () => {
+				return await vi.waitFor(() => {
+					const [file] = readdirSync(join(directory, "server")).filter((name) => name.endsWith(".context.jsonl"));
+					if (!file) throw new Error("Expected context JSONL file to be persisted");
+					return readFileSync(join(directory, "server", file), "utf8");
+				});
 			},
 		};
 	}
@@ -745,7 +754,7 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 		await session.prompt(largeText);
 		// The real request uploads the large prompt in chunks and records it.
 		expect(requests.some((request) => request.path === "/api/request/chunk")).toBe(true);
-		const recorded = storedContext();
+		const recorded = await storedContext();
 		const sent = requests.length;
 		await warmNow(session);
 		await warmNow(session);
@@ -759,7 +768,7 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 			expect(warm.bytes).toBeLessThan(8192);
 		}
 		// Later turns never extend a warm reply, so PiServer does not store it.
-		expect(storedContext()).toBe(recorded);
+		expect(await storedContext()).toBe(recorded);
 	});
 
 	it("keeps session naming and bug-report requests out of warming and the stored context", async () => {
@@ -776,7 +785,7 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 		await warmNow(session);
 		expect(calls[3]).toMatchObject({ warm: true });
 		expect(calls[3].context).toEqual(calls[0].context);
-		const stored = storedContext();
+		const stored = await storedContext();
 		expect(stored).toContain("real answer");
 		expect(stored).not.toContain("Name this coding session");
 		expect(stored).not.toContain("Write the bug report in Markdown");
@@ -792,10 +801,9 @@ describe("pi-client cache warming through a 65536-byte HTTP proxy", () => {
 		await runtime.streamSimple(model, ask).result();
 		const streams = requests.filter((request) => request.path === "/api/stream");
 		expect(streams.map((request) => request.ephemeral)).toEqual([undefined, true, true]);
-		expect(streams[1]).toMatchObject({ sessionId: "branch-summary", context: undefined });
-		expect(
-			requests.filter((request) => request.path === "/api/session/init").map((request) => request.sessionId),
-		).toEqual([session.sessionId]);
+		expect(streams[0]).toMatchObject({ sessionId: session.sessionId, staticContext: expect.any(Object) });
+		expect(streams[1]).toMatchObject({ sessionId: "branch-summary", context: undefined, staticContext: undefined });
+		expect(getSession(session.sessionId)).toBeDefined();
 		expect(getSession("branch-summary")).toBeUndefined();
 		expect(getSession(streams[2].sessionId!)).toBeUndefined();
 	});

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -36,14 +37,13 @@ import { clearAllSessions, getSession } from "../../pi-server/src/session-store.
 import {
 	cancelDeferredPiServer,
 	classifyPiServer,
+	compactPiServer,
 	fetchDeferredPiServer,
-	fetchPiServerModels,
 	generateImagesPiServer,
 	hashStaticContext,
 	resetAllSessionTracking,
 	streamPiServer,
 	streamRawPiServer,
-	syncPiServerTree,
 } from "../src/core/pi-server-client.ts";
 import { ChunkRequest } from "../src/core/pi-server-request.ts";
 
@@ -304,11 +304,14 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 			const chunks: Buffer[] = [];
 			for await (const chunk of req) chunks.push(Buffer.from(chunk));
 			const raw = Buffer.concat(chunks);
+			const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
 			requests.push({
-				path: req.url ?? "/",
+				path: parsedUrl.pathname,
 				bytes: raw.length,
 				target:
-					req.url === "/api/request/chunk" ? (JSON.parse(raw.toString()) as { target: string }).target : undefined,
+					parsedUrl.pathname === "/api/request/chunk"
+						? (parsedUrl.searchParams.get("t") ?? undefined)
+						: parsedUrl.pathname,
 			});
 			if (raw.length > MAX_REQUEST_BYTES) {
 				res.writeHead(413);
@@ -320,9 +323,15 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 				if (!res.writableEnded) controller.abort();
 			});
 			try {
+				const forwardHeaders: Record<string, string> = {
+					Authorization: req.headers.authorization ?? "",
+					"Content-Type": req.headers["content-type"] ?? "application/json",
+				};
+				const encoding = req.headers["x-pi-content-encoding"];
+				if (typeof encoding === "string") forwardHeaders["X-Pi-Content-Encoding"] = encoding;
 				const reply = await fetch(`${upstream}${req.url}`, {
 					method: req.method,
-					headers: { Authorization: req.headers.authorization ?? "", "Content-Type": "application/json" },
+					headers: forwardHeaders,
 					body: req.method === "POST" ? raw : undefined,
 					signal: controller.signal,
 				});
@@ -369,29 +378,42 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 		vi.unstubAllEnvs();
 	});
 
-	it("enforces the actual UTF-8 boundary and accepts exact-sized direct bodies", async () => {
+	it("enforces the actual byte boundary on POST bodies and chunks oversized payloads", async () => {
 		const request = new ChunkRequest({ serverUrl: baseUrl, authToken: "transport-token" });
-		const body = { sessionId: "boundary", staticContext: { systemPrompt: "" } };
-		body.staticContext.systemPrompt = "x".repeat(MAX_REQUEST_BYTES - Buffer.byteLength(JSON.stringify(body)));
-		expect((await request.postJson("/api/session/init", body)).status).toBe(200);
-		expect(requests[0]).toMatchObject({ path: "/api/session/init", bytes: MAX_REQUEST_BYTES });
-		body.staticContext.systemPrompt += "你";
-		expect((await request.postJson("/api/session/update", body)).status).toBe(200);
+		const smallBody = {
+			sessionId: "boundary",
+			observerId: "obs",
+			sequence: 1,
+			create: true,
+			cwd: "/w",
+			replace: [{ id: "m1", role: "user", content: "hi", timestamp: 1 }],
+			status: "idle",
+			live: { message: null, tools: [] },
+		};
+		expect((await request.postJson("/api/observer", smallBody)).status).toBe(200);
+		expect(requests[0].path).toBe("/api/observer");
+		expect(requests[0].bytes).toBeLessThanOrEqual(MAX_REQUEST_BYTES);
+		const oversizedBody = {
+			...smallBody,
+			sequence: 2,
+			create: false,
+			replace: [{ id: "m2", role: "user", content: randomBytes(70_000).toString("base64"), timestamp: 2 }],
+		};
+		expect((await request.postJson("/api/observer", oversizedBody)).status).toBe(200);
+		expect(requests.slice(1).length).toBeGreaterThan(1);
 		expect(
-			requests
-				.slice(1)
-				.every((request) => request.path === "/api/request/chunk" && request.bytes <= MAX_REQUEST_BYTES),
+			requests.slice(1).every((req) => req.path === "/api/request/chunk" && req.bytes <= MAX_REQUEST_BYTES),
 		).toBe(true);
 		expect(
-			(await fetch(`${baseUrl}/api/session/init`, { method: "POST", body: "x".repeat(MAX_REQUEST_BYTES + 1) }))
-				.status,
+			(await fetch(`${baseUrl}/api/observer`, { method: "POST", body: "x".repeat(MAX_REQUEST_BYTES + 1) })).status,
 		).toBe(413);
 	});
 
 	it("preserves large grammar tools, projected system updates, images, structured tool results, and final metadata", async () => {
+		const incompressible = randomBytes(70_000).toString("base64");
 		const grammarTool = {
 			name: "codemode",
-			description: "d".repeat(80_000),
+			description: incompressible,
 			parameters: Type.Object({ code: Type.String() }),
 			constrainedSampling: { type: "grammar" as const, variants: { openai_lark: "start: /[\\s\\S]*/" } },
 		};
@@ -542,34 +564,6 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 		);
 	});
 
-	it("keeps chat, image, and classifier catalog identities distinct and protects auth headers", async () => {
-		models.setProvider(
-			createProvider({
-				id: "operations-only",
-				models: [],
-				auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: {} }) } },
-				images: {
-					[imageModel.api]: {
-						generateImages: async () => {
-							throw new Error("Unused catalog fixture");
-						},
-					},
-				},
-			}),
-		);
-		const catalog = await fetchPiServerModels();
-		expect(catalog.models.map((model) => model.type ?? "chat")).toEqual(["chat", "image", "classifier"]);
-		expect(catalog.available).toHaveLength(3);
-		expect(catalog.providers).toEqual([
-			{ id: providerId, fetchDeferred: true, cancelDeferred: true },
-			{ id: "operations-only", fetchDeferred: false, cancelDeferred: false },
-		]);
-		expect(JSON.stringify(catalog)).not.toContain("private-model-header");
-		vi.stubEnv("FEATURE_SERVER_KEY", "");
-		expect((await fetchPiServerModels()).available).toEqual([]);
-		expect((await fetch(`${baseUrl}/api/models`)).status).toBe(401);
-	});
-
 	async function runLifecycleOperation(
 		kind: "simple" | "api" | "image" | "classifier",
 		options: ProviderRequestOptions<AnyModel>,
@@ -598,7 +592,7 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 			const responseObserved = new Promise<void>((resolve) => {
 				observed = resolve;
 			});
-			const replacement = { replaced: "你".repeat(40_000) };
+			const replacement = { replaced: randomBytes(72_000).toString("base64") };
 			let settled = false;
 			const result = runLifecycleOperation(kind, {
 				onPayload: async (payload, model) => {
@@ -624,7 +618,11 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 			release?.();
 			expect((await result).stopReason).toBe("stop");
 			expect(lifecycleStages).toEqual(["payload_before", "payload_after", "response_after"]);
-			expect(requests.some((request) => request.target === "/api/provider-callback")).toBe(true);
+			expect(
+				requests.some(
+					(request) => request.path === "/api/request/chunk" && request.target === "/api/provider-callback",
+				),
+			).toBe(true);
 			expect(requests.every((request) => request.bytes <= MAX_REQUEST_BYTES)).toBe(true);
 		},
 	);
@@ -780,10 +778,6 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 			const sessionId = `delete-${operation}`;
 			const runId = "pending";
 			const request = new ChunkRequest({ serverUrl: baseUrl, authToken: "transport-token" });
-			expect(
-				(await request.postJson("/api/session/init", { sessionId, staticContext: { systemPrompt: "fixture" } }))
-					.status,
-			).toBe(200);
 			let release: (() => void) | undefined;
 			callbackCleanupGate = new Promise<void>((resolve) => {
 				release = resolve;
@@ -797,7 +791,7 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 				runId,
 				callbacks: { onPayload: true },
 				...(operation === "stream"
-					? { model: chatModel, contextOverlay: [] }
+					? { model: chatModel, staticContext: { systemPrompt: "fixture" }, contextOverlay: [] }
 					: operation === "generate-images"
 						? { model: imageModel, context: { input: [] } }
 						: operation === "classify"
@@ -871,7 +865,7 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 			modelId: chatModel.id,
 			api: chatModel.api,
 			id: "deferred-job",
-			data: { original: "你".repeat(30_000) },
+			data: { original: randomBytes(72_000).toString("base64") },
 		};
 		const stream = await fetchDeferredPiServer(chatModel, handle, {
 			wait: 1500,
@@ -884,7 +878,7 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 		await cancelDeferredPiServer(chatModel, handle, {
 			onPayload: (payload) => {
 				expect(payload).toEqual(handle);
-				return { replacement: "你".repeat(40_000) };
+				return { replacement: randomBytes(72_000).toString("base64") };
 			},
 			onResponse: async () => {
 				responseObserved = true;
@@ -895,7 +889,9 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 			{ operation: "fetch", handle, wait: 1500, apiKey: "server-owned-fixture-key" },
 			{ operation: "cancel", handle, apiKey: "server-owned-fixture-key" },
 		]);
-		expect(requests.some((request) => request.target === "/api/cancel-deferred")).toBe(true);
+		expect(
+			requests.some((request) => request.path === "/api/request/chunk" && request.target === "/api/cancel-deferred"),
+		).toBe(true);
 		expect(requests.every((request) => request.bytes <= MAX_REQUEST_BYTES)).toBe(true);
 	});
 
@@ -912,7 +908,7 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 	it("generates images from oversized inputs with server-only auth and preserves unrestricted response size", async () => {
 		const context: ImagesContext = {
 			input: [
-				{ type: "text", text: "你".repeat(30_000) },
+				{ type: "text", text: randomBytes(72_000).toString("base64") },
 				{ type: "image", data: "A".repeat(100_000), mimeType: "image/png" },
 			],
 		};
@@ -921,19 +917,23 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 		expect(result.output[0]).toMatchObject({ data: "A".repeat(100_000) });
 		expect(imageCalls[0]).toMatchObject({ context, apiKey: "server-owned-fixture-key" });
 		expect(requests.every((request) => request.bytes <= MAX_REQUEST_BYTES)).toBe(true);
-		expect(requests.some((request) => request.target === "/api/generate-images")).toBe(true);
+		expect(
+			requests.some((request) => request.path === "/api/request/chunk" && request.target === "/api/generate-images"),
+		).toBe(true);
 	});
 
 	it("classifies oversized states with server-only auth and preserves token usage", async () => {
 		const context: ClassifierContext = {
-			state: { text: "你".repeat(40_000) },
+			state: { text: randomBytes(72_000).toString("base64") },
 			questions: { approved: { type: "bool", instructions: "Approve?", criteria: { true: "yes", false: "no" } } },
 		};
 		const result = await classifyPiServer(classifierModel, context, { temperature: 0.25 });
 		expect(result).toMatchObject({ answers: { approved: { type: "bool", probability: 0.95 } }, usage });
 		expect(classifierCalls[0]).toMatchObject({ context, apiKey: "server-owned-fixture-key", temperature: 0.25 });
 		expect(requests.every((request) => request.bytes <= MAX_REQUEST_BYTES)).toBe(true);
-		expect(requests.some((request) => request.target === "/api/classify")).toBe(true);
+		expect(
+			requests.some((request) => request.path === "/api/request/chunk" && request.target === "/api/classify"),
+		).toBe(true);
 	});
 
 	it("waits for acknowledged server image cancellation until provider cleanup finishes", async () => {
@@ -1028,7 +1028,7 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 				id: "root",
 				parentId: null,
 				timestamp: "2026-01-01T00:00:00Z",
-				message: { role: "user" as const, content: "你".repeat(40_000), timestamp: 1 },
+				message: { role: "user" as const, content: randomBytes(70_000).toString("base64"), timestamp: 1 },
 			},
 			{
 				type: "message" as const,
@@ -1045,9 +1045,19 @@ describe("upstream features over 64 KiB pi-server HTTP requests", () => {
 				message: { role: "user" as const, content: "active", timestamp: 3 },
 			},
 		];
-		await syncPiServerTree("tree", { systemPrompt: "system", messages: [] }, { entries, leafId: "active" });
-		expect(getSession("tree")?.entries).toEqual(entries);
-		expect(getSession("tree")?.leafId).toBe("active");
+		nextAssistant = resultFor(chatModel);
+		await compactPiServer(
+			chatModel,
+			{ systemPrompt: "system", messages: [] },
+			{
+				sessionId: "tree",
+				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
+				preparation: { firstKeptEntryId: "active" },
+				sessionTree: { entries, leafId: "active" },
+			},
+		);
+		expect(getSession("tree")?.entries.slice(0, 3)).toEqual(entries);
+		expect(requests.some((request) => request.path === "/api/request/chunk")).toBe(true);
 		expect(requests.every((request) => request.bytes <= MAX_REQUEST_BYTES)).toBe(true);
 	});
 

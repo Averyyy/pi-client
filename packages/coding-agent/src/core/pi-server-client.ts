@@ -14,7 +14,6 @@ import {
 	type AssistantImages,
 	type AssistantMessage,
 	type AssistantMessageEvent,
-	type AuthOperationOptions,
 	type CacheRetention,
 	type ClassifierApi,
 	type ClassifierContext,
@@ -37,24 +36,27 @@ import {
 	type ModelsApiStreamOptions,
 	type ProviderRequestOptions,
 	type ProviderStreamOptions,
-	parseStreamingJson,
 	registerSessionResourceCleanup,
 	type SimpleStreamOptions,
 	type StreamOptions,
 	type TextContent,
+	ToolCallArgumentsStream,
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import type { AntigravityCallback } from "../antigravity.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
 import type { AcpCompactionUpdate, AntigravityClient, AntigravityCompactResult } from "./antigravity-runtime.ts";
+import { notifyPiServerObserverWatching } from "./pi-server-observer.ts";
 import {
 	appendPiServerContextHash,
 	buildPiServerTreePrefixHashes,
 	hashPiServerContextJson,
+	hashPiServerContextMessage,
 	hashPiServerSessionEntries,
 	hashPiServerStaticContext,
 	PI_SERVER_EMPTY_CONTEXT_HASH,
+	type PiServerCompactTreeOp,
 	type PiServerContextDelta,
 	type PiServerContextStoreMode,
 	type PiServerProviderCallbackRequest,
@@ -80,7 +82,13 @@ function createPiServerRequest(signal?: AbortSignal): ChunkRequest {
 	});
 }
 
-const sessionStaticContextHashes = new Map<string, string>();
+interface StaticContextState {
+	hash: string;
+	systemPrompt: string | undefined;
+	tools: Context["tools"];
+}
+
+const sessionStaticContextState = new Map<string, StaticContextState>();
 const sessionTreeHashes = new Map<string, string>();
 const sessionTreeEntryCounts = new Map<string, number>();
 const sessionTreeLeafIds = new Map<string, string | null>();
@@ -103,8 +111,6 @@ interface ActivePiServerOperation {
 
 const activePiServerOperations = new Map<string, Map<string, ActivePiServerOperation>>();
 const RESPONSE_BODY_EXCERPT_CHARS = 500;
-const TRANSIENT_PI_SERVER_RETRY_DELAYS_MS = [250, 750, 1500];
-const TRANSIENT_PI_SERVER_STATUS_CODES = new Set([500, 502, 503, 504, 524, 530]);
 const PI_SERVER_RUN_RECOVERY_POLL_MS = 250;
 const DEFAULT_PI_SERVER_RUN_RECOVERY_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -123,7 +129,7 @@ function hashEntries(entries: SessionTreeEntry[]): string {
 	return hashPiServerSessionEntries(entries);
 }
 
-function getLinearTreeFromMessages(messages: Message[]): { entries: SessionTreeEntry[]; leafId: string | null } {
+function getLinearTreeFromMessages(messages: Message[]): PiServerTreeSnapshot {
 	let parentId: string | null = null;
 	const entries = messages.map((message, index): SessionTreeEntry => {
 		const id = `message-${index}`;
@@ -141,7 +147,7 @@ function getLinearTreeFromMessages(messages: Message[]): { entries: SessionTreeE
 }
 
 export function resetSessionTracking(sessionId: string): void {
-	sessionStaticContextHashes.delete(sessionId);
+	sessionStaticContextState.delete(sessionId);
 	sessionTreeHashes.delete(sessionId);
 	sessionTreeEntryCounts.delete(sessionId);
 	sessionTreeLeafIds.delete(sessionId);
@@ -154,7 +160,7 @@ registerSessionResourceCleanup((sessionId) => {
 });
 
 export function resetAllSessionTracking(): void {
-	sessionStaticContextHashes.clear();
+	sessionStaticContextState.clear();
 	sessionTreeHashes.clear();
 	sessionTreeEntryCounts.clear();
 	sessionTreeLeafIds.clear();
@@ -255,17 +261,6 @@ export async function cancelPiServerOperations(ownerSessionId: string): Promise<
 	const results = await Promise.allSettled(operations.map((operation) => cancelPiServerOperation(operation, true)));
 	const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
 	if (failure) throw failure.reason;
-}
-
-interface SessionInitResponse {
-	sessionId: string;
-	staticContextHash: string;
-	treeHash?: string;
-	messageCount: number;
-	entryCount?: number;
-	leafId?: string | null;
-	revision?: number;
-	fromCache?: boolean;
 }
 
 export interface PiServerTreeSnapshot {
@@ -373,15 +368,22 @@ class ServerSentEventParser {
 
 	feed(text: string): ServerSentEvent[] {
 		this.buffer += text;
-		const lines = this.buffer.split("\n");
-		this.buffer = lines.pop() ?? "";
-		return lines.flatMap((line) => this.consumeLine(line));
+		const events: ServerSentEvent[] = [];
+		let lineStart = 0;
+		for (;;) {
+			const newlineIndex = this.buffer.indexOf("\n", lineStart);
+			if (newlineIndex === -1) break;
+			this.consumeLine(this.buffer.slice(lineStart, newlineIndex), events);
+			lineStart = newlineIndex + 1;
+		}
+		if (lineStart > 0) this.buffer = this.buffer.slice(lineStart);
+		return events;
 	}
 
 	finish(): ServerSentEvent[] {
 		const events: ServerSentEvent[] = [];
 		if (this.buffer.length > 0) {
-			events.push(...this.consumeLine(this.buffer));
+			this.consumeLine(this.buffer, events);
 			this.buffer = "";
 		}
 		const final = this.flush();
@@ -389,21 +391,21 @@ class ServerSentEventParser {
 		return events;
 	}
 
-	private consumeLine(rawLine: string): ServerSentEvent[] {
+	private consumeLine(rawLine: string, events: ServerSentEvent[]): void {
 		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 		if (line === "") {
 			const event = this.flush();
-			return event ? [event] : [];
+			if (event) events.push(event);
+			return;
 		}
-		if (line.startsWith(":")) return [];
+		if (line.startsWith(":")) return;
 		if (line.startsWith("event:")) {
 			this.event = getServerSentEventFieldValue(line, "event");
-			return [];
+			return;
 		}
 		if (line.startsWith("data:")) {
 			this.dataLines.push(getServerSentEventFieldValue(line, "data"));
 		}
-		return [];
 	}
 
 	private flush(): ServerSentEvent | undefined {
@@ -436,11 +438,6 @@ interface PiServerAbortResponse {
 	status: "aborted" | "completed" | "failed";
 	message?: AssistantMessage;
 	executedToolResults?: ToolResultMessage[];
-}
-
-interface PiServerSyncOptions {
-	signal?: AbortSignal;
-	onHistoryReconciled?: (snapshot: PiServerHistorySnapshot) => void | Promise<void>;
 }
 
 type PiServerFailurePhase = "session_init" | "tree_sync" | "provider_stream" | "history_reconcile";
@@ -587,10 +584,6 @@ async function readPiServerCompactResponse<T>(response: Response, errorPrefix: s
 	return readPiServerJson<T>(response, errorPrefix);
 }
 
-function isAbortError(error: unknown, signal: AbortSignal | undefined): boolean {
-	return signal?.aborted === true || (error instanceof Error && error.name === "AbortError");
-}
-
 function isTransientPiServerFetchError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message : String(error);
 	return /fetch failed|network|socket hang up|terminated|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|CONNECT timeout/i.test(
@@ -613,61 +606,6 @@ function isRetryablePiServerFailure(phase: PiServerFailurePhase, error: unknown)
 	return isTransientPiServerError(error);
 }
 
-async function waitForPiServerRetry(attempt: number, signal: AbortSignal | undefined): Promise<void> {
-	await sleep(TRANSIENT_PI_SERVER_RETRY_DELAYS_MS[attempt], undefined, { signal });
-}
-
-async function postPiServerJsonWithTransientRetry<T>(
-	request: ChunkRequest,
-	endpoint: string,
-	body: unknown,
-	errorPrefix: string,
-): Promise<T> {
-	for (let attempt = 0; ; attempt++) {
-		let response: Response;
-		try {
-			response = await request.postJson(endpoint, body);
-		} catch (error) {
-			if (
-				attempt < TRANSIENT_PI_SERVER_RETRY_DELAYS_MS.length &&
-				!isAbortError(error, request.options.signal) &&
-				isTransientPiServerFetchError(error)
-			) {
-				await waitForPiServerRetry(attempt, request.options.signal);
-				continue;
-			}
-			throw error;
-		}
-
-		const bodyText = await response.text();
-		if (!response.ok) {
-			if (
-				attempt < TRANSIENT_PI_SERVER_RETRY_DELAYS_MS.length &&
-				!request.options.signal?.aborted &&
-				TRANSIENT_PI_SERVER_STATUS_CODES.has(response.status)
-			) {
-				await waitForPiServerRetry(attempt, request.options.signal);
-				continue;
-			}
-			const errorResponse = getJsonErrorResponse(bodyText);
-			if (errorResponse) {
-				throw new PiServerResponseError(
-					`${errorPrefix} (${formatResponseDetails(response, bodyText)})`,
-					errorResponse.code,
-					errorResponse.details,
-				);
-			}
-			throw new Error(`${errorPrefix} (${formatResponseDetails(response, bodyText)})`);
-		}
-
-		try {
-			return JSON.parse(bodyText) as T;
-		} catch {
-			throw new Error(`${errorPrefix} (${formatResponseDetails(response, bodyText)}; expected JSON)`);
-		}
-	}
-}
-
 async function ensurePiServerEventStream(response: Response): Promise<void> {
 	const contentType = getResponseContentType(response);
 	if (contentType.toLowerCase().split(";")[0]?.trim() === "text/event-stream") {
@@ -677,45 +615,25 @@ async function ensurePiServerEventStream(response: Response): Promise<void> {
 	throw new Error(`pi-server error: ${formatResponseDetails(response, bodyText)}; expected text/event-stream`);
 }
 
-async function ensureSessionInit(
-	sessionId: string,
-	context: Context,
-	request: ChunkRequest,
-): Promise<SessionInitResponse> {
-	const currentHash = hashStaticContext(context);
-	const previousHash = sessionStaticContextHashes.get(sessionId);
+function isStaticContextCurrent(sessionId: string, context: Context): boolean {
+	const tracked = sessionStaticContextState.get(sessionId);
+	if (!tracked) return false;
+	if (tracked.systemPrompt === context.systemPrompt && tracked.tools === context.tools) return true;
+	const hash = hashStaticContext(context);
+	if (hash !== tracked.hash) return false;
+	tracked.systemPrompt = context.systemPrompt;
+	tracked.tools = context.tools;
+	return true;
+}
 
-	if (previousHash === currentHash) {
-		return {
-			sessionId,
-			staticContextHash: previousHash,
-			messageCount: 0,
-			fromCache: true,
-		};
-	}
-
-	const staticContext = {
+function markStaticContextSent(sessionId: string, context: Context): void {
+	const tracked = sessionStaticContextState.get(sessionId);
+	if (tracked && tracked.systemPrompt === context.systemPrompt && tracked.tools === context.tools) return;
+	sessionStaticContextState.set(sessionId, {
+		hash: hashStaticContext(context),
 		systemPrompt: context.systemPrompt,
 		tools: context.tools,
-	};
-
-	const endpoint = previousHash === undefined ? "/api/session/init" : "/api/session/update";
-
-	const result = await postPiServerJsonWithTransientRetry<SessionInitResponse>(
-		request,
-		endpoint,
-		{ sessionId, staticContext },
-		"Session init failed",
-	);
-	sessionStaticContextHashes.set(sessionId, currentHash);
-	if (result.treeHash !== undefined) {
-		sessionTreeHashes.set(sessionId, result.treeHash);
-		sessionTreeLeafIds.set(sessionId, result.leafId ?? null);
-		if (result.entryCount !== undefined) {
-			sessionTreeEntryCounts.set(sessionId, result.entryCount);
-		}
-	}
-	return result;
+	});
 }
 
 function getStaticContext(context: Context) {
@@ -735,15 +653,6 @@ function markTreeSynced(sessionId: string, tree: PiServerTreeSnapshot): void {
 	} else {
 		sessionHasTemporaryTree.delete(sessionId);
 	}
-}
-
-async function postTreeJson(
-	request: ChunkRequest,
-	endpoint: string,
-	body: unknown,
-	errorPrefix: string,
-): Promise<void> {
-	await postPiServerJsonWithTransientRetry<unknown>(request, endpoint, body, errorPrefix);
 }
 
 async function fetchPiServerHistory(
@@ -829,155 +738,54 @@ function getKnownServerPrefixIds(sessionId: string, entries: SessionTreeEntry[])
 	return new Set(entries.slice(0, entryCount).map((entry) => entry.id));
 }
 
-function isRecoverableTreeDivergenceCode(code: string | undefined): boolean {
-	return code === "PARENT_ENTRY_NOT_FOUND" || code === "LEAF_ID_NOT_FOUND" || code === "ENTRY_ALREADY_EXISTS";
-}
-
-function isRecoverableMissingServerStateCode(code: string | undefined): boolean {
-	return code === "SESSION_NOT_FOUND" || code === "SESSION_NO_STATIC_CONTEXT" || isRecoverableTreeDivergenceCode(code);
-}
-
-function isRecoverableTreeDivergenceError(error: unknown): boolean {
-	if (error instanceof PiServerResponseError) {
-		return isRecoverableTreeDivergenceCode(error.code);
-	}
-	if (error && typeof error === "object" && "code" in error) {
-		return isRecoverableTreeDivergenceCode((error as { code?: string }).code);
-	}
-	return false;
-}
-
 function isRecoverableMissingServerState(response: Response, errorCode?: string): boolean {
 	if (response.status !== 400 && response.status !== 404) return false;
-	return isRecoverableMissingServerStateCode(errorCode);
-}
-
-async function syncFullPiServerTree(
-	sessionId: string,
-	context: Context,
-	tree: PiServerTreeSnapshot,
-	request: ChunkRequest,
-): Promise<void> {
-	await postTreeJson(
-		request,
-		"/api/session/tree/sync",
-		{
-			sessionId,
-			entries: tree.entries,
-			leafId: tree.leafId,
-			staticContext: getStaticContext(context),
-		},
-		"Session tree sync failed",
+	return (
+		errorCode === "SESSION_NOT_FOUND" ||
+		errorCode === "SESSION_NO_STATIC_CONTEXT" ||
+		errorCode === "PARENT_ENTRY_NOT_FOUND" ||
+		errorCode === "LEAF_ID_NOT_FOUND" ||
+		errorCode === "ENTRY_ALREADY_EXISTS"
 	);
-	markTreeSynced(sessionId, tree);
 }
 
 function shouldUseServerHistory(sessionId: string, tree: PiServerTreeSnapshot): boolean {
 	return !tree.replace && !sessionHasTemporaryTree.has(sessionId) && (sessionTreeEntryCounts.get(sessionId) ?? 0) > 0;
 }
 
-async function recoverPiServerTreeDivergence(
+function buildCompactTreeOp(
 	sessionId: string,
-	context: Context,
 	tree: PiServerTreeSnapshot,
-	request: ChunkRequest,
-	onHistoryReconciled?: (snapshot: PiServerHistorySnapshot) => void | Promise<void>,
-): Promise<PiServerHistorySnapshot | undefined> {
-	if (shouldUseServerHistory(sessionId, tree)) {
-		const snapshot = await fetchPiServerHistory(sessionId, request, tree);
-		if (snapshot && snapshot.entries.length > 0) {
-			await applyPiServerHistory(sessionId, snapshot, onHistoryReconciled);
-			return snapshot;
-		}
-	}
-
-	await syncFullPiServerTree(sessionId, context, tree, request);
-}
-
-export async function syncPiServerTree(
-	sessionId: string,
-	context: Context,
-	tree: PiServerTreeSnapshot,
-	options?: PiServerSyncOptions,
-): Promise<void> {
-	const request = createPiServerRequest(options?.signal);
-	await ensureSessionInit(sessionId, context, request);
-	const reconciled = await syncPiServerTreeWithRequest(
-		sessionId,
-		context,
-		tree,
-		request,
-		options?.onHistoryReconciled,
-	);
-	if (reconciled) {
-		throw new Error("pi-server history differed from local history; local session was reconciled to server history");
-	}
-}
-
-async function syncPiServerTreeWithRequest(
-	sessionId: string,
-	context: Context,
-	tree: PiServerTreeSnapshot,
-	request: ChunkRequest,
-	onHistoryReconciled?: (snapshot: PiServerHistorySnapshot) => void | Promise<void>,
-): Promise<PiServerHistorySnapshot | undefined> {
-	const syncTree = tree;
-	const currentHash = hashEntries(syncTree.entries);
+): { op: PiServerCompactTreeOp | undefined; targetHash: string; diverged: boolean } {
+	const targetHash = hashEntries(tree.entries);
 	const previousHash = sessionTreeHashes.get(sessionId);
 	const previousLeafId = sessionTreeLeafIds.get(sessionId);
-
-	if (!tree.replace && previousHash === currentHash) {
-		if (previousLeafId !== syncTree.leafId) {
-			try {
-				await postTreeJson(
-					request,
-					"/api/session/tree/switch",
-					{ sessionId, leafId: syncTree.leafId },
-					"Session tree switch failed",
-				);
-			} catch (error) {
-				if (!isRecoverableTreeDivergenceError(error)) {
-					throw error;
-				}
-				return recoverPiServerTreeDivergence(sessionId, context, syncTree, request, onHistoryReconciled);
-			}
-			sessionTreeLeafIds.set(sessionId, syncTree.leafId);
-		}
-		markTreeSynced(sessionId, syncTree);
-		return;
+	if (!tree.replace && previousHash === targetHash) {
+		return {
+			op: previousLeafId !== tree.leafId ? { mode: "switch", leafId: tree.leafId } : undefined,
+			targetHash,
+			diverged: false,
+		};
 	}
-
 	const syncedIds =
 		!tree.replace && !sessionHasTemporaryTree.has(sessionId)
-			? getKnownServerPrefixIds(sessionId, syncTree.entries)
+			? getKnownServerPrefixIds(sessionId, tree.entries)
 			: undefined;
 	if (syncedIds) {
-		const deltaEntries = syncTree.entries.filter((entry) => !syncedIds.has(entry.id));
+		const deltaEntries = tree.entries.filter((entry) => !syncedIds.has(entry.id));
 		if (deltaEntries.length > 0) {
-			try {
-				await postTreeJson(
-					request,
-					"/api/session/tree/append",
-					{
-						sessionId,
-						entries: deltaEntries,
-						leafId: syncTree.leafId,
-						staticContext: getStaticContext(context),
-					},
-					"Session tree append failed",
-				);
-			} catch (error) {
-				if (!isRecoverableTreeDivergenceError(error)) {
-					throw error;
-				}
-				return recoverPiServerTreeDivergence(sessionId, context, syncTree, request, onHistoryReconciled);
-			}
-			markTreeSynced(sessionId, syncTree);
-			return;
+			return {
+				op: { mode: "append", entries: deltaEntries, leafId: tree.leafId },
+				targetHash,
+				diverged: false,
+			};
 		}
 	}
-
-	return recoverPiServerTreeDivergence(sessionId, context, syncTree, request, onHistoryReconciled);
+	return {
+		op: { mode: "sync", entries: tree.entries, leafId: tree.leafId, ...(tree.replace ? { replace: true } : {}) },
+		targetHash,
+		diverged: !tree.replace && previousHash !== undefined,
+	};
 }
 
 function serializeOptions(
@@ -1087,51 +895,88 @@ export async function compactPiServer(
 	const request = createPiServerRequest(options?.signal);
 
 	try {
-		await ensureSessionInit(sessionId, context, request);
-		let tree = options?.sessionTree ?? getLinearTreeFromMessages(context.messages as Message[]);
+		let tree: PiServerTreeSnapshot = options?.sessionTree ?? getLinearTreeFromMessages(context.messages as Message[]);
 		let preparation = options?.preparation;
-		const syncTree = async () => {
-			const reconciled = await syncPiServerTreeWithRequest(
-				sessionId,
-				context,
-				tree,
-				request,
-				options?.onHistoryReconciled,
-			);
-			if (reconciled) {
-				tree = reconciled;
-				// A forced cut point belongs to the old branch. Recompute it on the authoritative tree.
+		let prep = buildCompactTreeOp(sessionId, tree);
+		if (prep.diverged && shouldUseServerHistory(sessionId, tree)) {
+			const snapshot = await fetchPiServerHistory(sessionId, request, tree);
+			if (snapshot && snapshot.entries.length > 0) {
+				await applyPiServerHistory(sessionId, snapshot, options?.onHistoryReconciled);
+				tree = snapshot;
 				preparation = undefined;
+				prep = buildCompactTreeOp(sessionId, tree);
 			}
-		};
-		await syncTree();
+		}
 
-		const makeBody = () => ({
-			sessionId,
-			runId,
-			model,
-			options: serializeOptions(options),
-			settings: options?.settings,
-			preparation,
-			customInstructions: options?.customInstructions,
-			cacheContextHash: options?.cacheContextHash,
-			cacheStaticContextHash: options?.cacheStaticContextHash,
-			cacheFallbackReason: options?.cacheFallbackReason,
-			baseTreeHash: sessionTreeHashes.get(sessionId) ?? hashEntries(tree.entries),
-			streamResponse: true,
-		});
+		let forceSync = false;
+		const makeBody = () => {
+			const includeStaticContext = forceSync || !isStaticContextCurrent(sessionId, context);
+			const treeOp = forceSync
+				? ({ mode: "sync", entries: tree.entries, leafId: tree.leafId, replace: true } as const)
+				: prep.op;
+			return {
+				sessionId,
+				runId,
+				model,
+				options: serializeOptions(options),
+				...(includeStaticContext ? { staticContext: getStaticContext(context) } : {}),
+				...(treeOp ? { tree: treeOp } : {}),
+				settings: options?.settings,
+				preparation,
+				customInstructions: options?.customInstructions,
+				cacheContextHash: options?.cacheContextHash,
+				cacheStaticContextHash: options?.cacheStaticContextHash,
+				cacheFallbackReason: options?.cacheFallbackReason,
+				baseTreeHash: prep.targetHash,
+			};
+		};
 		let response = await request.postJson("/api/session/compact", makeBody());
 		if (!response.ok) {
 			let failure = await readPiServerFailure(response);
-			if (!options?.signal?.aborted && isRecoverableMissingServerState(response, failure.code)) {
-				resetSessionTracking(sessionId);
-				await ensureSessionInit(sessionId, context, request);
-				await syncTree();
-				response = await request.postJson("/api/session/compact", makeBody());
-				if (response.ok) {
-					failure = { details: "", code: undefined };
-				} else {
-					failure = await readPiServerFailure(response);
+			if (!options?.signal?.aborted) {
+				if (
+					response.status === 409 &&
+					failure.code === "SESSION_STATE_CONFLICT" &&
+					!tree.replace &&
+					!sessionHasTemporaryTree.has(sessionId)
+				) {
+					const snapshot = await fetchPiServerHistory(sessionId, request, tree);
+					if (snapshot && snapshot.entries.length > 0) {
+						await applyPiServerHistory(sessionId, snapshot, options?.onHistoryReconciled);
+						tree = snapshot;
+						preparation = undefined;
+						prep = buildCompactTreeOp(sessionId, tree);
+					} else {
+						forceSync = true;
+					}
+					response = await request.postJson("/api/session/compact", makeBody());
+					if (response.ok) {
+						failure = { details: "", code: undefined };
+					} else {
+						failure = await readPiServerFailure(response);
+					}
+				} else if (isRecoverableMissingServerState(response, failure.code)) {
+					const canReconcile =
+						failure.code !== "SESSION_NOT_FOUND" &&
+						failure.code !== "SESSION_NO_STATIC_CONTEXT" &&
+						shouldUseServerHistory(sessionId, tree);
+					resetSessionTracking(sessionId);
+					if (canReconcile) {
+						const snapshot = await fetchPiServerHistory(sessionId, request, tree);
+						if (snapshot && snapshot.entries.length > 0) {
+							await applyPiServerHistory(sessionId, snapshot, options?.onHistoryReconciled);
+							tree = snapshot;
+							preparation = undefined;
+							prep = buildCompactTreeOp(sessionId, tree);
+						}
+					}
+					forceSync = true;
+					response = await request.postJson("/api/session/compact", makeBody());
+					if (response.ok) {
+						failure = { details: "", code: undefined };
+					} else {
+						failure = await readPiServerFailure(response);
+					}
 				}
 			}
 			if (!response.ok) {
@@ -1167,6 +1012,7 @@ export async function compactPiServer(
 		if (!result.compactionEntry || !resultEntries || resultLeafId === undefined) {
 			throw new Error("Server compaction response did not include the updated session tree");
 		}
+		markStaticContextSent(sessionId, context);
 		markTreeSynced(sessionId, { entries: resultEntries, leafId: resultLeafId });
 		return {
 			compaction: result.compaction,
@@ -1346,10 +1192,11 @@ export async function streamPiServer(
 	// Only a recorded context teaches this client which prefixes and replies PiServer holds.
 	const recordContext = contextStore === "record";
 	const contextHashes = contextStore
-		? contextMessages.map((message) => hashPiServerContextJson(JSON.stringify(message)))
+		? contextMessages.map((message) => hashPiServerContextMessage(message))
 		: undefined;
 	const contextPrefixes = contextHashes && buildPiServerContextPrefixes(contextHashes);
 	let fullContext = false;
+	const toolArguments = new Map<number, ToolCallArgumentsStream>();
 	const executedToolResults: ToolResultMessage[] = [];
 	const stream = Object.assign(createAssistantMessageEventStream(), {
 		executedToolResults: agy ? executedToolResults : undefined,
@@ -1480,7 +1327,8 @@ export async function streamPiServer(
 		};
 		try {
 			const request = createPiServerRequest(options?.signal);
-			if (!agy && !ephemeral) await ensureSessionInit(sessionId, context, request);
+			const needsStaticContext = !agy && !ephemeral && !isStaticContextCurrent(sessionId, context);
+			let forceStaticContext = false;
 			if (observeTiming) sessionInitMs = Math.round(performance.now() - startedAt);
 
 			const makeBody = () => ({
@@ -1493,6 +1341,7 @@ export async function streamPiServer(
 					options?.requestKind === "api" || options?.requestKind === "deferred"
 						? serializeApiOptions(options.apiOptions ?? {})
 						: serializeOptions(options),
+				...(needsStaticContext || forceStaticContext ? { staticContext: getStaticContext(context) } : {}),
 				requestKind: options?.requestKind,
 				deferredHandle: options?.deferredHandle,
 				observeProviderStreamEvents: options?.onProviderStreamEvent !== undefined,
@@ -1544,7 +1393,7 @@ export async function streamPiServer(
 				) {
 					resetSessionTracking(sessionId);
 					fullContext = true;
-					await ensureSessionInit(sessionId, context, request);
+					forceStaticContext = true;
 					if (observeTiming) requestStartedAt = performance.now();
 					response = await request.postJson("/api/stream", makeBody());
 					if (observeTiming) requestToHeadersMs = Math.round(performance.now() - requestStartedAt);
@@ -1561,6 +1410,9 @@ export async function streamPiServer(
 
 			await ensurePiServerEventStream(response);
 			streamOpened = true;
+			if (!agy && !ephemeral && (needsStaticContext || forceStaticContext)) {
+				markStaticContextSent(sessionId, context);
+			}
 			if (recordContext && contextHashes && contextPrefixes) {
 				rememberPiServerContext(sessionId, contextHashes, contextPrefixes);
 			}
@@ -1640,10 +1492,13 @@ export async function streamPiServer(
 						void running.finally(() => agyCallbacks.delete(running));
 						continue;
 					}
-					const proxyEvent = parseServerSentEventData(
-						serverEvent,
-						"pi-server stream",
-					) as ProxyAssistantMessageEvent;
+					const proxyEvent = parseServerSentEventData(serverEvent, "pi-server stream") as
+						| ProxyAssistantMessageEvent
+						| { type: "viewer_watching" };
+					if (proxyEvent.type === "viewer_watching") {
+						notifyPiServerObserverWatching(sessionId);
+						continue;
+					}
 					if (requireCacheRetention && cacheRetention === undefined && proxyEvent.type !== "error") {
 						observerFailed = true;
 						throw new Error("pi-server stream is missing its resolved cache policy");
@@ -1657,7 +1512,7 @@ export async function streamPiServer(
 						}
 						continue;
 					}
-					const event = processProxyEvent(proxyEvent, partial);
+					const event = processProxyEvent(proxyEvent, partial, toolArguments);
 					if (!event) continue;
 					const finalMessage =
 						event.type === "done" ? event.message : event.type === "error" ? event.error : undefined;
@@ -1848,6 +1703,7 @@ export async function streamPiServer(
 function processProxyEvent(
 	proxyEvent: ProxyAssistantMessageEvent,
 	partial: AssistantMessage,
+	toolArguments: Map<number, ToolCallArgumentsStream>,
 ): AssistantMessageEvent | undefined {
 	switch (proxyEvent.type) {
 		case "provider_stream_event":
@@ -1898,15 +1754,14 @@ function processProxyEvent(
 				id: proxyEvent.id,
 				name: proxyEvent.toolName,
 				arguments: {},
-				partialJson: "",
-			} as any;
+			};
+			toolArguments.set(proxyEvent.contentIndex, new ToolCallArgumentsStream());
 			return { type: "toolcall_start", contentIndex: proxyEvent.contentIndex, partial };
 		case "toolcall_delta": {
 			const content = partial.content[proxyEvent.contentIndex];
-			if (content?.type === "toolCall") {
-				(content as any).partialJson += proxyEvent.delta;
-				content.arguments = parseStreamingJson((content as any).partialJson) || {};
-				partial.content[proxyEvent.contentIndex] = { ...content };
+			const args = toolArguments.get(proxyEvent.contentIndex);
+			if (content?.type === "toolCall" && args !== undefined) {
+				partial.content[proxyEvent.contentIndex] = { ...content, arguments: args.append(proxyEvent.delta) };
 				return { type: "toolcall_delta", contentIndex: proxyEvent.contentIndex, delta: proxyEvent.delta, partial };
 			}
 			throw new Error("Received toolcall_delta for non-toolCall content");
@@ -1914,8 +1769,8 @@ function processProxyEvent(
 		case "toolcall_end": {
 			const content = partial.content[proxyEvent.contentIndex];
 			if (content?.type === "toolCall") {
+				toolArguments.delete(proxyEvent.contentIndex);
 				Object.assign(content, proxyEvent.toolCall);
-				delete (content as any).partialJson;
 				return { type: "toolcall_end", contentIndex: proxyEvent.contentIndex, toolCall: content, partial };
 			}
 			return undefined;
@@ -1955,17 +1810,6 @@ function serializeApiOptions(options: StreamOptions): ProviderStreamOptions {
 	return serialized;
 }
 
-export interface PiServerModelCatalog {
-	models: AnyModel[];
-	available: AnyModel[];
-	providers: { id: string; fetchDeferred: boolean; cancelDeferred: boolean }[];
-}
-
-export async function fetchPiServerModels(options?: AuthOperationOptions): Promise<PiServerModelCatalog> {
-	const response = await createPiServerRequest(options?.signal).getJson("/api/models");
-	return readPiServerJson<PiServerModelCatalog>(response, "pi-server model catalog failed");
-}
-
 export async function generateImagesPiServer(
 	model: ImageModel<ImageApi>,
 	context: ImagesContext,
@@ -1975,8 +1819,6 @@ export async function generateImagesPiServer(
 	return postPiServerModelOperation<AssistantImages, ImageModel<ImageApi>>(
 		"/api/generate-images",
 		{
-			openrouterImageEndpoint:
-				model.provider === "openrouter" && model.api === "openrouter-images" ? "/images" : undefined,
 			model,
 			context,
 			options: {

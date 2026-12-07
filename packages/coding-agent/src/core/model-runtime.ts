@@ -113,7 +113,7 @@ import {
 	resolveConfiguredModelHeaders,
 	validateExtensionProvider,
 } from "./provider-composer.ts";
-import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
+import { runWithServerCatalogBatch, withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
 	createVirtualModel,
@@ -154,6 +154,8 @@ export interface CreateModelRuntimeOptions {
 	signal?: AbortSignal;
 	/** Skip initial client catalog refresh. Remote mode still reads pi-server account snapshots. */
 	refreshOnCreate?: boolean;
+	/** Skip refresh during create() when caller refreshes immediately after loading extensions. */
+	deferInitialRefresh?: boolean;
 }
 
 export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
@@ -222,6 +224,8 @@ export class ModelRuntime implements Models {
 	private antigravityUser: string | undefined;
 	private serverAccountsSeq = 0;
 	private serverAccountsError: string | undefined;
+	private serverAccountsLoaded = false;
+	private antigravityLoaded = false;
 	private registrationRefresh: Promise<void> = Promise.resolve();
 	private readonly registrationRefreshErrors = new Map<string, string>();
 	private config: ModelConfig;
@@ -305,16 +309,18 @@ export class ModelRuntime implements Models {
 				: controller.signal
 			: options.signal;
 		try {
-			if (options.refreshOnCreate !== false) {
-				const result = await runtime.refresh({ allowNetwork: refreshFromNetwork, signal });
-				if (runtime.piServerMode && result.aborted) signal?.throwIfAborted();
-			} else if (runtime.piServerMode) {
-				const result = await runtime.refresh({
-					allowNetwork: false,
-					providers: [...runtime.builtins.keys()].filter(isPiServerAccountProvider),
-					signal,
-				});
-				if (result.aborted) signal?.throwIfAborted();
+			if (!options.deferInitialRefresh) {
+				if (options.refreshOnCreate !== false) {
+					const result = await runtime.refresh({ allowNetwork: refreshFromNetwork, signal });
+					if (runtime.piServerMode && result.aborted) signal?.throwIfAborted();
+				} else if (runtime.piServerMode) {
+					const result = await runtime.refresh({
+						allowNetwork: false,
+						providers: [...runtime.builtins.keys()].filter(isPiServerAccountProvider),
+						signal,
+					});
+					if (result.aborted) signal?.throwIfAborted();
+				}
 			}
 		} finally {
 			if (timeout) clearTimeout(timeout);
@@ -1301,7 +1307,7 @@ export class ModelRuntime implements Models {
 			...options,
 			allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
 		};
-		const result = await this.models.refresh(refreshOptions);
+		const result = await runWithServerCatalogBatch(() => this.models.refresh(refreshOptions));
 		const errors = new Map(result.errors);
 		if (refreshAntigravity && !this.piServerMode) {
 			try {
@@ -1321,17 +1327,25 @@ export class ModelRuntime implements Models {
 			}
 		}
 		// PiServer's agy catalog travels with its account snapshot, so one request covers both.
+		const forceServerAccounts = (options.force || options.refreshServerAccounts) && refreshOptions.allowNetwork;
+		const targetedProviders = Boolean(options.providers);
+		const fetchServerProviders =
+			serverProviders.length > 0 &&
+			(Boolean(forceServerAccounts) || targetedProviders || !this.serverAccountsLoaded);
+		const fetchServerAntigravity =
+			this.piServerMode &&
+			refreshAntigravity &&
+			(Boolean(forceServerAccounts) || targetedProviders || !this.antigravityLoaded);
 		const serverAntigravity = this.piServerMode && refreshAntigravity;
-		if (serverProviders.length > 0 || serverAntigravity) {
+		if (fetchServerProviders || fetchServerAntigravity) {
 			const requested: (PiServerAccountProviderId | typeof ANTIGRAVITY_PROVIDER)[] = [
 				...serverProviders,
 				...(serverAntigravity ? [ANTIGRAVITY_PROVIDER] : []),
 			];
 			try {
-				const snapshot =
-					(options.force || options.refreshServerAccounts) && refreshOptions.allowNetwork
-						? await refreshPiServerAccounts(requested.length === 1 ? requested[0] : undefined, options.signal)
-						: await readPiServerAccounts(options.signal);
+				const snapshot = forceServerAccounts
+					? await refreshPiServerAccounts(requested.length === 1 ? requested[0] : undefined, options.signal)
+					: await readPiServerAccounts(options.signal);
 				if (serverProviders.length > 0 && serverAccountsSeq === this.serverAccountsSeq) {
 					this.applyServerAccounts(snapshot);
 					for (const account of snapshot.accounts) {
@@ -1344,6 +1358,7 @@ export class ModelRuntime implements Models {
 					this.antigravityModels = snapshot.antigravity?.models ?? undefined;
 					this.antigravityError = snapshot.antigravity?.error;
 					this.antigravityUser = snapshot.antigravity?.user;
+					this.antigravityLoaded = true;
 					if (this.antigravityError) errors.set(ANTIGRAVITY_PROVIDER, new Error(this.antigravityError));
 				}
 			} catch (error) {
@@ -1394,6 +1409,7 @@ export class ModelRuntime implements Models {
 			if (this.isServerAccountProvider(account.providerId)) this.serverAccounts.set(account.providerId, account);
 		}
 		this.serverAccountsError = undefined;
+		this.serverAccountsLoaded = true;
 		this.updateModelSnapshot();
 	}
 

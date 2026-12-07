@@ -29,6 +29,8 @@ function validatePath(path: unknown): string {
 	return path;
 }
 
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 function validateBody(body: unknown): { name: string; entries: UploadEntry[] } {
 	if (typeof body !== "object" || body === null) invalid("upload body must be an object");
 	const upload = body as { name?: unknown; entries?: unknown };
@@ -59,10 +61,10 @@ function validateBody(body: unknown): { name: string; entries: UploadEntry[] } {
 			entries.push({ path, type: "directory" });
 			continue;
 		}
-		if (typeof entry.data !== "string") invalid(`file entry data must be base64: ${path}`);
-		const data = Buffer.from(entry.data, "base64");
-		if (data.toString("base64") !== entry.data) invalid(`file entry data must be valid base64: ${path}`);
-		entries.push({ path, type: "file", data });
+		if (typeof entry.data !== "string" || !BASE64_PATTERN.test(entry.data)) {
+			invalid(`file entry data must be base64: ${path}`);
+		}
+		entries.push({ path, type: "file", data: Buffer.from(entry.data, "base64") });
 	}
 
 	const rootType = entryTypes.get("");

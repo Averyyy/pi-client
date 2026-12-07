@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -31,7 +32,7 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
-const largeText = "汉字😀".repeat(20000);
+const largeText = randomBytes(70_000).toString("base64");
 const serverSecret = "private-server-retention-key";
 const model: Model<"anthropic-messages"> = {
 	id: "retention",
@@ -174,6 +175,7 @@ describe("server-authoritative cache retention over bounded HTTP", () => {
 			writeFileSync(
 				script,
 				`
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createPiServer } from ${moduleUrl("packages/pi-server/src/server.ts")};
 import { createModels, createProvider } from ${moduleUrl("packages/ai/src/models.ts")};
@@ -246,9 +248,9 @@ server.listen(0,"127.0.0.1");await once(server,"listening");process.send({kind:"
 			const chunks: Buffer[] = [];
 			for await (const chunk of request) chunks.push(Buffer.from(chunk));
 			const body = Buffer.concat(chunks);
-			const path = request.url ?? "/";
-			const target =
-				path === "/api/request/chunk" ? (JSON.parse(body.toString("utf8")) as { target: string }).target : path;
+			const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+			const path = parsedUrl.pathname;
+			const target = path === "/api/request/chunk" ? (parsedUrl.searchParams.get("t") ?? path) : path;
 			requests.push({ path, bytes: body.length });
 			if (body.length > 65536) {
 				rejected++;
@@ -256,9 +258,12 @@ server.listen(0,"127.0.0.1");await once(server,"listening");process.send({kind:"
 				return;
 			}
 			try {
-				const upstream = await fetch(`${backendUrl}${path}`, {
+				const upstream = await fetch(`${backendUrl}${request.url}`, {
 					method: request.method,
-					headers: { authorization: request.headers.authorization ?? "", "content-type": "application/json" },
+					headers: {
+						authorization: request.headers.authorization ?? "",
+						"content-type": request.headers["content-type"] ?? "application/json",
+					},
 					...(body.length ? { body } : {}),
 				});
 				const contentType = upstream.headers.get("content-type") ?? "";

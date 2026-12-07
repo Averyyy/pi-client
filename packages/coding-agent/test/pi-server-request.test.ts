@@ -1,20 +1,20 @@
+import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChunkRequest } from "../src/core/pi-server-request.ts";
+import { ChunkRequest, decodePiServerBody } from "../src/core/pi-server-request.ts";
 
-interface CapturedRequestBody {
-	requestId?: string;
-	target?: string;
-	chunkIndex?: number;
-	totalChunks?: number;
-	sha256?: string;
+function parseChunkUrl(url: string) {
+	const parsed = new URL(url);
+	return {
+		pathname: parsed.pathname,
+		id: parsed.searchParams.get("id") ?? "",
+		target: parsed.searchParams.get("t") ?? "",
+		index: Number(parsed.searchParams.get("i")),
+		total: Number(parsed.searchParams.get("n")),
+	};
 }
 
-function getNumberProperty(body: CapturedRequestBody, key: "chunkIndex" | "totalChunks"): number {
-	const value = body[key];
-	if (typeof value !== "number") {
-		throw new Error(`Expected numeric ${key}`);
-	}
-	return value;
+function makeIncompressibleText(bytes: number): string {
+	return randomBytes(bytes).toString("base64");
 }
 
 describe("ChunkRequest", () => {
@@ -23,31 +23,44 @@ describe("ChunkRequest", () => {
 		delete process.env.PI_CLIENT_MAX_REQUEST_KB;
 	});
 
-	it("routes oversized posts through chunk envelopes under the configured request size", async () => {
+	it("gzip-compresses large compressible payloads into a single direct post under limit", async () => {
 		process.env.PI_CLIENT_MAX_REQUEST_KB = "2";
-		const maxBytes = 2 * 1024;
-		const capturedRequests: {
-			url: string;
-			bodyBytes: number;
-			body: CapturedRequestBody;
-		}[] = [];
+		const capturedRequests: { url: string; contentType: string | null; body: Buffer }[] = [];
 
 		const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
-			const rawBody = (init?.body as string | undefined) ?? "";
-			const body = rawBody ? (JSON.parse(rawBody) as CapturedRequestBody) : {};
-			capturedRequests.push({ url, bodyBytes: Buffer.byteLength(rawBody, "utf-8"), body });
+			const headers = new Headers(init?.headers);
+			const raw = init?.body instanceof Uint8Array ? Buffer.from(init.body) : Buffer.from(String(init?.body ?? ""));
+			capturedRequests.push({ url, contentType: headers.get("Content-Type"), body: raw });
+			return new Response(JSON.stringify({ ok: true }), { status: 200 });
+		});
 
-			if (url.endsWith("/api/request/chunk")) {
-				const chunkIndex = getNumberProperty(body, "chunkIndex");
-				const totalChunks = getNumberProperty(body, "totalChunks");
-				if (chunkIndex !== totalChunks - 1) {
-					return new Response(
-						JSON.stringify({ received: true, requestId: body.requestId, chunkIndex, totalChunks }),
-						{
-							status: 200,
-							headers: { "Content-Type": "application/json" },
-						},
-					);
+		vi.stubGlobal("fetch", mockFetch);
+
+		const payload = { sessionId: "gzip-direct", text: "x".repeat(64 * 1024) };
+		const request = new ChunkRequest({ serverUrl: "http://pi-server.test", authToken: "token" });
+		const response = await request.postJson("/api/stream", payload);
+
+		expect(response.ok).toBe(true);
+		expect(capturedRequests).toHaveLength(1);
+		expect(capturedRequests[0].url).toBe("http://pi-server.test/api/stream");
+		expect(capturedRequests[0].contentType).toBe("application/octet-stream");
+		expect(capturedRequests[0].body.byteLength).toBeLessThan(2048);
+		expect(JSON.parse(decodePiServerBody(capturedRequests[0].body))).toEqual(payload);
+	});
+
+	it("routes oversized incompressible posts through raw binary chunks with 202 acks", async () => {
+		process.env.PI_CLIENT_MAX_REQUEST_KB = "2";
+		const maxBytes = 2 * 1024;
+		const capturedChunks: { url: string; bytes: number; data: Buffer }[] = [];
+
+		const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+			const meta = parseChunkUrl(url);
+			const data = init?.body instanceof Uint8Array ? Buffer.from(init.body) : Buffer.alloc(0);
+			capturedChunks.push({ url, bytes: data.byteLength, data });
+
+			if (meta.pathname === "/api/request/chunk") {
+				if (capturedChunks.length < meta.total) {
+					return new Response(null, { status: 202 });
 				}
 				return new Response(JSON.stringify({ ok: true }), {
 					status: 200,
@@ -60,47 +73,38 @@ describe("ChunkRequest", () => {
 
 		vi.stubGlobal("fetch", mockFetch);
 
-		const request = new ChunkRequest({ serverUrl: "http://pi-server.test", authToken: "token" });
-		const response = await request.postJson("/api/session/tree/sync", {
+		const payload = {
 			sessionId: "chunk-class-test",
-			entries: [
-				{
-					type: "message",
-					id: "u1",
-					parentId: null,
-					timestamp: "2026-01-01T00:00:00.000Z",
-					message: { role: "user", content: "x".repeat(1024 * 1024), timestamp: 1000 },
-				},
-			],
-			leafId: "u1",
-		});
+			content: makeIncompressibleText(20 * 1024),
+		};
+		const request = new ChunkRequest({ serverUrl: "http://pi-server.test", authToken: "token" });
+		const response = await request.postJson("/api/session/compact", payload);
 
 		expect(response.ok).toBe(true);
-		expect(capturedRequests.every((request) => request.bodyBytes <= maxBytes)).toBe(true);
-		expect(capturedRequests.every((request) => request.url.endsWith("/api/request/chunk"))).toBe(true);
-		expect(capturedRequests.some((request) => request.body.target === "/api/session/tree/sync")).toBe(true);
-		expect(capturedRequests.every((request) => typeof request.body.sha256 === "string")).toBe(true);
+		expect(capturedChunks.length).toBeGreaterThan(1);
+		expect(capturedChunks.every((chunk) => chunk.bytes <= maxBytes)).toBe(true);
+		expect(capturedChunks.every((chunk) => parseChunkUrl(chunk.url).pathname === "/api/request/chunk")).toBe(true);
+		expect(capturedChunks.every((chunk) => parseChunkUrl(chunk.url).target === "/api/session/compact")).toBe(true);
+
+		const ordered = capturedChunks
+			.slice()
+			.sort((left, right) => parseChunkUrl(left.url).index - parseChunkUrl(right.url).index)
+			.map((chunk) => chunk.data);
+		expect(JSON.parse(decodePiServerBody(Buffer.concat(ordered)))).toEqual(payload);
 	});
 
 	it("does not add provider timeout signals to chunk uploads", async () => {
 		process.env.PI_CLIENT_MAX_REQUEST_KB = "2";
 		const controller = new AbortController();
 		const seenSignals: (AbortSignal | null | undefined)[] = [];
+		let received = 0;
 
-		const mockFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+		const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
 			seenSignals.push(init?.signal);
-			const rawBody = (init?.body as string | undefined) ?? "";
-			const body = rawBody ? (JSON.parse(rawBody) as CapturedRequestBody) : {};
-			const chunkIndex = getNumberProperty(body, "chunkIndex");
-			const totalChunks = getNumberProperty(body, "totalChunks");
-			if (chunkIndex !== totalChunks - 1) {
-				return new Response(
-					JSON.stringify({ received: true, requestId: body.requestId, chunkIndex, totalChunks }),
-					{
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					},
-				);
+			const meta = parseChunkUrl(url);
+			received++;
+			if (received < meta.total) {
+				return new Response(null, { status: 202 });
 			}
 			return new Response(JSON.stringify({ ok: true }), {
 				status: 200,
@@ -117,7 +121,7 @@ describe("ChunkRequest", () => {
 		});
 		const response = await request.postJson("/api/stream", {
 			sessionId: "chunk-timeout-test",
-			content: "x".repeat(1024 * 1024),
+			content: makeIncompressibleText(20 * 1024),
 		});
 
 		expect(response.ok).toBe(true);
@@ -131,36 +135,30 @@ describe("ChunkRequest", () => {
 		let maxActiveRequests = 0;
 		const receivedChunks = new Set<number>();
 
-		const mockFetch = vi.fn(async (_url: string, init?: RequestInit) => {
-			const rawBody = (init?.body as string | undefined) ?? "";
-			const body = JSON.parse(rawBody) as CapturedRequestBody;
-			const chunkIndex = getNumberProperty(body, "chunkIndex");
-			const totalChunks = getNumberProperty(body, "totalChunks");
+		const mockFetch = vi.fn(async (url: string) => {
+			const meta = parseChunkUrl(url);
 			activeRequests++;
 			maxActiveRequests = Math.max(maxActiveRequests, activeRequests);
 			await new Promise<void>((resolve) => {
 				setTimeout(resolve, 5);
 			});
 			activeRequests--;
-			receivedChunks.add(chunkIndex);
-			if (receivedChunks.size === totalChunks) {
+			receivedChunks.add(meta.index);
+			if (receivedChunks.size === meta.total) {
 				return new Response(JSON.stringify({ ok: true }), {
 					status: 200,
 					headers: { "Content-Type": "application/json" },
 				});
 			}
-			return new Response(JSON.stringify({ received: true, requestId: body.requestId, chunkIndex, totalChunks }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
+			return new Response(null, { status: 202 });
 		});
 
 		vi.stubGlobal("fetch", mockFetch);
 
 		const request = new ChunkRequest({ serverUrl: "http://pi-server.test", authToken: "token" });
-		const response = await request.postJson("/api/session/tree/sync", {
+		const response = await request.postJson("/api/session/compact", {
 			sessionId: "chunk-parallel-test",
-			content: "x".repeat(1024 * 1024),
+			content: makeIncompressibleText(24 * 1024),
 		});
 
 		expect(response.ok).toBe(true);

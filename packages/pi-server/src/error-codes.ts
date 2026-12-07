@@ -34,21 +34,3 @@ export class PiServerError extends Error {
 		this.details = details;
 	}
 }
-
-export function isRecoverableTreeDivergenceCode(code: PiServerErrorCode | undefined): boolean {
-	return (
-		code === PiServerErrorCode.PARENT_ENTRY_NOT_FOUND ||
-		code === PiServerErrorCode.LEAF_ID_NOT_FOUND ||
-		code === PiServerErrorCode.ENTRY_ALREADY_EXISTS
-	);
-}
-
-export function isRecoverableMissingServerStateCode(code: PiServerErrorCode | undefined): boolean {
-	return (
-		code === PiServerErrorCode.SESSION_NOT_FOUND ||
-		code === PiServerErrorCode.SESSION_NO_STATIC_CONTEXT ||
-		code === PiServerErrorCode.PARENT_ENTRY_NOT_FOUND ||
-		code === PiServerErrorCode.LEAF_ID_NOT_FOUND ||
-		code === PiServerErrorCode.ENTRY_ALREADY_EXISTS
-	);
-}

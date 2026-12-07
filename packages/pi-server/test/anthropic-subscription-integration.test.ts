@@ -366,12 +366,6 @@ describe("Anthropic subscription wire requests", () => {
 			timestamp: new Date(index * 1000).toISOString(),
 			message: { role: "user", content, timestamp: index * 1000 },
 		}));
-		const sync = await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId: "compact", entries, leafId: "u1" }),
-		});
-		expect(sync.status).toBe(200);
 		const response = await fetch(`${baseUrl}/api/session/compact`, {
 			method: "POST",
 			headers,
@@ -379,6 +373,7 @@ describe("Anthropic subscription wire requests", () => {
 				sessionId: "compact",
 				model,
 				options: { apiKey: oauth },
+				tree: { mode: "sync", entries, leafId: "u1" },
 				settings: { enabled: true, reserveTokens: 1024, keepRecentTokens: 0 },
 				preparation: { firstKeptEntryId: "u1" },
 			}),

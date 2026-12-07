@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -25,6 +26,7 @@ import { createEventBus } from "../src/core/event-bus.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { streamPiServerAntigravity } from "../src/core/pi-server-client.ts";
 import { closePiServerObserver } from "../src/core/pi-server-observer.ts";
+import { decodePiServerBody } from "../src/core/pi-server-request.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -293,7 +295,8 @@ describe("Antigravity ACP", () => {
 		);
 		const requests: {
 			path: string;
-			body?: { target?: string; providerId?: string; contextOverlay?: unknown[] };
+			target?: string;
+			body?: { providerId?: string; contextOverlay?: unknown[] };
 			bytes: number;
 		}[] = [];
 		let released = false;
@@ -302,19 +305,26 @@ describe("Antigravity ACP", () => {
 				const chunks: Buffer[] = [];
 				for await (const chunk of request) chunks.push(Buffer.from(chunk));
 				const body = Buffer.concat(chunks);
-				const path = request.url!;
+				const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+				const path = parsedUrl.pathname;
+				const target = path === "/api/request/chunk" ? (parsedUrl.searchParams.get("t") ?? undefined) : undefined;
 				requests.push({
 					path,
+					target,
 					bytes: body.byteLength,
-					body: body.byteLength ? JSON.parse(body.toString("utf8")) : undefined,
+					body:
+						body.byteLength && path !== "/api/request/chunk" ? JSON.parse(decodePiServerBody(body)) : undefined,
 				});
 				if (body.byteLength > 65_536) {
 					response.writeHead(413).end();
 					return;
 				}
-				const upstream = await fetch(`${backendUrl}${path}`, {
+				const upstream = await fetch(`${backendUrl}${request.url}`, {
 					method: request.method,
-					headers: { authorization: request.headers.authorization ?? "", "content-type": "application/json" },
+					headers: {
+						authorization: request.headers.authorization ?? "",
+						"content-type": request.headers["content-type"] ?? "application/json",
+					},
 					...(body.byteLength ? { body } : {}),
 				});
 				response.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") ?? "" });
@@ -358,7 +368,7 @@ describe("Antigravity ACP", () => {
 		const discoveryRequests = trace().length;
 		const model = runtime.getModel(providerId, "gemini-test")!;
 		expect(model.contextWindow).toBe(50_000);
-		const largeToolValue = "工具😀".repeat(7_000);
+		const largeToolValue = randomBytes(72_000).toString("base64");
 		const execute = vi.fn(async (_id: string, params: { key: string }) => ({
 			content: [{ type: "text" as const, text: `Found ${params.key}` }],
 			details: { found: params.key },
@@ -416,7 +426,7 @@ describe("Antigravity ACP", () => {
 			expect(session.messages.findLast((message) => message.role === "assistant")).toMatchObject({
 				stopReason: "stop",
 			});
-			const largePrompt = "漢字😀".repeat(7_000);
+			const largePrompt = randomBytes(72_000).toString("base64");
 			await session.prompt(largePrompt);
 			await session.prompt("follow-up");
 			expect(execute).toHaveBeenCalledExactlyOnceWith(
@@ -433,13 +443,11 @@ describe("Antigravity ACP", () => {
 				{ type: "text", text: `gemini-test: ${largePrompt}` },
 				{ type: "text", text: "gemini-test: follow-up" },
 			]);
+			expect(requests.some(({ path, target }) => path === "/api/request/chunk" && target === "/api/stream")).toBe(
+				true,
+			);
 			expect(
-				requests.some(({ path, body }) => path === "/api/request/chunk" && body?.target === "/api/stream"),
-			).toBe(true);
-			expect(
-				requests.some(
-					({ path, body }) => path === "/api/request/chunk" && body?.target === "/api/provider-callback",
-				),
+				requests.some(({ path, target }) => path === "/api/request/chunk" && target === "/api/provider-callback"),
 			).toBe(true);
 			expect(requests.every(({ bytes }) => bytes <= 65_536)).toBe(true);
 			// Each turn uploads only the new prompt; PiServer already holds the reply and the relayed tool result.
@@ -563,20 +571,24 @@ describe("Antigravity ACP", () => {
 				const chunks: Buffer[] = [];
 				for await (const chunk of request) chunks.push(Buffer.from(chunk));
 				const body = Buffer.concat(chunks);
+				const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
 				const upstream = await fetch(`${backendUrl}${request.url}`, {
 					method: request.method,
-					headers: { authorization: request.headers.authorization ?? "", "content-type": "application/json" },
+					headers: {
+						authorization: request.headers.authorization ?? "",
+						"content-type": request.headers["content-type"] ?? "application/json",
+					},
 					...(body.byteLength ? { body } : {}),
 				});
-				if (request.url === "/api/stream") {
-					streams.push(JSON.parse(body.toString("utf8")));
+				if (parsedUrl.pathname === "/api/stream") {
+					streams.push(JSON.parse(decodePiServerBody(body)));
 					statuses.push(upstream.status);
 				}
 				response.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") ?? "" });
 				response.flushHeaders();
 				if (upstream.body) for await (const chunk of upstream.body) response.write(chunk);
 				response.end();
-				if (request.url === "/api/antigravity/release") released = upstream.ok;
+				if (parsedUrl.pathname === "/api/antigravity/release") released = upstream.ok;
 			} catch (error) {
 				if (response.headersSent) response.destroy(error as Error);
 				else response.writeHead(500).end(String(error));

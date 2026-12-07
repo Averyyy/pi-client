@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPiServer } from "../src/server.ts";
-import { clearAllSessions, getSession } from "../src/session-store.ts";
+import { clearAllSessions, getSession, replaceSessionTree } from "../src/session-store.ts";
 import { unlockViewer } from "../src/viewer-auth.ts";
 import { ViewerStore } from "../src/viewer-store.ts";
 import type { ThreadSummary, ViewerMessage, ViewerProject, ViewerRound, ViewerThread } from "../src/viewer-types.ts";
@@ -120,10 +120,19 @@ describe("server thread viewer", () => {
 		expect((await fetch(`${base}/viewer/api/projects`, { headers: bearer })).status).toBe(401);
 		expect(
 			(
-				await fetch(`${base}/api/session/init`, {
+				await fetch(`${base}/api/observer`, {
 					method: "POST",
 					headers: { Cookie: authCookie },
-					body: JSON.stringify({ sessionId: "forbidden" }),
+					body: JSON.stringify({
+						sessionId: "forbidden",
+						observerId: "forbidden",
+						sequence: 1,
+						create: true,
+						cwd: "/work",
+						replace: [],
+						status: "idle",
+						live: { message: null, tools: [] },
+					}),
 				})
 			).status,
 		).toBe(401);
@@ -289,17 +298,25 @@ describe("server thread viewer", () => {
 
 	it("streams explicit activity, thinking and tools without modifying durable provider trees", async () => {
 		const authCookie = await cookie();
-		await fetch(`${base}/api/session/sync`, {
-			method: "POST",
-			headers: { ...bearer, "Content-Type": "application/json" },
-			body: JSON.stringify({
-				sessionId: "live",
-				messages: [{ role: "user", content: "provider tree", timestamp: 1000 }],
-			}),
-		});
+		replaceSessionTree(
+			"live",
+			[
+				{
+					type: "message",
+					id: "live-u",
+					parentId: null,
+					timestamp: new Date(1000).toISOString(),
+					message: { role: "user", content: "provider tree", timestamp: 1000 },
+				},
+			],
+			"live-u",
+		);
 		const durable = structuredClone(getSession("live"));
 		const connection = await connect("live");
-		await observe("live", connection, { cwd: "/work/live", replace: [message("u")], status: "idle" });
+		const unwatched = await (
+			await observe("live", connection, { cwd: "/work/live", replace: [message("u")], status: "idle" })
+		).json();
+		expect(unwatched).toEqual({ accepted: true, watching: false });
 		const controller = new AbortController();
 		controllers.push(controller);
 		const events = new Events(
@@ -311,22 +328,25 @@ describe("server thread viewer", () => {
 		const snapshot = await events.next();
 		expect(snapshot?.event).toBe("snapshot");
 		expect((snapshot?.data.rounds as ViewerRound[])[0].id).toBe("u");
-		await observe("live", connection, {
-			status: "running",
-			live: {
-				message: {
-					id: "a",
-					role: "assistant",
-					timestamp: 1000,
-					phase: "commentary",
-					content: [
-						{ type: "thinking", thinking: "Current reasoning" },
-						{ type: "text", text: "Inspecting", phase: "commentary" },
-					],
+		const watched = await (
+			await observe("live", connection, {
+				status: "running",
+				live: {
+					message: {
+						id: "a",
+						role: "assistant",
+						timestamp: 1000,
+						phase: "commentary",
+						content: [
+							{ type: "thinking", thinking: "Current reasoning" },
+							{ type: "text", text: "Inspecting", phase: "commentary" },
+						],
+					},
+					tools: [{ id: "call", name: "read", arguments: { path: "x" }, status: "running" }],
 				},
-				tools: [{ id: "call", name: "read", arguments: { path: "x" }, status: "running" }],
-			},
-		});
+			})
+		).json();
+		expect(watched).toEqual({ accepted: true, watching: true });
 		const update = await events.next();
 		expect(update?.event).toBe("update");
 		expect((update?.data.thread as ViewerThread).status).toBe("running");
@@ -406,26 +426,34 @@ describe("server thread viewer", () => {
 
 	it("preserves legacy archives as unassigned with no inferred activity or cwd", async () => {
 		const authCookie = await cookie();
-		await fetch(`${base}/api/session/sync`, {
-			method: "POST",
-			headers: { ...bearer, "Content-Type": "application/json" },
-			body: JSON.stringify({
-				sessionId: "old",
-				messages: [{ role: "user", content: "Current working directory: C:/not-metadata", timestamp: 1000 }],
-			}),
-		});
+		replaceSessionTree(
+			"old",
+			[
+				{
+					type: "message",
+					id: "old-u",
+					parentId: null,
+					timestamp: new Date(1000).toISOString(),
+					message: { role: "user", content: "Current working directory: C:/not-metadata", timestamp: 1000 },
+				},
+			],
+			"old-u",
+		);
 		const response = (await (await viewer("threads/old", authCookie)).json()) as { thread: ViewerThread };
 		expect(response.thread).toMatchObject({ status: "unknown", cwd: null, projectId: "unassigned", legacy: true });
 		expect(response.thread.title).toBe("Current working directory: C:/not-metadata");
 		const rounds = (await (await viewer("threads/old/rounds", authCookie)).json()) as { rounds: ViewerRound[] };
 		expect(rounds.rounds[0].messages[0].content).toBe("Current working directory: C:/not-metadata");
-		await fetch(`${base}/api/session/append`, {
-			method: "POST",
-			headers: { ...bearer, "Content-Type": "application/json" },
-			body: JSON.stringify({
-				sessionId: "old",
-				messages: [
-					{
+		replaceSessionTree(
+			"old",
+			[
+				...getSession("old")!.entries,
+				{
+					type: "message",
+					id: "old-a",
+					parentId: "old-u",
+					timestamp: new Date(2000).toISOString(),
+					message: {
 						role: "assistant",
 						content: [
 							{
@@ -439,11 +467,24 @@ describe("server thread viewer", () => {
 								textSignature: JSON.stringify({ v: 1, id: "f", phase: "final_answer" }),
 							},
 						],
+						api: "openai-completions",
+						provider: "openai",
+						model: "gpt-4o",
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
 						timestamp: 2000,
 					},
-				],
-			}),
-		});
+				},
+			],
+			"old-a",
+		);
 		const phased = (await (await viewer("threads/old/rounds", authCookie)).json()) as { rounds: ViewerRound[] };
 		expect(phased.rounds[0].messages[1]).toMatchObject({
 			phase: "final_answer",

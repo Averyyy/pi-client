@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import type {
@@ -25,15 +26,22 @@ import {
 	resetSessionTracking,
 	streamPiServer,
 	streamRawPiServer,
-	syncPiServerTree,
 } from "../src/core/pi-server-client.ts";
 import { hashPiServerSessionEntries } from "../src/core/pi-server-protocol.ts";
+import { decodePiServerBody } from "../src/core/pi-server-request.ts";
 
 type JsonObject = Record<string, unknown>;
 
-function parseJsonObject(rawBody: string): JsonObject {
+function parseJsonObject(rawBody?: RequestInit["body"] | null): JsonObject {
 	if (!rawBody) return {};
-	const parsed = JSON.parse(rawBody) as unknown;
+	const text =
+		typeof rawBody === "string"
+			? rawBody
+			: rawBody instanceof Uint8Array
+				? decodePiServerBody(Buffer.from(rawBody))
+				: "";
+	if (!text) return {};
+	const parsed = JSON.parse(text) as unknown;
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		throw new Error("Expected JSON object request body");
 	}
@@ -179,8 +187,7 @@ describe("pi-server-client", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
-					if (url.endsWith("/api/session/init")) return Response.json({ sessionId: body.sessionId });
+					const body = parseJsonObject(init?.body);
 					if (url.endsWith("/api/stream")) {
 						streamBody = body;
 						return makeMockResponse([{ type: "done", reason: "stop", message }]);
@@ -445,600 +452,150 @@ describe("pi-server-client", () => {
 		expect(hashStaticContext(ctx1)).not.toContain("You are helpful");
 	});
 
-	it("syncs the tree once, then appends only new entries", async () => {
+	it("syncs tree inline on first compact, then appends only new entries", async () => {
 		const capturedBodies: { url: string; body: JsonObject }[] = [];
 		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
 		const entries = baseTree().slice(0, 2);
-		const nextEntry = messageEntry("u2", "a1", textMessage("two", 3000));
+		const firstCompact = compactionEntry("c1", "a1", "first summary", "a1");
+		const nextEntry = messageEntry("u2", "c1", textMessage("two", 3000));
+		const secondCompact = compactionEntry("c2", "u2", "second summary", "u2");
 
+		let compactCall = 0;
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				capturedBodies.push({ url, body });
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}),
-		);
-
-		await syncPiServerTree("tree-append", context, { entries, leafId: "a1" });
-		capturedBodies.length = 0;
-		await syncPiServerTree("tree-append", context, { entries: [...entries, nextEntry], leafId: "u2" });
-
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual(["/api/session/tree/append"]);
-		expect(capturedBodies[0].body.entries).toEqual([nextEntry]);
-		expect(capturedBodies[0].body.leafId).toBe("u2");
-	});
-
-	it("preserves full compacted tree history before full tree sync", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = [
-			messageEntry("u1", null, textMessage("one", 1000)),
-			messageEntry("a1", "u1", assistantMessage("first answer", 2000)),
-			messageEntry("u2", "a1", textMessage("two", 3000)),
-			messageEntry("a2", "u2", assistantMessage("second answer", 4000)),
-			compactionEntry("c1", "a2", "summary of one", "u2"),
-			messageEntry("u3", "c1", textMessage("three", 5000)),
-		];
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 6 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}),
-		);
-
-		await syncPiServerTree("compacted-tree-sync", context, { entries, leafId: "u3" });
-
-		const treeSync = capturedBodies.find((request) => request.url.endsWith("/api/session/tree/sync"));
-		expect(treeSync).toBeDefined();
-		const syncedEntries = treeSync!.body.entries as Array<{ id: string; parentId: string | null }>;
-		expect(syncedEntries.map((entry) => entry.id)).toEqual(entries.map((entry) => entry.id));
-		expect(syncedEntries.map((entry) => entry.parentId)).toEqual(entries.map((entry) => entry.parentId));
-		expect(treeSync!.body.leafId).toBe("u3");
-	});
-
-	it("skips initial tree sync when pi-server reports a matching persisted tree hash", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = baseTree().slice(0, 2);
-		const nextEntry = messageEntry("u2", "a1", textMessage("two", 3000));
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-				if (url.endsWith("/api/session/tree/append")) {
-					return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
+				compactCall++;
+				if (compactCall === 1) {
+					return makeCompactEventStreamResponse({
+						success: true,
+						compaction: { summary: "first summary", firstKeptEntryId: "a1", tokensBefore: 10 },
+						compactionEntry: firstCompact,
+						entries: [...entries, firstCompact],
+						leafId: "c1",
+						messages: [],
 					});
 				}
-				return new Response(
-					JSON.stringify({
-						sessionId: body.sessionId,
-						staticContextHash: "hash-persisted",
-						treeHash: hashEntries(entries),
-						leafId: "a1",
-						entryCount: entries.length,
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}),
-		);
-
-		await syncPiServerTree("persisted-tree", context, { entries, leafId: "a1" });
-		await syncPiServerTree("persisted-tree", context, { entries: [...entries, nextEntry], leafId: "u2" });
-
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/init",
-			"/api/session/tree/append",
-		]);
-		expect(capturedBodies[1].body.entries).toEqual([nextEntry]);
-	});
-
-	it("appends after pi-server init reports a known persisted tree prefix", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = baseTree().slice(0, 2);
-		const nextEntry = messageEntry("u2", "a1", textMessage("two", 3000));
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-				if (url.endsWith("/api/session/init")) {
-					return new Response(
-						JSON.stringify({
-							sessionId: body.sessionId,
-							staticContextHash: "hash-persisted-prefix",
-							treeHash: hashEntries(entries),
-							leafId: "a1",
-							entryCount: entries.length,
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
+				return makeCompactEventStreamResponse({
+					success: true,
+					compaction: { summary: "second summary", firstKeptEntryId: "u2", tokensBefore: 10 },
+					compactionEntry: secondCompact,
+					entries: [...entries, firstCompact, nextEntry, secondCompact],
+					leafId: "c2",
+					messages: [],
 				});
 			}),
 		);
 
-		await syncPiServerTree("persisted-tree-prefix", context, { entries: [...entries, nextEntry], leafId: "u2" });
+		await compactPiServer(testModel, context, { sessionId: "tree-append", sessionTree: { entries, leafId: "a1" } });
+		capturedBodies.length = 0;
+		await compactPiServer(testModel, context, {
+			sessionId: "tree-append",
+			sessionTree: { entries: [...entries, firstCompact, nextEntry], leafId: "u2" },
+		});
 
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/init",
-			"/api/session/tree/append",
-		]);
-		expect(capturedBodies[1].body.entries).toEqual([nextEntry]);
+		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual(["/api/session/compact"]);
+		expect(capturedBodies[0].body.staticContext).toBeUndefined();
+		expect(capturedBodies[0].body.tree).toEqual({ mode: "append", entries: [nextEntry], leafId: "u2" });
 	});
 
-	it("switches persisted server tree leaf without reuploading entries after tracking resets", async () => {
+	it("switches tree leaf inline without reuploading entries during compaction", async () => {
 		const capturedBodies: { url: string; body: JsonObject }[] = [];
 		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
 		const entries = baseTree();
+		const serverEntry = compactionEntry("c0", "u2", "prior", "u2");
+		const switchedCompact = compactionEntry("c1", "a1", "summary", "a1");
 
+		let compactCall = 0;
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				capturedBodies.push({ url, body });
-				if (url.endsWith("/api/session/init")) {
-					return new Response(
-						JSON.stringify({
-							sessionId: body.sessionId,
-							staticContextHash: "hash-persisted-switch",
-							treeHash: hashEntries(entries),
-							leafId: "u2",
-							entryCount: entries.length,
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}),
-		);
-
-		await syncPiServerTree("persisted-tree-switch", context, { entries, leafId: "a1" });
-
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/init",
-			"/api/session/tree/switch",
-		]);
-		expect(capturedBodies[1].body).toEqual({ sessionId: "persisted-tree-switch", leafId: "a1" });
-	});
-
-	it("reconciles server history instead of full-syncing over a different non-empty server tree", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const serverEntries = baseTree().slice(0, 2);
-		const localEntries = [messageEntry("local-u1", null, textMessage("local one", 1000))];
-		let reconciled: { entries: SessionTreeEntry[]; leafId: string | null } | undefined;
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-				if (url.endsWith("/api/session/init")) {
-					return new Response(
-						JSON.stringify({
-							sessionId: body.sessionId,
-							staticContextHash: "hash-server",
-							treeHash: hashEntries(serverEntries),
-							leafId: "a1",
-							entryCount: serverEntries.length,
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				if (new URL(url).pathname === "/api/session/server-authoritative/history") {
-					return new Response(
-						JSON.stringify({
-							sessionId: "server-authoritative",
-							treeHash: hashEntries(serverEntries),
-							entryCount: serverEntries.length,
-							leafId: "a1",
-							entries: serverEntries,
-							messages: [textMessage("one", 1000), assistantMessage("first answer", 2000)],
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				return new Response("unexpected request", { status: 500 });
-			}),
-		);
-
-		await expect(
-			syncPiServerTree(
-				"server-authoritative",
-				context,
-				{ entries: localEntries, leafId: "local-u1" },
-				{
-					onHistoryReconciled: (snapshot) => {
-						reconciled = { entries: snapshot.entries, leafId: snapshot.leafId };
-					},
-				},
-			),
-		).rejects.toThrow("pi-server history differed");
-
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/init",
-			"/api/session/server-authoritative/history",
-		]);
-		expect(reconciled).toEqual({ entries: serverEntries, leafId: "a1" });
-	});
-
-	it("rebuilds the server tree when incremental append finds missing server state", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = baseTree().slice(0, 2);
-		const nextEntry = messageEntry("u2", "a1", textMessage("two", 3000));
-		let rejectNextAppend = false;
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-
-				if (new URL(url).pathname === "/api/session/tree-rebuild/history") {
-					return new Response(JSON.stringify({ error: "session not found", code: "SESSION_NOT_FOUND" }), {
-						status: 404,
-						headers: { "Content-Type": "application/json" },
+				compactCall++;
+				if (compactCall === 1) {
+					return makeCompactEventStreamResponse({
+						success: true,
+						compaction: { summary: "prior", firstKeptEntryId: "u2", tokensBefore: 10 },
+						compactionEntry: serverEntry,
+						entries: [...entries, serverEntry],
+						leafId: "c0",
+						messages: [],
 					});
 				}
-
-				if (url.endsWith("/api/session/tree/append") && rejectNextAppend) {
-					return new Response(
-						JSON.stringify({ error: "localized tree divergence", code: "PARENT_ENTRY_NOT_FOUND" }),
-						{
-							status: 400,
-							headers: { "Content-Type": "application/json" },
-						},
-					);
-				}
-
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
+				return makeCompactEventStreamResponse({
+					success: true,
+					compaction: { summary: "switched", firstKeptEntryId: "a1", tokensBefore: 10 },
+					compactionEntry: switchedCompact,
+					entries: [...entries, serverEntry, switchedCompact],
+					leafId: "c1",
+					messages: [],
 				});
 			}),
 		);
 
-		await syncPiServerTree("tree-rebuild", context, { entries, leafId: "a1" });
-		capturedBodies.length = 0;
-		rejectNextAppend = true;
-		await syncPiServerTree("tree-rebuild", context, { entries: [...entries, nextEntry], leafId: "u2" });
-
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/tree/append",
-			"/api/session/tree-rebuild/history",
-			"/api/session/tree/sync",
-		]);
-		expect(capturedBodies[2].body.entries).toEqual([...entries, nextEntry]);
-		expect(capturedBodies[2].body.leafId).toBe("u2");
-	});
-
-	it("reconciles server history instead of full-syncing after tree switch divergence", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = baseTree();
-		const serverEntries = baseTree().slice(0, 2);
-		let rejectSwitch = false;
-		let reconciled: { entries: SessionTreeEntry[]; leafId: string | null } | undefined;
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-
-				if (new URL(url).pathname === "/api/session/tree-switch-divergence/history") {
-					return new Response(
-						JSON.stringify({
-							sessionId: "tree-switch-divergence",
-							treeHash: hashEntries(serverEntries),
-							entryCount: serverEntries.length,
-							leafId: "a1",
-							entries: serverEntries,
-							messages: [textMessage("one", 1000), assistantMessage("first answer", 2000)],
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-
-				if (url.endsWith("/api/session/tree/switch") && rejectSwitch) {
-					return new Response(JSON.stringify({ error: "localized leaf divergence", code: "LEAF_ID_NOT_FOUND" }), {
-						status: 400,
-						headers: { "Content-Type": "application/json" },
-					});
-				}
-
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}),
-		);
-
-		await syncPiServerTree("tree-switch-divergence", context, { entries, leafId: "u2" });
-		capturedBodies.length = 0;
-		rejectSwitch = true;
-
-		await expect(
-			syncPiServerTree(
-				"tree-switch-divergence",
-				context,
-				{ entries, leafId: "a1" },
-				{
-					onHistoryReconciled: (snapshot) => {
-						reconciled = { entries: snapshot.entries, leafId: snapshot.leafId };
-					},
-				},
-			),
-		).rejects.toThrow("pi-server history differed");
-
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/tree/switch",
-			"/api/session/tree-switch-divergence/history",
-		]);
-		expect(reconciled).toEqual({ entries: serverEntries, leafId: "a1" });
-	});
-
-	it("replaces a temporary full-sync tree with the real session tree", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const temporaryEntry = messageEntry("pending-0", null, textMessage("pending", 1000));
-		const entries = baseTree().slice(0, 2);
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-				return new Response(
-					JSON.stringify({
-						sessionId: body.sessionId,
-						leafId: body.leafId,
-						treeHash: hashEntries((body.entries as SessionTreeEntry[] | undefined) ?? []),
-						entryCount: Array.isArray(body.entries) ? body.entries.length : 0,
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}),
-		);
-
-		await syncPiServerTree("temporary-tree", context, {
-			entries: [temporaryEntry],
-			leafId: temporaryEntry.id,
-			replace: true,
+		const firstResult = await compactPiServer(testModel, context, {
+			sessionId: "tree-switch",
+			sessionTree: { entries, leafId: "u2" },
 		});
 		capturedBodies.length = 0;
+		await compactPiServer(testModel, context, {
+			sessionId: "tree-switch",
+			sessionTree: { entries: firstResult.entries, leafId: "a1" },
+		});
 
-		await syncPiServerTree("temporary-tree", context, { entries, leafId: "a1" });
-
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual(["/api/session/tree/sync"]);
-		expect(capturedBodies[0].body.entries).toEqual(entries);
+		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual(["/api/session/compact"]);
+		expect(capturedBodies[0].body.tree).toEqual({ mode: "switch", leafId: "a1" });
 	});
 
-	it("does not mark tree sync successful after an HTML proxy failure", async () => {
-		const capturedPaths: string[] = [];
+	it("does not mark compact staticContext sent after an HTML proxy failure", async () => {
+		const capturedBodies: { path: string; body: JsonObject }[] = [];
 		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
 		const entries = baseTree().slice(0, 2);
-		let treeSyncAttempts = 0;
+		const serverEntry = compactionEntry("c1", "a1", "summary", "a1");
+		let attempts = 0;
 
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				const path = new URL(url).pathname;
-				capturedPaths.push(path);
-
-				if (path === "/api/session/tree/sync") {
-					treeSyncAttempts++;
-					if (treeSyncAttempts === 1) {
-						return new Response("<html>Cloudflare 520</html>", {
-							status: 520,
-							headers: { "Content-Type": "text/html; charset=utf-8" },
-						});
-					}
+				capturedBodies.push({ path, body });
+				attempts++;
+				if (attempts === 1) {
+					return new Response("<html>Cloudflare 520</html>", {
+						status: 520,
+						headers: { "Content-Type": "text/html; charset=utf-8" },
+					});
 				}
-
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 2 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
+				return makeCompactEventStreamResponse({
+					success: true,
+					compaction: { summary: "summary", firstKeptEntryId: "a1", tokensBefore: 10 },
+					compactionEntry: serverEntry,
+					entries: [...entries, serverEntry],
+					leafId: "c1",
+					messages: [],
 				});
 			}),
 		);
 
-		let error: unknown;
-		try {
-			await syncPiServerTree("html-tree-failure", context, { entries, leafId: "a1" });
-		} catch (caught) {
-			error = caught;
-		}
-
-		expect(error).toBeInstanceOf(Error);
-		const message = (error as Error).message;
-		expect(message).toContain("Session tree sync failed");
-		expect(message).toContain("520");
-		expect(message).toContain("server error");
-		expect(message).toContain("content-type: text/html; charset=utf-8");
-		expect(message).toContain("body excerpt: <html>Cloudflare 520</html>");
-		expect(message).not.toContain("Unexpected token");
-
-		await syncPiServerTree("html-tree-failure", context, { entries, leafId: "a1" });
-
-		expect(treeSyncAttempts).toBe(2);
-		expect(capturedPaths).toEqual(["/api/session/init", "/api/session/tree/sync", "/api/session/tree/sync"]);
-	});
-
-	it("does not mark tree append successful after a proxy failure", async () => {
-		const capturedRequests: { path: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = baseTree().slice(0, 2);
-		const nextEntry = messageEntry("u2", "a1", textMessage("two", 3000));
-		let appendAttempts = 0;
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				const path = new URL(url).pathname;
-				capturedRequests.push({ path, body });
-
-				if (path === "/api/session/tree/append") {
-					appendAttempts++;
-					if (appendAttempts === 1) {
-						return new Response("<html>Cloudflare 520</html>", {
-							status: 520,
-							headers: { "Content-Type": "text/html" },
-						});
-					}
-				}
-
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}),
-		);
-
-		await syncPiServerTree("append-proxy-failure", context, { entries, leafId: "a1" });
 		await expect(
-			syncPiServerTree("append-proxy-failure", context, { entries: [...entries, nextEntry], leafId: "u2" }),
-		).rejects.toThrow("Session tree append failed");
-		await syncPiServerTree("append-proxy-failure", context, { entries: [...entries, nextEntry], leafId: "u2" });
-
-		const appendRequests = capturedRequests.filter((request) => request.path === "/api/session/tree/append");
-		expect(appendRequests).toHaveLength(2);
-		expect(
-			appendRequests.every((request) => JSON.stringify(request.body.entries) === JSON.stringify([nextEntry])),
-		).toBe(true);
-	});
-
-	it("retries transient Cloudflare tree append failures", async () => {
-		const capturedRequests: { path: string; body: JsonObject }[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = baseTree().slice(0, 2);
-		const nextEntry = messageEntry("u2", "a1", textMessage("two", 3000));
-		let appendAttempts = 0;
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				const path = new URL(url).pathname;
-				capturedRequests.push({ path, body });
-
-				if (path === "/api/session/tree/append") {
-					appendAttempts++;
-					if (appendAttempts === 1) {
-						return new Response(JSON.stringify({ error: "CONNECT timeout" }), {
-							status: 502,
-							statusText: "Bad Gateway",
-							headers: { "Content-Type": "application/json" },
-						});
-					}
-				}
-
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
+			compactPiServer(testModel, context, {
+				sessionId: "html-compact-failure",
+				sessionTree: { entries, leafId: "a1" },
 			}),
-		);
+		).rejects.toThrow("520");
 
-		await syncPiServerTree("append-cloudflare-timeout", context, { entries, leafId: "a1" });
-		await syncPiServerTree("append-cloudflare-timeout", context, { entries: [...entries, nextEntry], leafId: "u2" });
+		await compactPiServer(testModel, context, {
+			sessionId: "html-compact-failure",
+			sessionTree: { entries, leafId: "a1" },
+		});
 
-		const appendRequests = capturedRequests.filter((request) => request.path === "/api/session/tree/append");
-		expect(appendRequests).toHaveLength(2);
-		expect(
-			appendRequests.every((request) => JSON.stringify(request.body.entries) === JSON.stringify([nextEntry])),
-		).toBe(true);
-	});
-
-	it("rejects non-JSON successful tree sync responses before marking sync state", async () => {
-		const capturedPaths: string[] = [];
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		const entries = baseTree().slice(0, 2);
-		let treeSyncAttempts = 0;
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				const path = new URL(url).pathname;
-				capturedPaths.push(path);
-
-				if (path === "/api/session/tree/sync") {
-					treeSyncAttempts++;
-					if (treeSyncAttempts === 1) {
-						return new Response("<html>not json</html>", {
-							status: 200,
-							headers: { "Content-Type": "text/html" },
-						});
-					}
-				}
-
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 2 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}),
-		);
-
-		await expect(syncPiServerTree("non-json-tree-success", context, { entries, leafId: "a1" })).rejects.toThrow(
-			"expected JSON",
-		);
-
-		await syncPiServerTree("non-json-tree-success", context, { entries, leafId: "a1" });
-
-		expect(treeSyncAttempts).toBe(2);
-		expect(capturedPaths).toEqual(["/api/session/init", "/api/session/tree/sync", "/api/session/tree/sync"]);
-	});
-
-	it("switches pi-server tree leaf without uploading entries after the tree is already synced", async () => {
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const entries = baseTree();
-
-		vi.stubGlobal(
-			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 3 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}),
-		);
-
-		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		await syncPiServerTree("tree-switch", context, { entries, leafId: "u2" });
-		capturedBodies.length = 0;
-		await syncPiServerTree("tree-switch", context, { entries, leafId: "a1" });
-
-		expect(capturedBodies).toHaveLength(1);
-		expect(new URL(capturedBodies[0].url).pathname).toBe("/api/session/tree/switch");
-		expect(capturedBodies[0].body).toEqual({ sessionId: "tree-switch", leafId: "a1" });
+		expect(attempts).toBe(2);
+		expect(capturedBodies[0].body.staticContext).toEqual({ systemPrompt: "You are helpful.", tools: undefined });
+		expect(capturedBodies[1].body.staticContext).toEqual({ systemPrompt: "You are helpful.", tools: undefined });
+		expect(capturedBodies[1].body.tree).toEqual({ mode: "sync", entries, leafId: "a1" });
 	});
 
 	it("cancels an owned stream with one terminal acknowledgement", async () => {
@@ -1309,37 +866,26 @@ describe("pi-server-client", () => {
 
 	it("does not count request chunk upload time against the LLM timeout", async () => {
 		process.env.PI_CLIENT_MAX_REQUEST_KB = "2";
-		const capturedBodies: { url: string; body: JsonObject }[] = [];
-		const entries = [messageEntry("u1", null, textMessage("x".repeat(1024 * 1024), 1000))];
+		const capturedChunks: string[] = [];
+		const entries = [messageEntry("u1", null, textMessage(randomBytes(8_192).toString("base64"), 1000))];
 
 		vi.stubGlobal(
 			"fetch",
-			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
-				capturedBodies.push({ url, body });
-
-				if (url.endsWith("/api/request/chunk")) {
+			vi.fn(async (url: string) => {
+				const parsedUrl = new URL(url);
+				if (parsedUrl.pathname === "/api/request/chunk") {
 					await sleep(5);
-					const index = body.chunkIndex;
-					const total = body.totalChunks;
-					if (typeof index !== "number" || typeof total !== "number") {
+					const target = parsedUrl.searchParams.get("t") ?? "";
+					capturedChunks.push(target);
+					const index = Number(parsedUrl.searchParams.get("i"));
+					const total = Number(parsedUrl.searchParams.get("n"));
+					if (!Number.isInteger(index) || !Number.isInteger(total)) {
 						throw new Error("Expected numeric chunk index and total");
 					}
 					if (index !== total - 1) {
-						return new Response(
-							JSON.stringify({
-								received: true,
-								requestId: body.requestId,
-								chunkIndex: index,
-								totalChunks: total,
-							}),
-							{
-								status: 200,
-								headers: { "Content-Type": "application/json" },
-							},
-						);
+						return new Response(null, { status: 202 });
 					}
-					if (body.target === "/api/stream") {
+					if (target === "/api/stream") {
 						return makeMockResponse([
 							{ type: "start" },
 							{
@@ -1355,7 +901,7 @@ describe("pi-server-client", () => {
 					});
 				}
 
-				if (url.endsWith("/api/stream")) {
+				if (parsedUrl.pathname === "/api/stream") {
 					return makeMockResponse([
 						{ type: "start" },
 						{ type: "text_start", contentIndex: 0 },
@@ -1369,7 +915,7 @@ describe("pi-server-client", () => {
 					]);
 				}
 
-				return new Response(JSON.stringify({ sessionId: body.sessionId, leafId: body.leafId, entryCount: 0 }), {
+				return new Response(JSON.stringify({ sessionId: "chunk-timeout", leafId: "u1", entryCount: 0 }), {
 					status: 200,
 					headers: { "Content-Type": "application/json" },
 				});
@@ -1378,7 +924,7 @@ describe("pi-server-client", () => {
 
 		const stream = await streamPiServer(
 			testModel,
-			{ systemPrompt: "You are helpful.", messages: [textMessage("x".repeat(1024 * 1024), 1000)] },
+			{ systemPrompt: "You are helpful.", messages: [textMessage(randomBytes(8_192).toString("base64"), 1000)] },
 			{ sessionId: "chunk-timeout", sessionTree: { entries, leafId: "u1" }, timeoutMs: 1 },
 		);
 		const events: object[] = [];
@@ -1386,11 +932,8 @@ describe("pi-server-client", () => {
 			events.push(event);
 		}
 
-		const chunkTargets = capturedBodies
-			.filter((request) => request.url.endsWith("/api/request/chunk"))
-			.map((request) => request.body.target);
-		expect(chunkTargets).toContain("/api/stream");
-		expect(chunkTargets).not.toContain("/api/session/tree/sync");
+		expect(capturedChunks).toContain("/api/stream");
+		expect(capturedChunks).not.toContain("/api/session/tree/sync");
 		expect(events.some((event) => (event as { type?: string }).type === "done")).toBe(true);
 	});
 
@@ -1435,12 +978,9 @@ describe("pi-server-client", () => {
 			// Drain the provider stream.
 		}
 
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/init",
-			"/api/stream",
-		]);
-		expect(capturedBodies[1].body.contextOverlay).toEqual(projectedMessages);
-		expect(capturedBodies[1].body).not.toHaveProperty("entries");
+		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual(["/api/stream"]);
+		expect(capturedBodies[0].body.contextOverlay).toEqual(projectedMessages);
+		expect(capturedBodies[0].body).not.toHaveProperty("entries");
 	});
 
 	it("reports HTML stream proxy failures with response details", async () => {
@@ -1608,20 +1148,20 @@ describe("pi-server-client", () => {
 	it("rebuilds missing server state once when streaming after a pi-server restart", async () => {
 		const capturedBodies: { url: string; body: JsonObject }[] = [];
 		const entries = baseTree().slice(0, 1);
-		let streamCount = 0;
 
+		let failMissingContext = false;
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				capturedBodies.push({ url, body });
 
 				if (url.endsWith("/api/stream")) {
-					streamCount++;
-					if (streamCount === 1) {
+					if (failMissingContext) {
+						failMissingContext = false;
 						return new Response(
 							JSON.stringify({
-								error: "Session has no static context. Initialize with /api/session/init first.",
+								error: "Session has no static context. Supply staticContext in /api/stream.",
 								code: "SESSION_NO_STATIC_CONTEXT",
 							}),
 							{ status: 400, headers: { "Content-Type": "application/json" } },
@@ -1649,8 +1189,15 @@ describe("pi-server-client", () => {
 		);
 
 		const context: Context = { systemPrompt: "You are helpful.", messages: [textMessage("one", 1000)] };
-		await syncPiServerTree("stream-restart", context, { entries, leafId: "u1" });
+		const seedStream = await streamPiServer(testModel, context, {
+			sessionId: "stream-restart",
+			sessionTree: { entries, leafId: "u1" },
+		});
+		for await (const _ of seedStream) {
+			// Drain initial stream so staticContext is marked sent.
+		}
 		capturedBodies.length = 0;
+		failMissingContext = true;
 
 		const stream = await streamPiServer(testModel, context, {
 			sessionId: "stream-restart",
@@ -1661,74 +1208,73 @@ describe("pi-server-client", () => {
 			events.push(event);
 		}
 
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/stream",
-			"/api/session/init",
-			"/api/stream",
-		]);
+		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual(["/api/stream", "/api/stream"]);
+		expect(capturedBodies[0].body.staticContext).toBeUndefined();
+		expect(capturedBodies[1].body.staticContext).toEqual({ systemPrompt: "You are helpful.", tools: undefined });
 		expect(events.some((event) => (event as { type?: string }).type === "done")).toBe(true);
 	});
 
-	it("chunks oversized tree sync requests under the configured request size", async () => {
+	it("chunks oversized compact requests under the configured request size", async () => {
 		process.env.PI_CLIENT_MAX_REQUEST_KB = "2";
 		const maxBytes = 2 * 1024;
-		const capturedRequests: { url: string; bodyBytes: number; body: JsonObject }[] = [];
-		const entries = [messageEntry("u1", null, textMessage("x".repeat(1024 * 1024), 1000))];
+		const capturedRequests: { pathname: string; target: string | null; bodyBytes: number }[] = [];
+		const entries = [messageEntry("u1", null, textMessage(randomBytes(8_192).toString("base64"), 1000))];
+		const serverEntry = compactionEntry("c1", "u1", "summary", "u1");
 
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const rawBody = (init?.body as string | undefined) ?? "";
-				const body = parseJsonObject(rawBody);
-				capturedRequests.push({ url, bodyBytes: Buffer.byteLength(rawBody, "utf-8"), body });
+				const parsedUrl = new URL(url);
+				const bodyBytes =
+					typeof init?.body === "string"
+						? Buffer.byteLength(init.body, "utf-8")
+						: init?.body instanceof Uint8Array
+							? init.body.byteLength
+							: 0;
+				const target = parsedUrl.searchParams.get("t");
+				capturedRequests.push({ pathname: parsedUrl.pathname, target, bodyBytes });
 
-				if (url.endsWith("/api/request/chunk")) {
-					if (typeof body.chunkIndex !== "number" || typeof body.totalChunks !== "number") {
+				if (parsedUrl.pathname === "/api/request/chunk") {
+					const index = Number(parsedUrl.searchParams.get("i"));
+					const total = Number(parsedUrl.searchParams.get("n"));
+					if (!Number.isInteger(index) || !Number.isInteger(total)) {
 						throw new Error("Chunk request is missing numeric index/total");
 					}
-					if (body.chunkIndex !== body.totalChunks - 1) {
-						return new Response(
-							JSON.stringify({
-								received: true,
-								requestId: body.requestId,
-								chunkIndex: body.chunkIndex,
-								totalChunks: body.totalChunks,
-							}),
-							{
-								status: 200,
-								headers: { "Content-Type": "application/json" },
-							},
-						);
+					if (index !== total - 1) {
+						return new Response(null, { status: 202 });
 					}
 				}
 
-				return new Response(JSON.stringify({ sessionId: "chunk-tree", leafId: "u1", entryCount: 1 }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
+				return makeCompactEventStreamResponse({
+					success: true,
+					compaction: { summary: "summary", firstKeptEntryId: "u1", tokensBefore: 10 },
+					compactionEntry: serverEntry,
+					entries: [...entries, serverEntry],
+					leafId: "c1",
+					messages: [],
 				});
 			}),
 		);
 
-		await syncPiServerTree(
-			"chunk-tree",
+		await compactPiServer(
+			testModel,
 			{ systemPrompt: "You are helpful.", messages: [] },
-			{ entries, leafId: "u1" },
+			{ sessionId: "chunk-tree", sessionTree: { entries, leafId: "u1" } },
 		);
 
 		expect(capturedRequests.every((request) => request.bodyBytes <= maxBytes)).toBe(true);
-		expect(capturedRequests.some((request) => request.url.endsWith("/api/request/chunk"))).toBe(true);
-		expect(capturedRequests.some((request) => request.body.target === "/api/session/tree/sync")).toBe(true);
-		expect(capturedRequests.some((request) => request.url.endsWith("/api/session/sync"))).toBe(false);
+		expect(capturedRequests.some((request) => request.pathname === "/api/request/chunk")).toBe(true);
+		expect(capturedRequests.some((request) => request.target === "/api/session/compact")).toBe(true);
 	});
 
-	it("syncs the tree before server-side compact", async () => {
+	it("inlines static context and session tree in one compact request", async () => {
 		const capturedBodies: { url: string; body: JsonObject }[] = [];
 		const entries = baseTree();
 
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				capturedBodies.push({ url, body });
 
 				if (url.endsWith("/api/session/compact")) {
@@ -1759,12 +1305,9 @@ describe("pi-server-client", () => {
 			{ sessionId: "compact-tree", apiKey: "sk-client", sessionTree: { entries, leafId: "u2" } },
 		);
 
-		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/init",
-			"/api/session/tree/sync",
-			"/api/session/compact",
-		]);
-		expect(capturedBodies[1].body.entries).toEqual(entries);
+		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual(["/api/session/compact"]);
+		expect(capturedBodies[0].body.staticContext).toEqual({ systemPrompt: "You are helpful.", tools: undefined });
+		expect(capturedBodies[0].body.tree).toEqual({ mode: "sync", entries, leafId: "u2" });
 	});
 
 	it("uses compact tree patches when the server returns a delta response", async () => {
@@ -1854,8 +1397,6 @@ describe("pi-server-client", () => {
 			{ sessionId: "compact-tree-stream", apiKey: "sk-client", sessionTree: { entries, leafId: "u2" } },
 		);
 
-		const compactBody = capturedBodies.find((request) => request.url.endsWith("/api/session/compact"))?.body;
-		expect(compactBody?.streamResponse).toBe(true);
 		expect(result.entries).toEqual([...entries, serverEntry]);
 		expect(result.leafId).toBe("c1");
 	});
@@ -1944,12 +1485,24 @@ describe("pi-server-client", () => {
 		const localEntries = [messageEntry("local-u1", null, textMessage("local one", 1000))];
 		let reconciled: { entries: SessionTreeEntry[]; leafId: string | null } | undefined;
 
+		let compactCalls = 0;
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				capturedBodies.push({ url, body });
 				if (url.endsWith("/api/session/compact")) {
+					compactCalls++;
+					if (compactCalls === 1) {
+						return new Response(
+							JSON.stringify({
+								error: "Session tree diverged from server history",
+								code: "SESSION_STATE_CONFLICT",
+							}),
+							{ status: 409, headers: { "Content-Type": "application/json" } },
+						);
+					}
+					expect(body.tree).toBeUndefined();
 					expect(body.baseTreeHash).toBe(hashEntries(serverEntries));
 					expect(body.preparation).toBeUndefined();
 					const entry = compactionEntry("c1", "a1", "summary", "a1");
@@ -1958,19 +1511,6 @@ describe("pi-server-client", () => {
 						compactionEntry: entry,
 						treePatch: { entriesFrom: serverEntries.length, entries: [entry], leafId: "c1", revision: 2 },
 					});
-				}
-
-				if (url.endsWith("/api/session/init")) {
-					return new Response(
-						JSON.stringify({
-							sessionId: body.sessionId,
-							staticContextHash: "hash-compact-diverged",
-							treeHash: hashEntries(serverEntries),
-							leafId: "a1",
-							entryCount: serverEntries.length,
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
 				}
 
 				if (new URL(url).pathname === "/api/session/compact-diverged/history") {
@@ -2004,7 +1544,7 @@ describe("pi-server-client", () => {
 		).resolves.toMatchObject({ entries: [...serverEntries, compactionEntry("c1", "a1", "summary", "a1")] });
 
 		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
-			"/api/session/init",
+			"/api/session/compact",
 			"/api/session/compact-diverged/history",
 			"/api/session/compact",
 		]);
@@ -2025,7 +1565,7 @@ describe("pi-server-client", () => {
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				capturedBodies.push({ url, body });
 
 				if (url.endsWith("/api/session/compact")) {
@@ -2053,27 +1593,28 @@ describe("pi-server-client", () => {
 			{ sessionId: "compact-pruned-tree", apiKey: "sk-client", sessionTree: { entries, leafId: "u3" } },
 		);
 
-		const treeSync = capturedBodies.find((request) => request.url.endsWith("/api/session/tree/sync"));
-		expect(treeSync).toBeDefined();
-		const syncedEntries = treeSync!.body.entries as Array<{ id: string; parentId: string | null }>;
-		expect(syncedEntries.map((entry) => entry.id)).toEqual(entries.map((entry) => entry.id));
-		expect(syncedEntries.map((entry) => entry.parentId)).toEqual(entries.map((entry) => entry.parentId));
+		const compactReq = capturedBodies.find((request) => request.url.endsWith("/api/session/compact"));
+		expect(compactReq).toBeDefined();
+		const treeOp = compactReq!.body.tree as { mode: string; entries: Array<{ id: string; parentId: string | null }> };
+		expect(treeOp.mode).toBe("sync");
+		expect(treeOp.entries.map((entry) => entry.id)).toEqual(entries.map((entry) => entry.id));
+		expect(treeOp.entries.map((entry) => entry.parentId)).toEqual(entries.map((entry) => entry.parentId));
 	});
 
 	it("rebuilds missing server state once when compacting after a pi-server restart", async () => {
 		const capturedBodies: { url: string; body: JsonObject }[] = [];
 		const entries = baseTree();
-		let compactCount = 0;
+		let failNotFound = false;
 
 		vi.stubGlobal(
 			"fetch",
 			vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				const body = parseJsonObject(init?.body);
 				capturedBodies.push({ url, body });
 
 				if (url.endsWith("/api/session/compact")) {
-					compactCount++;
-					if (compactCount === 1) {
+					if (failNotFound) {
+						failNotFound = false;
 						return new Response(JSON.stringify({ error: "session not found", code: "SESSION_NOT_FOUND" }), {
 							status: 404,
 							headers: { "Content-Type": "application/json" },
@@ -2098,21 +1639,32 @@ describe("pi-server-client", () => {
 		);
 
 		const context: Context = { systemPrompt: "You are helpful.", messages: [] };
-		await syncPiServerTree("compact-restart", context, { entries, leafId: "u2" });
+		const initial = await compactPiServer(testModel, context, {
+			sessionId: "compact-restart",
+			apiKey: "sk-client",
+			sessionTree: { entries, leafId: "u2" },
+		});
 		capturedBodies.length = 0;
+		failNotFound = true;
 
 		const result = await compactPiServer(testModel, context, {
 			sessionId: "compact-restart",
 			apiKey: "sk-client",
-			sessionTree: { entries, leafId: "u2" },
+			sessionTree: { entries: initial.entries, leafId: initial.leafId },
 		});
 
 		expect(result.compaction.summary).toBe("summary");
 		expect(capturedBodies.map((request) => new URL(request.url).pathname)).toEqual([
 			"/api/session/compact",
-			"/api/session/init",
-			"/api/session/tree/sync",
 			"/api/session/compact",
 		]);
+		expect(capturedBodies[0].body.staticContext).toBeUndefined();
+		expect(capturedBodies[1].body.staticContext).toEqual({ systemPrompt: "You are helpful.", tools: undefined });
+		expect(capturedBodies[1].body.tree).toEqual({
+			mode: "sync",
+			entries: initial.entries,
+			leafId: initial.leafId,
+			replace: true,
+		});
 	});
 });

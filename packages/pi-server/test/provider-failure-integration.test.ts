@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { createPiServer } from "../src/server.ts";
-import { clearAllSessions } from "../src/session-store.ts";
+import { clearAllSessions, setStaticContext } from "../src/session-store.ts";
 
 vi.mock("@earendil-works/pi-agent-core", async (importOriginal) => ({
 	...(await importOriginal<typeof AgentCore>()),
@@ -61,7 +61,7 @@ describe("provider failure logging", () => {
 		const address = server.address();
 		if (!address || typeof address === "string") throw new Error("Missing server address");
 		base = `http://127.0.0.1:${address.port}`;
-		await post("/api/session/init", { sessionId, staticContext: { systemPrompt: "secret prompt" } });
+		setStaticContext(sessionId, { systemPrompt: "secret prompt" });
 	});
 
 	afterEach(async () => {
@@ -190,7 +190,7 @@ describe("provider failure logging", () => {
 		expect(diagnostic).not.toHaveBeenCalled();
 	});
 
-	it.each([false, true])("logs compaction result failure with streaming=%s", async (streamResponse) => {
+	it("logs compaction result failure", async () => {
 		const entries = ["u1", "u2"].map((id, index) => ({
 			type: "message",
 			id,
@@ -198,7 +198,6 @@ describe("provider failure logging", () => {
 			timestamp: new Date(index).toISOString(),
 			message: { role: "user", content: "History", timestamp: index },
 		}));
-		await post("/api/session/tree/sync", { sessionId, entries, leafId: "u2" });
 		vi.mocked(compactLegacy).mockResolvedValue({
 			ok: false,
 			error: new CompactionError("summarization_failed", "secret failure"),
@@ -208,7 +207,7 @@ describe("provider failure logging", () => {
 				sessionId,
 				model,
 				runId: "compact",
-				streamResponse,
+				tree: { mode: "sync", entries, leafId: "u2" },
 				settings: { enabled: true, reserveTokens: 100, keepRecentTokens: 1 },
 			})
 		).text();

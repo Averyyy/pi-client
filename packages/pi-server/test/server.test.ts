@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import type { Server } from "node:http";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import type * as AgentCore from "@earendil-works/pi-agent-core";
-import { compactLegacy as compactAgentCore } from "@earendil-works/pi-agent-core";
+import { compactLegacy as compactAgentCore, type SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
@@ -21,8 +21,17 @@ import { registerApiProvider, registerFauxProvider, resetApiProviders } from "@e
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { compactLegacy as realCompactLegacy } from "../../agent/src/harness/compaction/compaction.ts";
 import { stream as streamAnthropic } from "../../ai/src/api/anthropic-messages.ts";
+import { PublicModelCatalog } from "../src/public-model-catalog.ts";
 import { createPiServer, type ServerConfig, startServer } from "../src/server.ts";
-import { clearAllSessions, getSession } from "../src/session-store.ts";
+import { flushPersistedSessions, savePersistedSession } from "../src/session-persistence.ts";
+import {
+	appendSessionEntries,
+	clearAllSessions,
+	getSession,
+	replaceSessionTree,
+	setStaticContext,
+	switchSessionLeaf,
+} from "../src/session-store.ts";
 
 vi.mock("@earendil-works/pi-agent-core", async (importOriginal) => {
 	const actual = await importOriginal<typeof AgentCore>();
@@ -153,8 +162,17 @@ function registerCleanupGateProvider(message: AssistantMessage): {
 	};
 }
 
-function sha256(value: string): string {
-	return createHash("sha256").update(value).digest("hex");
+function parseCompactSseResult(raw: string): ServerResponse {
+	let parsed: ServerResponse | undefined;
+	for (const line of raw.split("\n")) {
+		if (line.startsWith("data: ")) {
+			parsed = JSON.parse(line.slice(6)) as ServerResponse;
+		}
+	}
+	if (!parsed) {
+		throw new Error(`Expected SSE data frame in compact response: ${raw}`);
+	}
+	return parsed;
 }
 
 type CompactResult = Awaited<ReturnType<typeof compactAgentCore>>;
@@ -345,12 +363,22 @@ describe("pi-server HTTP", () => {
 
 				const sessionId = `host-${host}`;
 				const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-				const init = await fetch(`${hostBaseUrl}/api/session/init`, {
+				setStaticContext(sessionId, { systemPrompt: host });
+				const obs = await fetch(`${hostBaseUrl}/api/observer`, {
 					method: "POST",
 					headers,
-					body: JSON.stringify({ sessionId, staticContext: { systemPrompt: host } }),
+					body: JSON.stringify({
+						sessionId,
+						observerId: "host-test",
+						sequence: 1,
+						create: true,
+						cwd: "/w",
+						replace: [],
+						status: "idle",
+						live: { message: null, tools: [] },
+					}),
 				});
-				expect(init.status).toBe(200);
+				expect(obs.status).toBe(200);
 
 				const history = await fetch(`${hostBaseUrl}/api/session/${sessionId}/history`, {
 					headers: { Authorization: "Bearer test-token" },
@@ -399,12 +427,22 @@ describe("pi-server HTTP", () => {
 
 			const sessionId = "ipv6-session";
 			const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-			const init = await fetch(`${base}/api/session/init`, {
+			setStaticContext(sessionId, { systemPrompt: "ipv6" });
+			const obs = await fetch(`${base}/api/observer`, {
 				method: "POST",
 				headers,
-				body: JSON.stringify({ sessionId, staticContext: { systemPrompt: "ipv6" } }),
+				body: JSON.stringify({
+					sessionId,
+					observerId: "ipv6-test",
+					sequence: 1,
+					create: true,
+					cwd: "/w",
+					replace: [],
+					status: "idle",
+					live: { message: null, tools: [] },
+				}),
 			});
-			expect(init.status).toBe(200);
+			expect(obs.status).toBe(200);
 			const history = await fetch(`${base}/api/session/${sessionId}/history`, {
 				headers: { Authorization: "Bearer test-token" },
 			});
@@ -452,22 +490,38 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("rejects requests without auth token when configured", async () => {
-		const res = await fetch(`${baseUrl}/api/session/init`, {
+		const res = await fetch(`${baseUrl}/api/observer`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ sessionId: "test" }),
+			body: JSON.stringify({
+				sessionId: "test",
+				observerId: "o",
+				sequence: 1,
+				cwd: "/w",
+				status: "idle",
+				live: { message: null, tools: [] },
+			}),
 		});
 		expect(res.status).toBe(401);
 	});
 
 	it("accepts requests with correct auth token", async () => {
-		const res = await fetch(`${baseUrl}/api/session/init`, {
+		const res = await fetch(`${baseUrl}/api/observer`, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				Authorization: "Bearer test-token",
 			},
-			body: JSON.stringify({ sessionId: "test-auth" }),
+			body: JSON.stringify({
+				sessionId: "test-auth",
+				observerId: "o",
+				sequence: 1,
+				create: true,
+				cwd: "/w",
+				replace: [],
+				status: "idle",
+				live: { message: null, tools: [] },
+			}),
 		});
 		expect(res.status).toBe(200);
 	});
@@ -527,29 +581,30 @@ describe("pi-server HTTP", () => {
 		expect(await result).toContain("provider result");
 	});
 
-	it("initializes session with static context", async () => {
-		const res = await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "test-init",
-				staticContext: {
-					systemPrompt: "You are helpful.",
-					tools: [],
-				},
-			}),
+	it("returns 404 for removed legacy session and model routes", async () => {
+		for (const route of [
+			"/api/session/init",
+			"/api/session/update",
+			"/api/session/sync",
+			"/api/session/append",
+			"/api/session/tree/sync",
+			"/api/session/tree/append",
+			"/api/session/tree/switch",
+		]) {
+			const res = await fetch(`${baseUrl}${route}`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+				body: "{}",
+			});
+			expect(res.status).toBe(404);
+		}
+		const modelsRes = await fetch(`${baseUrl}/api/models`, {
+			headers: { Authorization: "Bearer test-token" },
 		});
-		expect(res.status).toBe(200);
-		const body = (await res.json()) as ServerResponse;
-		expect(body.sessionId).toBe("test-init");
-		expect(body.staticContextHash).toBeTruthy();
-		expect(body.messageCount).toBe(0);
+		expect(modelsRes.status).toBe(404);
 	});
 
-	it("reassembles chunked requests and dispatches them to the target endpoint", async () => {
+	it("reassembles binary gzip chunked requests and dispatches them to the target endpoint", async () => {
 		const originalBody = {
 			name: "chunked-upload",
 			entries: [
@@ -558,44 +613,33 @@ describe("pi-server HTTP", () => {
 				{ path: "nested/file.txt", type: "file", data: Buffer.from("hello").toString("base64") },
 			],
 		};
-		const encoded = Buffer.from(JSON.stringify(originalBody), "utf-8").toString("base64");
+		const encoded = gzipSync(Buffer.from(JSON.stringify(originalBody), "utf-8"));
 		const midpoint = Math.ceil(encoded.length / 2);
 		const requestId = "request-1";
-		const firstChunk = encoded.slice(0, midpoint);
-		const secondChunk = encoded.slice(midpoint);
+		const firstChunk = encoded.subarray(0, midpoint);
+		const secondChunk = encoded.subarray(midpoint);
+		const targetParam = encodeURIComponent("/api/receive");
 
-		const first = await fetch(`${baseUrl}/api/request/chunk`, {
+		const first = await fetch(`${baseUrl}/api/request/chunk?id=${requestId}&t=${targetParam}&i=0&n=2`, {
 			method: "POST",
 			headers: {
-				"Content-Type": "application/json",
+				"Content-Type": "application/octet-stream",
+				"X-Pi-Content-Encoding": "gzip",
 				Authorization: "Bearer test-token",
 			},
-			body: JSON.stringify({
-				requestId,
-				target: "/api/receive",
-				chunkIndex: 0,
-				totalChunks: 2,
-				sha256: sha256(firstChunk),
-				chunk: firstChunk,
-			}),
+			body: firstChunk,
 		});
-		expect(first.status).toBe(200);
-		expect(await first.json()).toEqual({ received: true, requestId, chunkIndex: 0, totalChunks: 2 });
+		expect(first.status).toBe(202);
+		expect(await first.text()).toBe("");
 
-		const second = await fetch(`${baseUrl}/api/request/chunk`, {
+		const second = await fetch(`${baseUrl}/api/request/chunk?id=${requestId}&t=${targetParam}&i=1&n=2`, {
 			method: "POST",
 			headers: {
-				"Content-Type": "application/json",
+				"Content-Type": "application/octet-stream",
+				"X-Pi-Content-Encoding": "gzip",
 				Authorization: "Bearer test-token",
 			},
-			body: JSON.stringify({
-				requestId,
-				target: "/api/receive",
-				chunkIndex: 1,
-				totalChunks: 2,
-				sha256: sha256(secondChunk),
-				chunk: secondChunk,
-			}),
+			body: secondChunk,
 		});
 		expect(second.status).toBe(200);
 
@@ -606,21 +650,27 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("returns a structured error code for tree divergence", async () => {
-		const res = await fetch(`${baseUrl}/api/session/tree/append`, {
+		const res = await fetch(`${baseUrl}/api/session/compact`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
 			body: JSON.stringify({
 				sessionId: "tree-error",
-				entries: [
-					{
-						type: "message",
-						id: "child",
-						parentId: "missing-parent",
-						timestamp: "2026-01-01T00:00:00.000Z",
-						message: { role: "user", content: "test", timestamp: 1000 },
-					},
-				],
-				leafId: "child",
+				model: compactModel(),
+				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
+				preparation: { firstKeptEntryId: "child" },
+				tree: {
+					mode: "append",
+					entries: [
+						{
+							type: "message",
+							id: "child",
+							parentId: "missing-parent",
+							timestamp: "2026-01-01T00:00:00.000Z",
+							message: { role: "user", content: "test", timestamp: 1000 },
+						},
+					],
+					leafId: "child",
+				},
 			}),
 		});
 		expect(res.status).toBe(400);
@@ -632,19 +682,15 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("returns a response for an unknown chunk target", async () => {
-		const encoded = Buffer.from(JSON.stringify({ sessionId: "unknown-target" }), "utf8").toString("base64");
-		const res = await fetch(`${baseUrl}/api/request/chunk`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
-			body: JSON.stringify({
-				requestId: "unknown-target-request",
-				target: "/api/session/removed",
-				chunkIndex: 0,
-				totalChunks: 1,
-				sha256: sha256(encoded),
-				chunk: encoded,
-			}),
-		});
+		const encoded = Buffer.from(JSON.stringify({ sessionId: "unknown-target" }), "utf8");
+		const res = await fetch(
+			`${baseUrl}/api/request/chunk?id=unknown-target-request&t=${encodeURIComponent("/api/session/removed")}&i=0&n=1`,
+			{
+				method: "POST",
+				headers: { "Content-Type": "application/octet-stream", Authorization: "Bearer test-token" },
+				body: encoded,
+			},
+		);
 		expect(res.status).toBe(400);
 		expect(await res.json()).toMatchObject({ code: "INVALID_REQUEST" });
 	});
@@ -678,29 +724,35 @@ describe("pi-server HTTP", () => {
 		expect(readFileSync(join(uploadDir, "file.txt"), "utf-8")).toBe("hello");
 	});
 
-	it("syncs a replaced local message history", async () => {
-		const messages = [
-			{ role: "user" as const, content: "new branch", timestamp: 1000 },
+	it("applies inlined staticContext and replaced tree during compaction", async () => {
+		const entries: SessionTreeEntry[] = [
+			userTreeEntry("u1", null, "new branch", 1000),
 			{
-				role: "assistant" as const,
-				content: [{ type: "text" as const, text: "branch answer" }],
-				api: "openai-completions" as const,
-				provider: "opencode-go" as const,
-				model: "glm-5.1",
-				usage: {
-					input: 1,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				type: "message",
+				id: "u2",
+				parentId: "u1",
+				timestamp: "2026-01-01T00:00:01.000Z",
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: "branch answer" }],
+					api: "openai-completions",
+					provider: "opencode-go",
+					model: "glm-5.1",
+					usage: {
+						input: 1,
+						output: 1,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 2,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: 2000,
 				},
-				stopReason: "stop" as const,
-				timestamp: 2000,
 			},
 		];
 
-		const res = await fetch(`${baseUrl}/api/session/sync`, {
+		const res = await fetch(`${baseUrl}/api/session/compact`, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
@@ -708,16 +760,19 @@ describe("pi-server HTTP", () => {
 			},
 			body: JSON.stringify({
 				sessionId: "sync-history",
-				messages,
 				staticContext: { systemPrompt: "Synced system prompt" },
+				tree: { mode: "sync", entries, leafId: "u2" },
+				model: compactModel(),
+				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
+				preparation: { firstKeptEntryId: "u2" },
 			}),
 		});
 
 		expect(res.status).toBe(200);
-		const body = (await res.json()) as ServerResponse;
-		expect(body.messageCount).toBe(2);
-		expect(getSession("sync-history")?.messages).toEqual(messages);
+		const body = parseCompactSseResult(await res.text());
+		expect(body.entryCount).toBe(3);
 		expect(getSession("sync-history")?.staticContext?.systemPrompt).toBe("Synced system prompt");
+		expect(getSession("sync-history")?.entries.slice(0, 2)).toEqual(entries);
 	});
 
 	it("returns full session history without a request body", async () => {
@@ -741,19 +796,12 @@ describe("pi-server HTTP", () => {
 				timestamp: 2000,
 			},
 		];
-
-		await fetch(`${baseUrl}/api/session/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "full-history",
-				messages,
-				staticContext: { systemPrompt: "History system prompt" },
-			}),
-		});
+		const entries: SessionTreeEntry[] = [
+			{ type: "message", id: "m1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: messages[0] },
+			{ type: "message", id: "m2", parentId: "m1", timestamp: "2026-01-01T00:00:01.000Z", message: messages[1] },
+		];
+		setStaticContext("full-history", { systemPrompt: "History system prompt" });
+		replaceSessionTree("full-history", entries, "m2");
 
 		const res = await fetch(`${baseUrl}/api/session/full-history/history`, {
 			headers: { Authorization: "Bearer test-token" },
@@ -773,15 +821,15 @@ describe("pi-server HTTP", () => {
 			{ role: "user", content: "two", timestamp: 2000 },
 			{ role: "user", content: "three", timestamp: 3000 },
 		];
-
-		await fetch(`${baseUrl}/api/session/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "delta-history", messages }),
-		});
+		replaceSessionTree(
+			"delta-history",
+			[
+				userTreeEntry("m1", null, "one", 1000),
+				userTreeEntry("m2", "m1", "two", 2000),
+				userTreeEntry("m3", "m2", "three", 3000),
+			],
+			"m3",
+		);
 
 		const res = await fetch(`${baseUrl}/api/session/delta-history/history?from=1`, {
 			headers: { Authorization: "Bearer test-token" },
@@ -795,34 +843,14 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("returns session history tree patch after the requested entry offset and revision", async () => {
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "one", timestamp: 1000 },
-			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "u1",
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "user", content: "two", timestamp: 2000 },
-			},
+		const entries: SessionTreeEntry[] = [
+			userTreeEntry("u1", null, "one", 1000),
+			userTreeEntry("u2", "u1", "two", 2000),
 		];
-		const sync = await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "entry-delta-history", entries, leafId: "u2" }),
-		});
-		const syncBody = (await sync.json()) as ServerResponse;
+		const synced = replaceSessionTree("entry-delta-history", entries, "u2");
 
 		const res = await fetch(
-			`${baseUrl}/api/session/entry-delta-history/history?entriesFrom=1&revision=${syncBody.revision}`,
+			`${baseUrl}/api/session/entry-delta-history/history?entriesFrom=1&revision=${synced.revision}`,
 			{ headers: { Authorization: "Bearer test-token" } },
 		);
 
@@ -886,12 +914,7 @@ describe("pi-server HTTP", () => {
 		const sessionId = "compact-provider-timeout";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
 		const entries = [userTreeEntry("u1", null, "old", 1000), userTreeEntry("u2", "u1", "keep", 2000)];
-		const sync = await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries, leafId: "u2" }),
-		});
-		expect(sync.status).toBe(200);
+		replaceSessionTree(sessionId, entries, "u2");
 		const responsePromise = fetch(`${baseUrl}/api/session/compact`, {
 			method: "POST",
 			headers,
@@ -902,7 +925,7 @@ describe("pi-server HTTP", () => {
 				settings: { enabled: true, reserveTokens: 1024, keepRecentTokens: 0 },
 				preparation: { firstKeptEntryId: "u2" },
 			}),
-		}).then((response) => response.json());
+		}).then(async (response) => parseCompactSseResult(await response.text()));
 		try {
 			await started;
 			expect(timeouts).toEqual([25]);
@@ -916,31 +939,12 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("returns compact tree patch when the client base tree hash matches", async () => {
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "old", timestamp: 1000 },
-			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "u1",
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "user", content: "keep", timestamp: 2000 },
-			},
+		const entries: SessionTreeEntry[] = [
+			userTreeEntry("u1", null, "old", 1000),
+			userTreeEntry("u2", "u1", "keep", 2000),
 		];
-		const sync = await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "compact-delta", entries, leafId: "u2" }),
-		});
-		const syncBody = (await sync.json()) as ServerResponse;
+		const synced = replaceSessionTree("compact-delta", entries, "u2");
+		const initialTreeHash = synced.treeHash;
 
 		const res = await fetch(`${baseUrl}/api/session/compact`, {
 			method: "POST",
@@ -950,7 +954,7 @@ describe("pi-server HTTP", () => {
 			},
 			body: JSON.stringify({
 				sessionId: "compact-delta",
-				baseTreeHash: syncBody.treeHash,
+				baseTreeHash: initialTreeHash,
 				model: { id: "test", api: "openai-completions", provider: "opencode-go", baseUrl: "https://example.com" },
 				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
 				preparation: { firstKeptEntryId: "u2" },
@@ -958,71 +962,21 @@ describe("pi-server HTTP", () => {
 		});
 
 		expect(res.status).toBe(200);
-		const body = (await res.json()) as ServerResponse;
+		expect(res.headers.get("content-type")).toContain("text/event-stream");
+		const body = parseCompactSseResult(await res.text());
 		expect(body.entries).toBeUndefined();
 		expect(body.messages).toBeUndefined();
-		expect(body.treePatch?.baseTreeHash).toBe(syncBody.treeHash);
+		expect(body.treePatch?.baseTreeHash).toBe(initialTreeHash);
 		expect(body.treePatch?.entriesFrom).toBe(2);
 		expect(body.treePatch?.entries).toHaveLength(1);
 		expect(body.treePatch?.leafId).toBe(body.leafId);
 		expect(body.entryCount).toBe(3);
 	});
 
-	it("rejects a JSON compaction result after the active leaf changes", async () => {
-		const sessionId = "compact-stale-switch-json";
-		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		const entries = branchEntries();
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries, leafId: "a2" }),
-		});
-
-		const gate = createCompactGate("Summary of BRANCH A only", "a2");
-		vi.mocked(compactAgentCore).mockImplementationOnce(gate.implementation);
-		const compactRequest = fetch(`${baseUrl}/api/session/compact`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({
-				sessionId,
-				model: compactModel(),
-				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
-				preparation: { firstKeptEntryId: "a2" },
-			}),
-		});
-		await gate.started;
-
-		const switchResponse = await fetch(`${baseUrl}/api/session/tree/switch`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, leafId: "b2" }),
-		});
-		expect(switchResponse.status).toBe(200);
-		gate.release();
-
-		const compactResponse = await compactRequest;
-		expect(compactResponse.status).toBe(200);
-		const compactBody = (await compactResponse.json()) as ServerResponse;
-		expect(compactBody).toMatchObject({
-			code: "SESSION_STATE_CONFLICT",
-			error: "Session changed while compaction was running",
-		});
-		expect(getSession(sessionId)?.entries.map((entry) => entry.id)).toEqual(["a1", "a2", "b1", "b2"]);
-		expect(getSession(sessionId)?.leafId).toBe("b2");
-		expect(getSession(sessionId)?.messages.map((message) => message.content)).toEqual([
-			"BRANCH B root",
-			"BRANCH B leaf",
-		]);
-	});
-
 	it("emits a clear SSE conflict when compaction observes a changed leaf", async () => {
 		const sessionId = "compact-stale-switch-sse";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries: branchEntries(), leafId: "a2" }),
-		});
+		replaceSessionTree(sessionId, branchEntries(), "a2");
 
 		const gate = createCompactGate("Summary of BRANCH A only", "a2");
 		vi.mocked(compactAgentCore).mockImplementationOnce(gate.implementation);
@@ -1031,7 +985,6 @@ describe("pi-server HTTP", () => {
 			headers,
 			body: JSON.stringify({
 				sessionId,
-				streamResponse: true,
 				model: compactModel(),
 				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
 				preparation: { firstKeptEntryId: "a2" },
@@ -1044,12 +997,7 @@ describe("pi-server HTTP", () => {
 		expect(firstChunk.done).toBe(false);
 		expect(new TextDecoder().decode(firstChunk.value)).toContain(": keep-alive");
 
-		const switchResponse = await fetch(`${baseUrl}/api/session/tree/switch`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, leafId: "b2" }),
-		});
-		expect(switchResponse.status).toBe(200);
+		switchSessionLeaf(sessionId, "b2");
 		gate.release();
 
 		const chunks = [new TextDecoder().decode(firstChunk.value)];
@@ -1068,11 +1016,7 @@ describe("pi-server HTTP", () => {
 	it("rejects compaction after a message append during summarization", async () => {
 		const sessionId = "compact-stale-append";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries: branchEntries(), leafId: "a2" }),
-		});
+		replaceSessionTree(sessionId, branchEntries(), "a2");
 
 		const gate = createCompactGate("stale summary", "a2");
 		vi.mocked(compactAgentCore).mockImplementationOnce(gate.implementation);
@@ -1088,20 +1032,11 @@ describe("pi-server HTTP", () => {
 		});
 		await gate.started;
 
-		const appendResponse = await fetch(`${baseUrl}/api/session/tree/append`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({
-				sessionId,
-				entries: [userTreeEntry("a3", "a2", "BRANCH A appended", 5000)],
-				leafId: "a3",
-			}),
-		});
-		expect(appendResponse.status).toBe(200);
+		appendSessionEntries(sessionId, [userTreeEntry("a3", "a2", "BRANCH A appended", 5000)], "a3");
 		gate.release();
 
 		const compactResponse = await compactRequest;
-		const compactBody = (await compactResponse.json()) as ServerResponse;
+		const compactBody = parseCompactSseResult(await compactResponse.text());
 		expect(compactBody.code).toBe("SESSION_STATE_CONFLICT");
 		expect(getSession(sessionId)?.leafId).toBe("a3");
 		expect(getSession(sessionId)?.entries).toHaveLength(5);
@@ -1110,11 +1045,7 @@ describe("pi-server HTTP", () => {
 	it("rejects an older compaction after another compaction commits", async () => {
 		const sessionId = "compact-stale-compact";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries: branchEntries(), leafId: "a2" }),
-		});
+		replaceSessionTree(sessionId, branchEntries(), "a2");
 
 		const firstGate = createCompactGate("first summary", "a2");
 		const secondGate = createCompactGate("second summary", "a2");
@@ -1147,11 +1078,11 @@ describe("pi-server HTTP", () => {
 		secondGate.release();
 		const secondResponse = await secondRequest;
 		expect(secondResponse.status).toBe(200);
-		await secondResponse.json();
+		await secondResponse.text();
 		firstGate.release();
 
 		const firstResponse = await firstRequest;
-		const firstBody = (await firstResponse.json()) as ServerResponse;
+		const firstBody = parseCompactSseResult(await firstResponse.text());
 		expect(firstBody.code).toBe("SESSION_STATE_CONFLICT");
 		expect(getSession(sessionId)?.entries.filter((entry) => entry.type === "compaction")).toHaveLength(1);
 	});
@@ -1159,11 +1090,7 @@ describe("pi-server HTTP", () => {
 	it("does not recreate a deleted session when compaction completes late", async () => {
 		const sessionId = "compact-stale-delete";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries: branchEntries(), leafId: "a2" }),
-		});
+		replaceSessionTree(sessionId, branchEntries(), "a2");
 
 		const gate = createCompactGate("deleted summary", "a2");
 		vi.mocked(compactAgentCore).mockImplementationOnce(gate.implementation);
@@ -1188,7 +1115,7 @@ describe("pi-server HTTP", () => {
 		gate.release();
 
 		const compactResponse = await compactRequest;
-		const compactBody = (await compactResponse.json()) as ServerResponse;
+		const compactBody = parseCompactSseResult(await compactResponse.text());
 		expect(compactBody.code).toBe("SESSION_STATE_CONFLICT");
 		expect(getSession(sessionId)).toBeUndefined();
 		const historyResponse = await fetch(`${baseUrl}/api/session/${sessionId}/history`, {
@@ -1198,30 +1125,11 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("streams compact heartbeat before upstream compaction finishes", async () => {
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "old", timestamp: 1000 },
-			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "u1",
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "user", content: "keep", timestamp: 2000 },
-			},
+		const entries: SessionTreeEntry[] = [
+			userTreeEntry("u1", null, "old", 1000),
+			userTreeEntry("u2", "u1", "keep", 2000),
 		];
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "compact-stream", entries, leafId: "u2" }),
-		});
+		replaceSessionTree("compact-stream", entries, "u2");
 
 		let resolveCompact: ((value: Awaited<ReturnType<typeof compactAgentCore>>) => void) | undefined;
 		vi.mocked(compactAgentCore).mockImplementationOnce(
@@ -1239,7 +1147,6 @@ describe("pi-server HTTP", () => {
 			},
 			body: JSON.stringify({
 				sessionId: "compact-stream",
-				streamResponse: true,
 				model: { id: "test", api: "openai-completions", provider: "opencode-go", baseUrl: "https://example.com" },
 				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
 				preparation: { firstKeptEntryId: "u2" },
@@ -1289,124 +1196,15 @@ describe("pi-server HTTP", () => {
 		expect(body).toContain('"summary":"summary"');
 	});
 
-	it("keeps JSON compact clients alive with whitespace heartbeat bytes", async () => {
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "old", timestamp: 1000 },
-			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "u1",
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "user", content: "keep", timestamp: 2000 },
-			},
-		];
-		const sync = await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "compact-json-stream", entries, leafId: "u2" }),
-		});
-		const syncBody = (await sync.json()) as ServerResponse;
-
-		let resolveCompact: ((value: Awaited<ReturnType<typeof compactAgentCore>>) => void) | undefined;
-		vi.mocked(compactAgentCore).mockImplementationOnce(
-			() =>
-				new Promise((resolve) => {
-					resolveCompact = resolve;
-				}),
-		);
-
-		const res = await fetch(`${baseUrl}/api/session/compact`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "compact-json-stream",
-				baseTreeHash: syncBody.treeHash,
-				model: { id: "test", api: "openai-completions", provider: "opencode-go", baseUrl: "https://example.com" },
-				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
-				preparation: { firstKeptEntryId: "u2" },
-			}),
-		});
-
-		expect(res.status).toBe(200);
-		expect(res.headers.get("content-type")).toContain("application/json");
-		expect(res.body).toBeTruthy();
-
-		const reader = res.body!.getReader();
-		const decoder = new TextDecoder();
-		const firstChunk = await Promise.race([
-			reader.read(),
-			new Promise<never>((_, reject) =>
-				setTimeout(() => reject(new Error("Timed out waiting for JSON compact heartbeat")), 1000),
-			),
-		]);
-		if (firstChunk.done) {
-			throw new Error("JSON compact stream ended before sending data");
-		}
-		const chunks = [decoder.decode(firstChunk.value)];
-		expect(chunks[0].trim()).toBe("");
-
-		if (!resolveCompact) {
-			throw new Error("Compact mock did not start");
-		}
-		resolveCompact({
-			ok: true,
-			value: {
-				summary: "summary",
-				firstKeptEntryId: "u2",
-				tokensBefore: 10,
-				retainedTail: [],
-			},
-		});
-
-		while (true) {
-			const chunk = await reader.read();
-			if (chunk.done) break;
-			chunks.push(decoder.decode(chunk.value));
-		}
-
-		const body = JSON.parse(chunks.join("")) as ServerResponse;
-		expect(body.treePatch?.baseTreeHash).toBe(syncBody.treeHash);
-		expect(body.treePatch?.entries).toHaveLength(1);
-		expect(body.entryCount).toBe(3);
-	});
-
 	it("does not persist a compaction cancelled before the summary completes", async () => {
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "old", timestamp: 1000 },
-			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "u1",
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "user", content: "keep", timestamp: 2000 },
-			},
+		const entries: SessionTreeEntry[] = [
+			userTreeEntry("u1", null, "old", 1000),
+			userTreeEntry("u2", "u1", "keep", 2000),
 		];
 		const sessionId = "compact-cancelled";
 		const runId = "compact-cancelled-run";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries, leafId: "u2" }),
-		});
+		replaceSessionTree(sessionId, entries, "u2");
 
 		let compactSignal: AbortSignal | undefined;
 		let resolveCompact: ((value: Awaited<ReturnType<typeof compactAgentCore>>) => void) | undefined;
@@ -1423,7 +1221,6 @@ describe("pi-server HTTP", () => {
 			body: JSON.stringify({
 				sessionId,
 				runId,
-				streamResponse: true,
 				model: { id: "test", api: "openai-completions", provider: "opencode-go", baseUrl: "https://example.com" },
 				settings: { enabled: true, reserveTokens: 0, keepRecentTokens: 0 },
 				preparation: { firstKeptEntryId: "u2" },
@@ -1464,25 +1261,8 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("lists active sessions with summary counts", async () => {
-		await fetch(`${baseUrl}/api/session/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "listed-a",
-				messages: [{ role: "user", content: "one", timestamp: 1000 }],
-			}),
-		});
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "listed-b", staticContext: { systemPrompt: "B" } }),
-		});
+		replaceSessionTree("listed-a", [userTreeEntry("u1", null, "one", 1000)], "u1");
+		setStaticContext("listed-b", { systemPrompt: "B" });
 
 		const res = await fetch(`${baseUrl}/api/sessions`, {
 			headers: { Authorization: "Bearer test-token" },
@@ -1499,54 +1279,13 @@ describe("pi-server HTTP", () => {
 		expect(body.sessions?.every((session) => typeof session.updatedAt === "number")).toBe(true);
 	});
 
-	it("appends client-only messages without replacing server history", async () => {
-		const first: Message = { role: "user", content: "server base", timestamp: 1000 };
-		const second: Message = { role: "user", content: "client delta", timestamp: 2000 };
-
-		await fetch(`${baseUrl}/api/session/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "append-history", messages: [first] }),
-		});
-
-		const res = await fetch(`${baseUrl}/api/session/append`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "append-history", messages: [second] }),
-		});
-
-		expect(res.status).toBe(200);
-		const body = (await res.json()) as ServerResponse;
-		expect(body.messageCount).toBe(2);
-		expect(getSession("append-history")?.messages).toEqual([first, second]);
-	});
-
 	it("persists appended session history across server restarts", async () => {
 		const first: Message = { role: "user", content: "before restart", timestamp: 1000 };
 		const second: Message = { role: "user", content: "after append", timestamp: 2000 };
-
-		await fetch(`${baseUrl}/api/session/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "append-restart", messages: [first] }),
-		});
-		await fetch(`${baseUrl}/api/session/append`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "append-restart", messages: [second] }),
-		});
+		const session = replaceSessionTree("append-restart", [userTreeEntry("u1", null, "before restart", 1000)], "u1");
+		appendSessionEntries("append-restart", [userTreeEntry("u2", "u1", "after append", 2000)], "u2");
+		savePersistedSession(sessionStoreDir, session);
+		await flushPersistedSessions();
 
 		await restartServer();
 
@@ -1559,14 +1298,8 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("switches active history by tree leaf without replacing the stored tree", async () => {
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "one", timestamp: 1000 },
-			},
+		const entries: SessionTreeEntry[] = [
+			userTreeEntry("u1", null, "one", 1000),
 			{
 				type: "message",
 				id: "a1",
@@ -1590,38 +1323,13 @@ describe("pi-server HTTP", () => {
 					timestamp: 2000,
 				},
 			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "a1",
-				timestamp: "2026-01-01T00:00:02.000Z",
-				message: { role: "user", content: "two", timestamp: 3000 },
-			},
+			userTreeEntry("u2", "a1", "two", 3000),
 		];
-
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "tree-http", entries, leafId: "u2" }),
-		});
-
-		const res = await fetch(`${baseUrl}/api/session/tree/switch`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({ sessionId: "tree-http", leafId: "a1" }),
-		});
-
-		expect(res.status).toBe(200);
-		const switchBody = (await res.json()) as ServerResponse;
-		expect(switchBody.leafId).toBe("a1");
-		expect(switchBody.entryCount).toBe(3);
-		expect(switchBody.messageCount).toBe(2);
+		replaceSessionTree("tree-http", entries, "u2");
+		const switched = switchSessionLeaf("tree-http", "a1");
+		expect(switched.leafId).toBe("a1");
+		expect(switched.entries).toHaveLength(3);
+		expect(switched.messages).toHaveLength(2);
 
 		const history = await fetch(`${baseUrl}/api/session/tree-http/history`, {
 			headers: { Authorization: "Bearer test-token" },
@@ -1635,32 +1343,11 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("persists a synced session tree by session id across server restarts", async () => {
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "persist me", timestamp: 1000 },
-			},
-		];
-
-		const sync = await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "persisted-tree",
-				entries,
-				leafId: "u1",
-				staticContext: { systemPrompt: "Persisted" },
-			}),
-		});
-		expect(sync.status).toBe(200);
-		const syncBody = (await sync.json()) as ServerResponse;
-		expect(syncBody.treeHash).toBeTruthy();
+		const entries: SessionTreeEntry[] = [userTreeEntry("u1", null, "persist me", 1000)];
+		setStaticContext("persisted-tree", { systemPrompt: "Persisted" });
+		const synced = replaceSessionTree("persisted-tree", entries, "u1");
+		savePersistedSession(sessionStoreDir, synced);
+		await flushPersistedSessions();
 
 		await restartServer();
 
@@ -1670,7 +1357,7 @@ describe("pi-server HTTP", () => {
 		expect(history.status).toBe(200);
 		const historyBody = (await history.json()) as ServerResponse;
 		expect(historyBody.staticContext?.systemPrompt).toBe("Persisted");
-		expect(historyBody.treeHash).toBe(syncBody.treeHash);
+		expect(historyBody.treeHash).toBe(synced.treeHash);
 		expect(historyBody.entries).toEqual(entries);
 		expect(historyBody.messages?.map((message) => message.content)).toEqual(["persist me"]);
 	});
@@ -1706,16 +1393,12 @@ describe("pi-server HTTP", () => {
 
 	it("rejects a context store mode other than record or read", async () => {
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId: "context-store-mode", staticContext: { systemPrompt: "Mode test" } }),
-		});
 		const res = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers,
 			body: JSON.stringify({
 				sessionId: "context-store-mode",
+				staticContext: { systemPrompt: "Mode test" },
 				model: { id: "test", api: "openai-completions", provider: "opencode-go", baseUrl: "http://127.0.0.1:1" },
 				context: { messages: [], store: "replace" },
 			}),
@@ -1725,18 +1408,6 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("sends a stream heartbeat before upstream provider events", async () => {
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "stream-heartbeat",
-				staticContext: { systemPrompt: "Heartbeat test" },
-			}),
-		});
-
 		const res = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers: {
@@ -1745,6 +1416,7 @@ describe("pi-server HTTP", () => {
 			},
 			body: JSON.stringify({
 				sessionId: "stream-heartbeat",
+				staticContext: { systemPrompt: "Heartbeat test" },
 				model: { id: "test", api: "openai-completions", provider: "opencode-go", baseUrl: "http://127.0.0.1:1" },
 			}),
 		});
@@ -1811,15 +1483,15 @@ describe("pi-server HTTP", () => {
 				timestamp: Date.now(),
 			},
 		]);
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, staticContext: { systemPrompt: "cancel" } }),
-		});
 		const stream = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers,
-			body: JSON.stringify({ sessionId, runId, model: faux.models[0] }),
+			body: JSON.stringify({
+				sessionId,
+				runId,
+				staticContext: { systemPrompt: "cancel" },
+				model: faux.models[0],
+			}),
 		});
 		expect(stream.status).toBe(409);
 		expect(faux.state.callCount).toBe(0);
@@ -1830,21 +1502,9 @@ describe("pi-server HTTP", () => {
 		const sessionId = "compact-cancel-before-start";
 		const runId = "compact-cancel-before-start-run";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		const entries = [
-			{
-				type: "message",
-				id: "u1",
-				parentId: null,
-				timestamp: "2026-01-01T00:00:00.000Z",
-				message: { role: "user", content: "old", timestamp: 1000 },
-			},
-			{
-				type: "message",
-				id: "u2",
-				parentId: "u1",
-				timestamp: "2026-01-01T00:00:01.000Z",
-				message: { role: "user", content: "keep", timestamp: 2000 },
-			},
+		const entries: SessionTreeEntry[] = [
+			userTreeEntry("u1", null, "old", 1000),
+			userTreeEntry("u2", "u1", "keep", 2000),
 		];
 
 		const abort = await fetch(`${baseUrl}/api/session/${sessionId}/runs/${runId}/abort`, {
@@ -1855,11 +1515,7 @@ describe("pi-server HTTP", () => {
 		expect(abort.status).toBe(200);
 		expect(await abort.json()).toMatchObject({ sessionId, runId, status: "aborted" });
 
-		await fetch(`${baseUrl}/api/session/tree/sync`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, entries, leafId: "u2" }),
-		});
+		replaceSessionTree(sessionId, entries, "u2");
 		vi.mocked(compactAgentCore).mockClear();
 
 		const compact = await fetch(`${baseUrl}/api/session/compact`, {
@@ -1905,16 +1561,15 @@ describe("pi-server HTTP", () => {
 		const sessionId = "stream-cancel-running";
 		const runId = "cancel-running";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, staticContext: { systemPrompt: "cancel" } }),
-		});
-
 		const stream = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers,
-			body: JSON.stringify({ sessionId, runId, model: cleanup.model }),
+			body: JSON.stringify({
+				sessionId,
+				runId,
+				staticContext: { systemPrompt: "cancel" },
+				model: cleanup.model,
+			}),
 		});
 		expect(stream.status).toBe(200);
 		await cleanup.waitForStart();
@@ -2000,17 +1655,16 @@ describe("pi-server HTTP", () => {
 		const sessionId = "authoritative-final-message";
 		const runId = "authoritative-final-run";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		const init = await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, staticContext: { systemPrompt: "Final message test" } }),
-		});
-		expect(init.status).toBe(200);
-		for (const _delivery of ["live", "replay"]) {
+		for (const delivery of ["live", "replay"]) {
 			const response = await fetch(`${baseUrl}/api/stream`, {
 				method: "POST",
 				headers,
-				body: JSON.stringify({ sessionId, runId, model: faux.models[0] }),
+				body: JSON.stringify({
+					sessionId,
+					runId,
+					...(delivery === "live" ? { staticContext: { systemPrompt: "Final message test" } } : {}),
+					model: faux.models[0],
+				}),
 			});
 			expect(response.status).toBe(200);
 			const events = (await response.text())
@@ -2046,18 +1700,6 @@ describe("pi-server HTTP", () => {
 		faux.setResponses([journaledMessage]);
 		const runId = "run-journal-1";
 
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "stream-run-journal",
-				staticContext: { systemPrompt: "Journal test" },
-			}),
-		});
-
 		const res = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers: {
@@ -2067,6 +1709,7 @@ describe("pi-server HTTP", () => {
 			body: JSON.stringify({
 				sessionId: "stream-run-journal",
 				runId,
+				staticContext: { systemPrompt: "Journal test" },
 				model: faux.models[0],
 			}),
 		});
@@ -2106,16 +1749,15 @@ describe("pi-server HTTP", () => {
 		faux.setResponses([message]);
 		const sessionId = "stream-replay";
 		const runId = "run-replay";
-		const init = { sessionId, staticContext: { systemPrompt: "Replay" } };
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
-			body: JSON.stringify(init),
-		});
 		const first = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
-			body: JSON.stringify({ sessionId, runId, model: faux.models[0] }),
+			body: JSON.stringify({
+				sessionId,
+				runId,
+				staticContext: { systemPrompt: "Replay" },
+				model: faux.models[0],
+			}),
 		});
 		expect(first.status).toBe(200);
 		await first.text();
@@ -2153,15 +1795,10 @@ describe("pi-server HTTP", () => {
 		const sessionId = "deleted-run-session";
 		const runId = "reused-run";
 		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, staticContext: { systemPrompt: "test" } }),
-		});
 		let response = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers,
-			body: JSON.stringify({ sessionId, runId, model: faux.models[0] }),
+			body: JSON.stringify({ sessionId, runId, staticContext: { systemPrompt: "test" }, model: faux.models[0] }),
 		});
 		await response.text();
 		response = await fetch(`${baseUrl}/api/session/${sessionId}`, {
@@ -2169,15 +1806,10 @@ describe("pi-server HTTP", () => {
 			headers: { Authorization: "Bearer test-token" },
 		});
 		expect(response.status).toBe(200);
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers,
-			body: JSON.stringify({ sessionId, staticContext: { systemPrompt: "test" } }),
-		});
 		response = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers,
-			body: JSON.stringify({ sessionId, runId, model: faux.models[0] }),
+			body: JSON.stringify({ sessionId, runId, staticContext: { systemPrompt: "test" }, model: faux.models[0] }),
 		});
 		const secondStream = await response.text();
 		expect(secondStream).toContain("second");
@@ -2212,18 +1844,6 @@ describe("pi-server HTTP", () => {
 			},
 		]);
 
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "stream-deferred",
-				staticContext: { systemPrompt: "Deferred test" },
-			}),
-		});
-
 		const res = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers: {
@@ -2232,6 +1852,7 @@ describe("pi-server HTTP", () => {
 			},
 			body: JSON.stringify({
 				sessionId: "stream-deferred",
+				staticContext: { systemPrompt: "Deferred test" },
 				model: faux.models[0],
 			}),
 		});
@@ -2249,28 +1870,8 @@ describe("pi-server HTTP", () => {
 	});
 
 	it("deletes only the requested session, not all sessions", async () => {
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "session-a",
-				staticContext: { systemPrompt: "A" },
-			}),
-		});
-		await fetch(`${baseUrl}/api/session/init`, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Authorization: "Bearer test-token",
-			},
-			body: JSON.stringify({
-				sessionId: "session-b",
-				staticContext: { systemPrompt: "B" },
-			}),
-		});
+		setStaticContext("session-a", { systemPrompt: "A" });
+		setStaticContext("session-b", { systemPrompt: "B" });
 
 		expect(getSession("session-a")).toBeDefined();
 		expect(getSession("session-b")).toBeDefined();
@@ -2285,5 +1886,162 @@ describe("pi-server HTTP", () => {
 
 		expect(getSession("session-a")).toBeUndefined();
 		expect(getSession("session-b")).toBeDefined();
+	});
+
+	it("serves batched public model catalogs from GET /api/model-catalog", async () => {
+		const upstreamHits: string[] = [];
+		const upstream = createServer((req, res) => {
+			const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+			upstreamHits.push(pathname);
+			if (pathname === "/api/models/providers/openai") {
+				res.writeHead(200, { "Content-Type": "application/json", ETag: '"openai-etag"' });
+				res.end(JSON.stringify([{ id: "gpt-4o", name: "GPT-4o" }]));
+				return;
+			}
+			if (pathname === "/api/models/providers/anthropic") {
+				res.writeHead(200, { "Content-Type": "application/json", ETag: '"anthropic-etag"' });
+				res.end(JSON.stringify([{ id: "claude-sonnet-4-6", name: "Claude Sonnet" }]));
+				return;
+			}
+			res.writeHead(404);
+			res.end("Not found");
+		});
+		const upstreamPort = await listenOnHost(upstream, "127.0.0.1");
+		const catalogDir = join(sessionStoreDir, "batched-catalog");
+		const catalogServer = createPiServer(
+			{
+				authToken: "test-token",
+				sessionStoreDir: join(sessionStoreDir, "batched"),
+				uploadDir,
+			} as Partial<ServerConfig>,
+			undefined,
+			undefined,
+			new PublicModelCatalog(catalogDir, `http://127.0.0.1:${upstreamPort}`),
+		);
+		const port = await listenOnHost(catalogServer, "127.0.0.1");
+		try {
+			const res = await fetch(
+				`http://127.0.0.1:${port}/api/model-catalog?pi-version=1.2.3&providers=openai,anthropic`,
+				{ headers: { Authorization: "Bearer test-token" } },
+			);
+			expect(res.status).toBe(200);
+			const body = (await res.json()) as {
+				version: string;
+				providers: Record<string, { status: number; body?: unknown[]; etag?: string }>;
+			};
+			expect(body.version).toBe("1.2.3");
+			expect(body.providers.openai).toMatchObject({
+				status: 200,
+				etag: '"openai-etag"',
+				body: [{ id: "gpt-4o", name: "GPT-4o" }],
+			});
+			expect(body.providers.anthropic).toMatchObject({
+				status: 200,
+				etag: '"anthropic-etag"',
+				body: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet" }],
+			});
+			expect(upstreamHits.sort()).toEqual(["/api/models/providers/anthropic", "/api/models/providers/openai"]);
+
+			const badVersion = await fetch(
+				`http://127.0.0.1:${port}/api/model-catalog?pi-version=invalid&providers=openai`,
+				{ headers: { Authorization: "Bearer test-token" } },
+			);
+			expect(badVersion.status).toBe(400);
+		} finally {
+			await closeTestServer(catalogServer);
+			await closeTestServer(upstream);
+		}
+	});
+
+	it("pushes viewer_watching SSE event to active streams when a viewer subscribes", async () => {
+		const sessionId = "viewer-watch-stream";
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "watched reply" }],
+			api: "cleanup-gate",
+			provider: "cleanup-gate-provider",
+			model: "cleanup-gate-model",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		const stream = createAssistantMessageEventStream();
+		const provide = () => stream;
+		registerApiProvider({ api: "cleanup-gate", stream: provide, streamSimple: provide });
+		const model = { ...compactModel(), api: "cleanup-gate", provider: "cleanup-gate-provider" };
+
+		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
+		const createObs = await fetch(`${baseUrl}/api/observer`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				sessionId,
+				observerId: "watch-test",
+				sequence: 1,
+				create: true,
+				cwd: "/w",
+				replace: [],
+				status: "idle",
+				live: { message: null, tools: [] },
+			}),
+		});
+		expect(createObs.status).toBe(200);
+		expect(await createObs.json()).toEqual({ accepted: true, watching: false });
+
+		const streamRes = await fetch(`${baseUrl}/api/stream`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				sessionId,
+				runId: "watch-run",
+				staticContext: { systemPrompt: "Watch test" },
+				model,
+			}),
+		});
+		expect(streamRes.status).toBe(200);
+		const streamReader = streamRes.body!.getReader();
+		const decoder = new TextDecoder();
+		let streamBuffer = "";
+
+		const login = await fetch(`${baseUrl}/viewer/login`, {
+			method: "POST",
+			headers: { ...headers, Origin: baseUrl },
+		});
+		expect(login.status).toBe(200);
+		const cookie = login.headers.get("set-cookie")!.split(";")[0];
+
+		const viewerAbort = new AbortController();
+		let viewerRes: Response | undefined;
+		try {
+			viewerRes = await fetch(`${baseUrl}/viewer/api/threads/${sessionId}/events`, {
+				headers: { Cookie: cookie },
+				signal: viewerAbort.signal,
+			});
+			expect(viewerRes.status).toBe(200);
+			while (!streamBuffer.includes('"type":"viewer_watching"')) {
+				const chunk = await Promise.race([
+					streamReader.read(),
+					new Promise<never>((_, reject) =>
+						setTimeout(() => reject(new Error(`Timed out waiting for viewer_watching: ${streamBuffer}`)), 1000),
+					),
+				]);
+				if (chunk.done) break;
+				streamBuffer += decoder.decode(chunk.value, { stream: true });
+			}
+			expect(streamBuffer).toContain('data: {"type":"viewer_watching"}');
+		} finally {
+			viewerAbort.abort();
+			await viewerRes?.body?.cancel().catch(() => {});
+			stream.push({ type: "done", reason: "stop", message });
+			stream.end();
+			await streamReader.cancel().catch(() => {});
+		}
 	});
 });

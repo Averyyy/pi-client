@@ -39,6 +39,7 @@ export async function unlockViewer(sessionStoreDir: string): Promise<void> {
 export class ViewerAuth {
 	private readonly directory: string;
 	private readonly token: string | undefined;
+	private readonly expectedTokenBuffer: Buffer | undefined;
 	private state: AuthState;
 	private pendingStateOperation: Promise<void> = Promise.resolve();
 	private readonly cookies = new Map<string, number>();
@@ -48,6 +49,7 @@ export class ViewerAuth {
 	constructor(sessionStoreDir: string, token: string | undefined) {
 		this.directory = join(sessionStoreDir, ".viewer");
 		this.token = token;
+		this.expectedTokenBuffer = token ? Buffer.from(token) : undefined;
 		this.state = readStateSync(this.directory);
 	}
 
@@ -105,14 +107,30 @@ export class ViewerAuth {
 	}
 
 	authenticate(req: IncomingMessage, login = false): Promise<200 | 401 | 423> {
+		if (!login && this.state.failures < 10 && this.cookies.size === 0) {
+			if (!this.expectedTokenBuffer) return Promise.resolve(200);
+			const header = req.headers.authorization;
+			if (header) {
+				const raw = header.startsWith("Bearer ") ? header.slice(7) : header;
+				const received = Buffer.from(raw);
+				if (
+					received.length === this.expectedTokenBuffer.length &&
+					timingSafeEqual(received, this.expectedTokenBuffer)
+				) {
+					return Promise.resolve(200);
+				}
+			}
+		}
 		return this.withState(async () => {
 			if (await this.refreshState()) return 423;
-			if (!this.token) return login ? 401 : 200;
+			if (!this.expectedTokenBuffer) return login ? 401 : 200;
 			const header = req.headers.authorization;
 			if (!header && !login) return 401;
 			const received = Buffer.from(header?.startsWith("Bearer ") ? header.slice(7) : login ? "" : (header ?? ""));
-			const expected = Buffer.from(this.token);
-			if (received.length === expected.length && timingSafeEqual(received, expected)) {
+			if (
+				received.length === this.expectedTokenBuffer.length &&
+				timingSafeEqual(received, this.expectedTokenBuffer)
+			) {
 				if (login && this.state.failures) {
 					this.state.failures = 0;
 					await writeState(this.directory, this.state);

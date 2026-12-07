@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -22,7 +23,7 @@ import { loadPhoton } from "../src/utils/photon.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 const MAX_REQUEST_BYTES = 65_536;
-const largeText = "汉字😀".repeat(20_000);
+const largeText = randomBytes(70_000).toString("base64");
 const imageResize = { maxWidth: 32, maxHeight: 24, maxBytes: 20_000, jpegQuality: 70 };
 
 async function listen(server: Server): Promise<string> {
@@ -106,7 +107,8 @@ describe("pi-client canonical context features through a 64 KiB HTTP guard", () 
 				const chunks: Buffer[] = [];
 				for await (const chunk of request) chunks.push(Buffer.from(chunk));
 				const body = Buffer.concat(chunks);
-				requests.push({ path: request.url ?? "/", bytes: body.byteLength });
+				const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+				requests.push({ path: parsedUrl.pathname, bytes: body.byteLength });
 				if (body.byteLength > MAX_REQUEST_BYTES) {
 					rejected++;
 					response.writeHead(413).end("Body exceeds 65536 UTF-8 bytes");
@@ -114,7 +116,10 @@ describe("pi-client canonical context features through a 64 KiB HTTP guard", () 
 				}
 				const upstream = await fetch(`${backendUrl}${request.url}`, {
 					method: request.method,
-					headers: { authorization: request.headers.authorization ?? "", "content-type": "application/json" },
+					headers: {
+						authorization: request.headers.authorization ?? "",
+						"content-type": request.headers["content-type"] ?? "application/json",
+					},
 					...(body.byteLength > 0 ? { body } : {}),
 				});
 				response.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") ?? "" });

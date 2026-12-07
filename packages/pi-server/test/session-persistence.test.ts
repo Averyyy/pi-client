@@ -2,9 +2,8 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadPersistedSessions, savePersistedSession } from "../src/session-persistence.ts";
+import { flushPersistedSessions, loadPersistedSessions, savePersistedSession } from "../src/session-persistence.ts";
 import {
-	appendMessages,
 	appendSessionEntries,
 	clearAllSessions,
 	getSession,
@@ -20,12 +19,13 @@ describe("session-persistence", () => {
 		tempDir = mkdtempSync(join(tmpdir(), "pi-server-session-persistence-"));
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await flushPersistedSessions();
 		clearAllSessions();
 		rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	it("replaces an existing persisted session file with the latest tree", () => {
+	it("replaces an existing persisted session file with the latest tree", async () => {
 		const first = replaceSessionTree(
 			"persist-overwrite",
 			[
@@ -62,6 +62,7 @@ describe("session-persistence", () => {
 			"u2",
 		);
 		savePersistedSession(tempDir, second);
+		await flushPersistedSessions();
 
 		clearAllSessions();
 		loadPersistedSessions(tempDir);
@@ -71,7 +72,7 @@ describe("session-persistence", () => {
 		expect(readdirSync(tempDir).filter((name) => name.endsWith(".json"))).toHaveLength(1);
 	});
 
-	it("persists appended tree entries through WAL without rewriting the snapshot", () => {
+	it("persists appended tree entries through WAL without rewriting the snapshot", async () => {
 		const first = replaceSessionTree(
 			"persist-wal",
 			[
@@ -101,6 +102,7 @@ describe("session-persistence", () => {
 			"u2",
 		);
 		savePersistedSession(tempDir, appended);
+		await flushPersistedSessions();
 
 		const jsonFile = readdirSync(tempDir).find((name) => name.endsWith(".json"));
 		expect(jsonFile).toBeTruthy();
@@ -117,7 +119,7 @@ describe("session-persistence", () => {
 		expect(getSession("persist-wal")?.messages.map((message) => message.content)).toEqual(["one", "two"]);
 	});
 
-	it("persists changed static context through WAL across restart", () => {
+	it("persists changed static context through WAL across restart", async () => {
 		const sessionId = "persist-static-context";
 		const initial = setStaticContext(sessionId, { systemPrompt: "old prompt", tools: [] });
 		savePersistedSession(tempDir, initial);
@@ -131,6 +133,7 @@ describe("session-persistence", () => {
 		const duplicate = setStaticContext(sessionId, { systemPrompt: "new prompt", tools: [] });
 		savePersistedSession(tempDir, duplicate);
 		expect(duplicate.revision).toBe(promptRevision);
+		await flushPersistedSessions();
 
 		clearAllSessions();
 		loadPersistedSessions(tempDir);
@@ -146,6 +149,7 @@ describe("session-persistence", () => {
 		const toolsRevision = toolsUpdated.revision;
 		expect(toolsRevision).toBe(promptRevision + 1);
 		const staticContextHash = toolsUpdated.staticContextHash;
+		await flushPersistedSessions();
 
 		clearAllSessions();
 		loadPersistedSessions(tempDir);
@@ -156,17 +160,30 @@ describe("session-persistence", () => {
 		expect(restored?.revision).toBe(toolsRevision);
 	});
 
-	it("keeps static context updates after message WAL records and a snapshot cycle", () => {
+	it("keeps static context updates after message WAL records and a snapshot cycle", async () => {
 		const sessionId = "persist-static-context-cycle";
 		const initial = setStaticContext(sessionId, { systemPrompt: "v0", tools: [] });
 		savePersistedSession(tempDir, initial);
-		const withMessage = appendMessages(sessionId, [{ role: "user", content: "message", timestamp: 1000 }]);
+		const withMessage = appendSessionEntries(
+			sessionId,
+			[
+				{
+					type: "message",
+					id: "m1",
+					parentId: null,
+					timestamp: "2026-01-01T00:00:01.000Z",
+					message: { role: "user", content: "message", timestamp: 1000 },
+				},
+			],
+			"m1",
+		);
 		savePersistedSession(tempDir, withMessage);
 
 		for (let index = 1; index <= 33; index++) {
 			const updated = setStaticContext(sessionId, { systemPrompt: `v${index}`, tools: [] });
 			savePersistedSession(tempDir, updated);
 		}
+		await flushPersistedSessions();
 
 		clearAllSessions();
 		loadPersistedSessions(tempDir);

@@ -45,6 +45,10 @@ export class PublicModelCatalog {
 		);
 	}
 
+	providerIds(): Iterable<string> {
+		return this.providers;
+	}
+
 	async get(provider: string, piVersion: string | null, force = false): Promise<CatalogEntry> {
 		if (!this.providers.has(provider)) throw new PublicCatalogRequestError(404, "Unknown public catalog provider");
 		if (!piVersion || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(piVersion)) {

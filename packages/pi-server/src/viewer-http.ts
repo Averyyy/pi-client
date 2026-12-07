@@ -338,7 +338,7 @@ export class ViewerHttp {
 				...(body.subagents !== undefined ? { subagents: subagents(body.subagents) } : {}),
 			};
 			await this.store.update(update, () => isDeleted(update.sessionId));
-			json(res, 200, { accepted: true });
+			json(res, 200, { accepted: true, watching: this.store.hasListeners(update.sessionId) });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "Invalid observer request";
 			if (message === "Observer session deleted") json(res, 410, { error: message, deleted: true });

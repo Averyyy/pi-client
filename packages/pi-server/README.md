@@ -55,7 +55,7 @@ In Pi Client, `/login google-antigravity` checks the existing CLI sign-in and re
 
 ## Public Model Catalogs
 
-The authenticated `/api/model-catalog/providers/:provider?pi-version=<version>` endpoint serves shared public catalogs from pi.dev. Clients request only providers with configured authentication. The server fetches a provider on demand and shares its cached response across clients using the same Pi version. Catalog requests include chat, image, and classifier metadata without provider credentials; clients determine model availability from their own credentials and configuration.
+The authenticated `/api/model-catalog?providers=...&pi-version=<version>` endpoint serves batched shared public catalogs from pi.dev alongside `/api/model-catalog/providers/:provider?pi-version=<version>`. Clients request only providers with configured authentication. The server fetches providers on demand and shares cached responses across clients using the same Pi version. Catalog requests include chat, image, and classifier metadata without provider credentials; clients determine model availability from their own credentials and configuration.
 
 Catalogs are stored under `.model-catalog` inside the session store directory and remain fresh for four hours. Expired entries use ETag revalidation; concurrent requests share one upstream fetch. `force=true` requests revalidation immediately. Server startup does not fetch public catalogs. Failed refreshes report an error and retain the saved catalog for the next attempt. OpenRouter's credential-specific filtering remains on the client.
 
@@ -77,9 +77,9 @@ With auth:
 PI_SERVER_AUTH_TOKEN=your-token PI_SERVER_URL=http://127.0.0.1:4217 pi-client
 ```
 
-Use the same release version for client and server. The authenticated `/api/models` endpoint reports the server's configured models. Client model selection uses the public catalog cache and client authentication. `/api/stream`, `/api/generate-images`, and `/api/classify` resolve server-side provider credentials or use credentials explicitly supplied by the client.
+Use the same release version for client and server. Client model selection uses the server's batched public catalog cache, `/api/accounts`, and client authentication. `/api/stream` (with inline `staticContext`), SSE-only `/api/session/compact` (with inline `staticContext` and `tree`), `/api/generate-images`, and `/api/classify` resolve server-side provider credentials or use credentials explicitly supplied by the client.
 
-Image generation and classification stream heartbeat responses and journal completed results for recovery without repeating the provider operation. Cancellation is acknowledged after provider cleanup finishes. Oversized operation payloads use `/api/request/chunk`, including when clients set a 64 KiB request-body limit.
+Image generation and classification stream heartbeat responses and journal completed results for recovery without repeating the provider operation. Cancellation is acknowledged after provider cleanup finishes. Request bodies of at least 512 bytes use level-1 gzip when smaller than raw UTF-8, and payloads that still exceed the configured byte limit upload raw binary chunks through `/api/request/chunk` (`202` empty acks).
 
 ## Request Timing
 
@@ -120,10 +120,10 @@ PI_SERVER_SESSION_STORE_DIR=/path/to/sessions pi-server viewer unlock
 
 Unlocking takes effect without restarting the server. There is no HTTP unlock endpoint.
 
-Matching `pi-client` releases publish event-triggered updates containing the current branch's committed messages, project directory, title, and explicit run/tool state. The client posts updates when execution starts, content changes, and execution finishes, without an observer connection, heartbeat, or timed reconnect. Running and idle reports share the TUI working indicator's session lifecycle, including tools, compaction, asynchronous completion handlers, and cancellation acknowledgement. Completed idle reports persist across server restarts; unfinished running reports restore as unknown. The browser receives server updates through its own event stream. The observer does not modify the server's inference tree or provider context. Its history and authentication state live under `.viewer` inside the session directory.
+Matching `pi-client` releases publish event-triggered updates through `/api/observer` containing the current branch's committed messages, project directory, title, and explicit run/tool state. Transient mid-turn updates and live drafts are sent while an active browser viewer is watching (`watching: true` in observer responses or `viewer_watching` SSE events on `/api/stream`), and committed entries flush once turns settle. Running and idle reports share the TUI working indicator's session lifecycle, including tools, compaction, asynchronous completion handlers, and cancellation acknowledgement. Completed idle reports persist across server restarts; unfinished running reports restore as unknown. The browser receives server updates through its own event stream. The observer does not modify the server's inference tree or provider context. Its history and authentication state live under `.viewer` inside the session directory.
 
 Existing server sessions are read from the recovered snapshots and WAL records. Projects use the remote working directory declared in the effective system message or Pi's standard system-prompt directory field; only sessions without that metadata appear as unassigned archives. Saved branch history is available without a connected client, and successful session writes update open viewer pages.
 
 The viewer displays history saved by the server or published by a connected client. A session containing only initialization metadata has no saved conversation body. System instructions are used for project metadata and excluded from the conversation display. Images are represented as attachment labels. Transcript Markdown does not execute HTML or load external images.
 
-The frontend is maintained in `viewer/` and ships as static assets in `dist/viewer/`. Build it with `npm run build:viewer`; `npm run build` includes that step. This viewer is independent of the interactive Tau interface launched by `pi-client web`.
+The frontend is maintained in `viewer/` and ships as static assets in `dist/viewer/`. Build it with `npm run build:viewer`; `npm run build` includes that step.

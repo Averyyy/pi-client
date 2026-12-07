@@ -67,9 +67,6 @@ describe("pi-server terminal event errors", () => {
 						headers: { "Content-Type": "text/event-stream" },
 					});
 				}
-				if (path === "/api/session/init" || path === "/api/session/tree/sync") {
-					return Response.json({});
-				}
 				throw new Error("run recovery unavailable");
 			}),
 		);

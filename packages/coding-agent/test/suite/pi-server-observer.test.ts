@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -6,7 +7,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEventListener } from "../../src/core/agent-session.ts";
 import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.ts";
 import { createEventBus } from "../../src/core/event-bus.ts";
-import { type ObserverUpdate, PiServerObserver, projectObserverEntries } from "../../src/core/pi-server-observer.ts";
+import {
+	notifyPiServerObserverWatching,
+	type ObserverUpdate,
+	PiServerObserver,
+	projectObserverEntries,
+} from "../../src/core/pi-server-observer.ts";
+import { decodePiServerBody } from "../../src/core/pi-server-request.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { runPrintMode } from "../../src/modes/print-mode.ts";
 import { createTestResourceLoader } from "../utilities.ts";
@@ -21,12 +28,13 @@ interface ObserverFixture {
 	fail: boolean;
 	deleted: boolean;
 	snapshotRequired: boolean;
+	watchingResponse: boolean;
 	postRequests: number;
 	holdResponse?: Promise<void>;
 }
 
 async function createFixture(): Promise<ObserverFixture> {
-	const chunks = new Map<string, string[]>();
+	const chunks = new Map<string, Buffer[]>();
 	const fixture: ObserverFixture = {
 		server: createServer(),
 		updates: [],
@@ -36,6 +44,7 @@ async function createFixture(): Promise<ObserverFixture> {
 		fail: false,
 		deleted: false,
 		snapshotRequired: false,
+		watchingResponse: true,
 		postRequests: 0,
 	};
 	fixture.server.on("request", async (request, response) => {
@@ -67,32 +76,25 @@ async function createFixture(): Promise<ObserverFixture> {
 			response.destroy();
 			return;
 		}
-		let body: unknown = JSON.parse(raw.toString());
-		if (request.url === "/api/request/chunk") {
-			const envelope = body as {
-				requestId: string;
-				target: string;
-				chunkIndex: number;
-				totalChunks: number;
-				chunk: string;
-			};
-			fixture.chunkTargets.push(envelope.target);
-			const parts = chunks.get(envelope.requestId) ?? [];
-			parts[envelope.chunkIndex] = envelope.chunk;
-			chunks.set(envelope.requestId, parts);
-			if (parts.filter(Boolean).length < envelope.totalChunks) {
-				response.writeHead(200, { "Content-Type": "application/json" }).end(
-					JSON.stringify({
-						received: true,
-						requestId: envelope.requestId,
-						chunkIndex: envelope.chunkIndex,
-						totalChunks: envelope.totalChunks,
-					}),
-				);
+		const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+		let body: unknown;
+		if (parsedUrl.pathname === "/api/request/chunk") {
+			const requestId = parsedUrl.searchParams.get("id") ?? "";
+			const target = parsedUrl.searchParams.get("t") ?? "";
+			const chunkIndex = Number(parsedUrl.searchParams.get("i"));
+			const totalChunks = Number(parsedUrl.searchParams.get("n"));
+			fixture.chunkTargets.push(target);
+			const parts = chunks.get(requestId) ?? [];
+			parts[chunkIndex] = raw;
+			chunks.set(requestId, parts);
+			if (parts.filter(Boolean).length < totalChunks) {
+				response.writeHead(202).end();
 				return;
 			}
-			body = JSON.parse(Buffer.from(parts.join(""), "base64").toString());
-			chunks.delete(envelope.requestId);
+			body = JSON.parse(decodePiServerBody(Buffer.concat(parts)));
+			chunks.delete(requestId);
+		} else {
+			body = JSON.parse(decodePiServerBody(raw));
 		}
 		if (fixture.snapshotRequired && !(body as ObserverUpdate).replace) {
 			response
@@ -103,7 +105,9 @@ async function createFixture(): Promise<ObserverFixture> {
 		fixture.snapshotRequired = false;
 		fixture.updates.push(body as ObserverUpdate);
 		await fixture.holdResponse;
-		response.writeHead(200, { "Content-Type": "application/json" }).end('{"accepted":true}');
+		response
+			.writeHead(200, { "Content-Type": "application/json" })
+			.end(JSON.stringify({ accepted: true, watching: fixture.watchingResponse }));
 	});
 	await new Promise<void>((resolve) => fixture.server.listen(0, "127.0.0.1", resolve));
 	const address = fixture.server.address();
@@ -227,7 +231,11 @@ describe("pi-server observer", () => {
 	it("publishes a full branch through byte-limited transport without sending system instructions or image data", async () => {
 		const manager = SessionManager.inMemory("C:/project");
 		manager.appendMessage({ role: "system", content: "private system prompt", timestamp: 1 });
-		const userId = manager.appendMessage({ role: "user", content: "观察历史".repeat(30000), timestamp: 2 });
+		const userId = manager.appendMessage({
+			role: "user",
+			content: randomBytes(70_000).toString("base64"),
+			timestamp: 2,
+		});
 		manager.appendCompaction("summary", userId, 100000);
 		manager.appendMessage({
 			role: "user",
@@ -897,5 +905,115 @@ describe("pi-server observer", () => {
 		harness.sessionManager.newSession();
 		harness.session.refreshContext();
 		await vi.waitFor(() => expect(fixture.updates.at(-1)?.sessionId).toBe(harness.session.sessionId));
+	});
+
+	it("skips transient live and mid-turn entry posts while no viewer is watching", async () => {
+		let enteredTool = false;
+		let releaseTool: (() => void) | undefined;
+		const toolGate = new Promise<void>((resolve) => {
+			releaseTool = resolve;
+		});
+		let releaseFirstModel: (() => void) | undefined;
+		const firstModelGate = new Promise<void>((resolve) => {
+			releaseFirstModel = resolve;
+		});
+		const tool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Wait",
+			parameters: Type.Object({}),
+			execute: async () => {
+				enteredTool = true;
+				await toolGate;
+				return { content: [{ type: "text", text: "done" }], details: {} };
+			},
+		};
+		const harness = await createHarness({ tools: [tool] });
+		harnesses.push(harness);
+		harness.setResponses([
+			async () => {
+				await firstModelGate;
+				return fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("final answer"),
+		]);
+		const fixture = await createFixture();
+		fixture.watchingResponse = false;
+		fixtures.push(fixture);
+		observers.push(new PiServerObserver(harness.session));
+		await vi.waitFor(() => expect(fixture.updates).toHaveLength(1));
+
+		const run = harness.session.prompt("start");
+		await vi.waitFor(() => expect(fixture.updates).toHaveLength(2));
+		expect(fixture.updates[1]).toMatchObject({ status: "running", live: { message: null, tools: [] } });
+
+		releaseFirstModel?.();
+		await vi.waitFor(() => expect(enteredTool).toBe(true));
+		await new Promise<void>((resolve) => setTimeout(resolve, 120));
+		expect(fixture.updates).toHaveLength(2);
+
+		releaseTool?.();
+		await run;
+		await vi.waitFor(() => expect(fixture.updates.at(-1)?.status).toBe("idle"));
+		expect(fixture.updates).toHaveLength(3);
+		expect(fixture.updates[1]?.append?.map((entry) => entry.role)).toEqual(["user"]);
+		expect(fixture.updates[2]?.append?.map((entry) => entry.role)).toEqual(["assistant", "toolResult", "assistant"]);
+	});
+
+	it("wakes immediately and flushes live draft when notifyPiServerObserverWatching fires mid-turn", async () => {
+		let enteredTool = false;
+		let releaseTool: (() => void) | undefined;
+		const toolGate = new Promise<void>((resolve) => {
+			releaseTool = resolve;
+		});
+		let releaseFirstModel: (() => void) | undefined;
+		const firstModelGate = new Promise<void>((resolve) => {
+			releaseFirstModel = resolve;
+		});
+		const tool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Wait",
+			parameters: Type.Object({ value: Type.String() }),
+			execute: async () => {
+				enteredTool = true;
+				await toolGate;
+				return { content: [{ type: "text", text: "done" }], details: {} };
+			},
+		};
+		const harness = await createHarness({ tools: [tool] });
+		harnesses.push(harness);
+		harness.setResponses([
+			async () => {
+				await firstModelGate;
+				return fauxAssistantMessage(fauxToolCall("wait", { value: "live arg" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("done"),
+		]);
+		const fixture = await createFixture();
+		fixture.watchingResponse = false;
+		fixtures.push(fixture);
+		observers.push(new PiServerObserver(harness.session));
+		await vi.waitFor(() => expect(fixture.updates).toHaveLength(1));
+
+		const run = harness.session.prompt("start");
+		await vi.waitFor(() => expect(fixture.updates).toHaveLength(2));
+		expect(fixture.updates[1]).toMatchObject({ status: "running", live: { message: null, tools: [] } });
+
+		releaseFirstModel?.();
+		await vi.waitFor(() => expect(enteredTool).toBe(true));
+		await new Promise<void>((resolve) => setTimeout(resolve, 100));
+		expect(fixture.updates).toHaveLength(2);
+
+		fixture.watchingResponse = true;
+		notifyPiServerObserverWatching(harness.session.sessionId);
+		await vi.waitFor(() =>
+			expect(fixture.updates.some((update) => update.live.tools[0]?.status === "running")).toBe(true),
+		);
+		expect(fixture.updates.at(-1)?.live.tools[0]).toMatchObject({ name: "wait", arguments: { value: "live arg" } });
+
+		releaseTool?.();
+		await run;
+		await vi.waitFor(() => expect(fixture.updates.at(-1)?.status).toBe("idle"));
 	});
 });

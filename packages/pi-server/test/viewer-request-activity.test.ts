@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPiServer } from "../src/server.ts";
-import { clearAllSessions, getSession } from "../src/session-store.ts";
+import { clearAllSessions, getSession, setStaticContext } from "../src/session-store.ts";
 import { ViewerStore } from "../src/viewer-store.ts";
 import type { ViewerThread } from "../src/viewer-types.ts";
 
@@ -68,15 +68,8 @@ describe("server request activity", () => {
 		return ((await response.json()) as { thread: ViewerThread }).thread;
 	}
 
-	async function initialize(): Promise<void> {
-		expect(
-			(
-				await post("/api/session/init", {
-					sessionId,
-					staticContext: { systemPrompt: "Pi\nCurrent working directory: D:/activity" },
-				})
-			).status,
-		).toBe(200);
+	function initialize(): void {
+		setStaticContext(sessionId, { systemPrompt: "Pi\nCurrent working directory: D:/activity" });
 	}
 
 	beforeEach(async () => {
@@ -106,7 +99,7 @@ describe("server request activity", () => {
 	});
 
 	it("records old stream request shapes without an observer, persists activity and leaves the durable tree unchanged", async () => {
-		await initialize();
+		initialize();
 		const original = structuredClone(getSession(sessionId));
 		const finish = gate();
 		const stream = createAssistantMessageEventStream();
@@ -164,7 +157,7 @@ describe("server request activity", () => {
 	});
 
 	it("does not count completed replays, history reads, synchronization or metadata", async () => {
-		await initialize();
+		initialize();
 		const stream = createAssistantMessageEventStream();
 		stream.push({ type: "done", reason: "stop", message: fauxAssistantMessage("Answer") });
 		stream.end();
@@ -178,21 +171,12 @@ describe("server request activity", () => {
 			expect(response.status).toBe(200);
 			await response.text();
 		}
-		await initialize();
-		await post("/api/session/sync", {
-			sessionId,
-			messages: [{ role: "user", content: "History", timestamp: 9999999 }],
-		});
-		await post("/api/session/update", {
-			sessionId,
-			staticContext: { systemPrompt: "Pi\nCurrent working directory: D:/moved" },
-		});
 		expect((await thread())?.lastActiveAt).toBe(100);
 		expect(provider).toHaveBeenCalledTimes(1);
 	});
 
 	it.each(["construction", "iteration"])("records stream %s failures", async (failure) => {
-		await initialize();
+		initialize();
 		const stream = createAssistantMessageEventStream();
 		stream[Symbol.asyncIterator] = async function* (): AsyncGenerator<AssistantMessageEvent> {
 			yield { type: "start", partial: fauxAssistantMessage("") };
@@ -264,49 +248,45 @@ describe("server request activity", () => {
 		expect(readdirSync(join(directory, ".viewer", "threads"))).toEqual([]);
 	});
 
-	it.each([false, true])(
-		"records compaction execution and excludes run and leaf replays with streaming=%s",
-		async (streamResponse) => {
-			await initialize();
-			const entries = ["u1", "u2"].map((id, index) => ({
-				type: "message",
-				id,
-				parentId: index ? "u1" : null,
-				timestamp: new Date(9999999 + index).toISOString(),
-				message: { role: "user", content: "History", timestamp: 9999999 + index },
-			}));
-			await post("/api/session/tree/sync", { sessionId, entries, leafId: "u2" });
-			const started = gate();
-			const finish = gate();
-			vi.mocked(compactLegacy).mockImplementation(async () => {
-				started.release();
-				await finish.promise;
-				return {
-					ok: true,
-					value: { summary: "Summary", firstKeptEntryId: "u2", tokensBefore: 100, retainedTail: [] },
-				};
-			});
-			const body = {
-				sessionId,
-				model,
-				runId: "compact",
-				streamResponse,
-				settings: { enabled: true, reserveTokens: 100, keepRecentTokens: 1 },
+	it("records compaction execution and excludes run and leaf replays", async () => {
+		const entries = ["u1", "u2"].map((id, index) => ({
+			type: "message" as const,
+			id,
+			parentId: index ? "u1" : null,
+			timestamp: new Date(9999999 + index).toISOString(),
+			message: { role: "user" as const, content: "History", timestamp: 9999999 + index },
+		}));
+		const started = gate();
+		const finish = gate();
+		vi.mocked(compactLegacy).mockImplementation(async () => {
+			started.release();
+			await finish.promise;
+			return {
+				ok: true,
+				value: { summary: "Summary", firstKeptEntryId: "u2", tokensBefore: 100, retainedTail: [] },
 			};
-			const response = await post("/api/session/compact", body);
-			await started.promise;
-			expect((await thread())?.lastActiveAt).toBe(100);
-			clock = 200;
-			finish.release();
-			expect(await response.text()).toContain('"success":true');
-			expect((await thread())?.lastActiveAt).toBe(200);
-			clock = 900;
-			await (await post("/api/session/compact", body)).text();
-			await (await post("/api/session/compact", { ...body, runId: "leaf-replay" })).text();
-			expect((await thread())?.lastActiveAt).toBe(200);
-			expect(compactLegacy).toHaveBeenCalledTimes(1);
-		},
-	);
+		});
+		const body = {
+			sessionId,
+			model,
+			runId: "compact",
+			staticContext: { systemPrompt: "Pi\nCurrent working directory: D:/activity" },
+			tree: { mode: "sync", entries, leafId: "u2" },
+			settings: { enabled: true, reserveTokens: 100, keepRecentTokens: 1 },
+		};
+		const response = await post("/api/session/compact", body);
+		await started.promise;
+		expect((await thread())?.lastActiveAt).toBe(100);
+		clock = 200;
+		finish.release();
+		expect(await response.text()).toContain('"success":true');
+		expect((await thread())?.lastActiveAt).toBe(200);
+		clock = 900;
+		await (await post("/api/session/compact", body)).text();
+		await (await post("/api/session/compact", { ...body, runId: "leaf-replay" })).text();
+		expect((await thread())?.lastActiveAt).toBe(200);
+		expect(compactLegacy).toHaveBeenCalledTimes(1);
+	});
 
 	it.each(["image", "classifier"] as const)(
 		"records %s execution without an observer and excludes operation replay and one-off operations",
@@ -386,7 +366,7 @@ describe("server request activity", () => {
 	);
 
 	it("records deferred stream execution", async () => {
-		await initialize();
+		initialize();
 		const stream = createAssistantMessageEventStream();
 		stream[Symbol.asyncIterator] = async function* (): AsyncGenerator<AssistantMessageEvent> {
 			clock = 200;
@@ -406,7 +386,7 @@ describe("server request activity", () => {
 	});
 
 	it("does not count invalid deferred requests", async () => {
-		await initialize();
+		initialize();
 		const deferred = vi.spyOn(models, "streamDeferred");
 		const response = await post("/api/stream", { sessionId, model, requestKind: "deferred" });
 		expect(response.status).toBe(400);
@@ -428,7 +408,7 @@ describe("server request activity", () => {
 	});
 
 	it("reports activity persistence failures without changing the provider result", async () => {
-		await initialize();
+		initialize();
 		const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
 		vi.spyOn(ViewerStore.prototype, "recordActivity").mockImplementation(() => {
 			throw new Error("Activity storage unavailable");

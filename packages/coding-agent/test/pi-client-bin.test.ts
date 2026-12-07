@@ -70,7 +70,7 @@ describe("coding-agent bins", () => {
 
 			expect(result.status).toBe(0);
 			expect(stdout).toContain("pi-client - AI coding assistant");
-			expect(stdout).toContain("pi-client web");
+			expect(stdout).not.toContain("pi-client web");
 			expect(stdout).toContain("pi-client send <path>");
 			expect(stdout).toContain("PI_SERVER_URL");
 			expect(stdout).toContain("PI_SERVER_AUTH_TOKEN");

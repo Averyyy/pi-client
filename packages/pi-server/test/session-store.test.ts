@@ -2,7 +2,6 @@ import type { SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
 	appendCompactionEntry,
-	appendMessages,
 	appendSessionEntries,
 	clearAllSessions,
 	deleteSession,
@@ -10,12 +9,21 @@ import {
 	getSession,
 	getSessionBranch,
 	hashSessionEntries,
-	replaceMessages,
 	replaceSessionTree,
 	type SessionStaticContext,
 	setStaticContext,
 	switchSessionLeaf,
 } from "../src/session-store.ts";
+
+function userMsgEntry(id: string, parentId: string | null, content: string, timestamp: number): SessionTreeEntry {
+	return {
+		type: "message",
+		id,
+		parentId,
+		timestamp: new Date(timestamp).toISOString(),
+		message: { role: "user", content, timestamp },
+	};
+}
 
 describe("session-store", () => {
 	beforeEach(() => {
@@ -31,7 +39,7 @@ describe("session-store", () => {
 
 	it("returns existing session on subsequent access", () => {
 		const _session1 = getOrCreateSession("test-1");
-		appendMessages("test-1", [{ role: "user", content: "hello", timestamp: 1000 }]);
+		appendSessionEntries("test-1", [userMsgEntry("m1", null, "hello", 1000)], "m1");
 		const session2 = getOrCreateSession("test-1");
 		expect(session2.messages.length).toBe(1);
 	});
@@ -87,7 +95,7 @@ describe("session-store", () => {
 
 	it("appends delta messages", () => {
 		getOrCreateSession("test-1");
-		appendMessages("test-1", [{ role: "user", content: "hello", timestamp: 1000 }]);
+		appendSessionEntries("test-1", [userMsgEntry("m1", null, "hello", 1000)], "m1");
 		const session = getSession("test-1")!;
 		expect(session.messages.length).toBe(1);
 		expect(session.messages[0].role).toBe("user");
@@ -95,7 +103,7 @@ describe("session-store", () => {
 
 	it("replaces messages without changing static context", () => {
 		setStaticContext("test-replace", { systemPrompt: "Keep me" });
-		replaceMessages("test-replace", [{ role: "user", content: "branch", timestamp: 1000 }]);
+		replaceSessionTree("test-replace", [userMsgEntry("m1", null, "branch", 1000)], "m1");
 
 		const session = getSession("test-replace")!;
 		expect(session.messages).toEqual([{ role: "user", content: "branch", timestamp: 1000 }]);
@@ -174,6 +182,7 @@ describe("session-store", () => {
 				message: { role: "user", content: "cycle", timestamp: 1000 },
 			},
 		];
+		cyclic.entriesById = new Map(cyclic.entries.map((entry) => [entry.id, entry]));
 		cyclic.leafId = "cycle";
 
 		expect(() => getSessionBranch(cyclic)).toThrow("session tree contains a parent cycle at entry cycle");

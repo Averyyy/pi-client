@@ -1,7 +1,8 @@
 // Per-session store of projected provider messages, so clients upload each message once.
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, truncateSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, truncateSync } from "node:fs";
+import { appendFile, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import {
@@ -9,7 +10,7 @@ import {
 	hashPiServerContextJson,
 	PI_SERVER_EMPTY_CONTEXT_HASH,
 	type PiServerContextDelta,
-} from "./pi-server-protocol.ts";
+} from "@earendil-works/pi-coding-agent/pi-server-protocol";
 
 /** One line of a session's append-only context file. */
 type ContextRecord = { hash: string; message: Message } | { parent: string; hash: string };
@@ -28,6 +29,10 @@ interface SessionContexts {
 export class ContextStore {
 	private readonly directory: string;
 	private readonly sessions = new Map<string, SessionContexts>();
+	private readonly writeQueues = new Map<string, Promise<void>>();
+	private readonly generations = new Map<string, number>();
+	private readonly deleted = new Set<string>();
+	private dirReady = false;
 
 	constructor(directory: string) {
 		this.directory = directory;
@@ -98,33 +103,74 @@ export class ContextStore {
 	}
 
 	/** Forget a deleted session's messages. */
-	delete(sessionId: string): void {
+	delete(sessionId: string): Promise<void> {
 		this.sessions.delete(sessionId);
-		rmSync(this.path(sessionId), { force: true });
+		this.deleted.add(sessionId);
+		this.generations.set(sessionId, (this.generations.get(sessionId) ?? 0) + 1);
+		const filePath = this.path(sessionId);
+		return this.enqueue(sessionId, async () => {
+			await rm(filePath, { force: true });
+		});
+	}
+
+	/** Drain all pending asynchronous disk writes and deletes. */
+	async flush(): Promise<void> {
+		while (this.writeQueues.size > 0) {
+			await Promise.all([...this.writeQueues.values()]);
+		}
 	}
 
 	private path(sessionId: string): string {
 		return join(this.directory, `${createHash("sha256").update(sessionId).digest("hex")}.context.jsonl`);
 	}
 
+	private enqueue(sessionId: string, task: () => Promise<void>): Promise<void> {
+		const previous = this.writeQueues.get(sessionId) ?? Promise.resolve();
+		const op = previous.then(task);
+		const settled = op
+			.then(
+				() => {},
+				() => {},
+			)
+			.finally(() => {
+				if (this.writeQueues.get(sessionId) === settled) {
+					this.writeQueues.delete(sessionId);
+				}
+			});
+		this.writeQueues.set(sessionId, settled);
+		return op;
+	}
+
 	private append(sessionId: string, records: string[]): void {
 		if (records.length === 0) return;
-		mkdirSync(this.directory, { recursive: true });
-		appendFileSync(this.path(sessionId), `${records.join("\n")}\n`, "utf-8");
+		this.deleted.delete(sessionId);
+		const gen = this.generations.get(sessionId) ?? 0;
+		const payload = `${records.join("\n")}\n`;
+		const filePath = this.path(sessionId);
+		void this.enqueue(sessionId, async () => {
+			if ((this.generations.get(sessionId) ?? 0) !== gen) return;
+			if (!this.dirReady) {
+				await mkdir(this.directory, { recursive: true });
+				this.dirReady = true;
+			}
+			await appendFile(filePath, payload, "utf-8");
+		}).catch((error: unknown) => {
+			console.error(`Failed to persist context for session ${sessionId}:`, error);
+		});
 	}
 
 	private load(sessionId: string): SessionContexts {
 		let store = this.sessions.get(sessionId);
 		if (store) return store;
 		store = { messages: new Map(), prefixes: new Map() };
-		const path = this.path(sessionId);
-		if (existsSync(path)) {
+		const filePath = this.path(sessionId);
+		if (!this.deleted.delete(sessionId) && existsSync(filePath)) {
 			try {
-				readRecords(path, store);
+				readRecords(filePath, store);
 			} catch (error) {
 				// The file only caches client uploads: dropping it makes clients resend their context once.
-				console.warn(`Discarding unreadable context store ${path}:`, error);
-				rmSync(path, { force: true });
+				console.warn(`Discarding unreadable context store ${filePath}:`, error);
+				rmSync(filePath, { force: true });
 				store = { messages: new Map(), prefixes: new Map() };
 			}
 		}

@@ -9,9 +9,17 @@ import { type ObserverSubagent, PiServerSubagents, resolvePiServerSubagents } fr
 import type { SessionEntry } from "./session-manager.ts";
 
 const observers = new WeakMap<AgentSession, PiServerObserver>();
+const observersBySessionId = new Map<string, Set<PiServerObserver>>();
 
 export async function closePiServerObserver(session: AgentSession): Promise<void> {
 	await observers.get(session)?.close();
+}
+
+/** Wake active observer(s) for a session when a viewer connects mid-turn. */
+export function notifyPiServerObserverWatching(sessionId: string): void {
+	const matched = observersBySessionId.get(sessionId);
+	if (!matched) return;
+	for (const observer of matched) observer.wakeForViewer();
 }
 
 type ViewerContent =
@@ -144,6 +152,8 @@ export class PiServerObserver {
 	private liveMessageId = "";
 	private readonly tools = new Map<string, ObserverTool>();
 	private deliveryFailed = false;
+	private watching = false;
+	private wokeDuringRequest = false;
 	private observedSessionId?: string;
 	private readonly subagents: PiServerSubagents;
 	private sentSubagentVersion = -1;
@@ -238,6 +248,20 @@ export class PiServerObserver {
 				return;
 		}
 		this.dirty = true;
+		if (!this.watching) {
+			if (
+				event.type === "message_start" ||
+				event.type === "message_update" ||
+				event.type === "tool_execution_start" ||
+				event.type === "tool_execution_update" ||
+				event.type === "tool_execution_end"
+			) {
+				return;
+			}
+			if ((event.type === "entry_appended" || event.type === "message_committed") && this.session.isWorking) {
+				return;
+			}
+		}
 		this.schedule(
 			event.type === "working_state_changed" || event.type === "compaction_start" || event.type === "compaction_end"
 				? 0
@@ -245,10 +269,42 @@ export class PiServerObserver {
 		);
 	}
 
+	wakeForViewer(): void {
+		this.watching = true;
+		this.wokeDuringRequest = true;
+		if (
+			!this.disposed &&
+			!this.closing &&
+			(this.liveMessage !== null || this.tools.size > 0 || this.historyDirty || this.pendingEntries.length > 0)
+		) {
+			this.dirty = true;
+			clearTimeout(this.timer);
+			this.timer = undefined;
+			this.schedule(0);
+		}
+	}
+
+	private unregisterSessionObserver(sessionId: string | undefined): void {
+		if (!sessionId) return;
+		const set = observersBySessionId.get(sessionId);
+		if (!set) return;
+		set.delete(this);
+		if (set.size === 0) observersBySessionId.delete(sessionId);
+	}
+
 	private syncSession(): void {
 		if (this.observedSessionId === this.session.sessionId) return;
+		this.unregisterSessionObserver(this.observedSessionId);
 		this.controller?.abort();
 		this.observedSessionId = this.session.sessionId;
+		let set = observersBySessionId.get(this.observedSessionId);
+		if (!set) {
+			set = new Set();
+			observersBySessionId.set(this.observedSessionId, set);
+		}
+		set.add(this);
+		this.watching = false;
+		this.wokeDuringRequest = false;
 		this.observerId = randomUUID();
 		this.sequence = 0;
 		this.published = false;
@@ -331,6 +387,7 @@ export class PiServerObserver {
 		let schedulePending = false;
 		try {
 			for (let attempt = 0; attempt < 2; attempt++) {
+				this.wokeDuringRequest = false;
 				this.dirty = false;
 				const branch = this.historyDirty ? this.session.sessionManager.getBranch() : undefined;
 				const sentIndex =
@@ -387,9 +444,12 @@ export class PiServerObserver {
 					}
 				}
 				if (!response.ok) throw new Error(`update failed (HTTP ${response.status})`);
-				const result = (await response.json()) as { accepted: boolean };
+				const result = (await response.json()) as { accepted: boolean; watching?: boolean };
 				if (!result.accepted) throw new Error("update was not accepted");
 				if (observerId !== this.observerId) return false;
+				if (typeof result.watching === "boolean" && (result.watching || !this.wokeDuringRequest)) {
+					this.watching = result.watching;
+				}
 				this.published = true;
 				this.sentSubagentVersion = subagentVersion;
 				if (entries.length > 0) this.sentEntryId = entries.at(-1)?.id;
@@ -417,7 +477,7 @@ export class PiServerObserver {
 		} finally {
 			this.sending = false;
 			if (this.controller === controller) this.controller = undefined;
-			if (schedulePending || observerId !== this.observerId) this.schedule(80);
+			if (schedulePending || observerId !== this.observerId) this.schedule(this.wokeDuringRequest ? 0 : 80);
 		}
 	}
 
@@ -452,6 +512,7 @@ export class PiServerObserver {
 
 	dispose(): void {
 		this.disposed = true;
+		this.unregisterSessionObserver(this.observedSessionId);
 		this.unsubscribe();
 		this.subagents.dispose();
 		clearTimeout(this.timer);

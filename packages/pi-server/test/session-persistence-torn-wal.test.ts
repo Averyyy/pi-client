@@ -3,8 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadPersistedSessions, savePersistedSession } from "../src/session-persistence.ts";
-import { appendMessages, clearAllSessions, getSession } from "../src/session-store.ts";
+import { flushPersistedSessions, loadPersistedSessions, savePersistedSession } from "../src/session-persistence.ts";
+import { appendSessionEntries, clearAllSessions, getSession } from "../src/session-store.ts";
 
 function sessionFilePath(sessionStoreDir: string, sessionId: string): string {
 	const fileName = `${createHash("sha256").update(sessionId).digest("hex")}.json`;
@@ -44,12 +44,13 @@ describe("session-persistence WAL torn tail recovery", () => {
 		testDir = mkdtempSync(join(tmpdir(), "pi-server-torn-wal-"));
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		await flushPersistedSessions();
 		clearAllSessions();
 		rmSync(testDir, { recursive: true, force: true });
 	});
 
-	it("recovers a torn tail, truncates it, and can persist again", () => {
+	it("recovers a torn tail, truncates it, and can persist again", async () => {
 		const sessionId = "test-session-torn";
 		const entry1 = userEntry("entry-1", null, "hello", 1000);
 		const entry2 = userEntry("entry-2", "entry-1", "world", 2000);
@@ -73,8 +74,21 @@ describe("session-persistence WAL torn tail recovery", () => {
 		expect(getSession(sessionId)?.entries.map((entry) => entry.id)).toEqual(["entry-1", "entry-2"]);
 		expect(readFileSync(walFile, "utf8")).toBe(`${JSON.stringify(completeRecord)}\n`);
 
-		const updated = appendMessages(sessionId, [{ role: "user", content: "after restart", timestamp: 3000 }]);
+		const updated = appendSessionEntries(
+			sessionId,
+			[
+				{
+					type: "message",
+					id: "entry-3",
+					parentId: "entry-2",
+					timestamp: "2026-01-01T00:00:03.000Z",
+					message: { role: "user", content: "after restart", timestamp: 3000 },
+				},
+			],
+			"entry-3",
+		);
 		savePersistedSession(testDir, updated);
+		await flushPersistedSessions();
 		clearAllSessions();
 		loadPersistedSessions(testDir);
 		expect(getSession(sessionId)?.messages.map((message) => message.content)).toEqual([

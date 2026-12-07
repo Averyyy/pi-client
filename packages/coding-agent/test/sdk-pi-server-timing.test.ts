@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { resetAllSessionTracking } from "../src/core/pi-server-client.ts";
+import { decodePiServerBody } from "../src/core/pi-server-request.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -69,7 +70,13 @@ it("measures accepted input preparation and tool continuation separately from to
 		"fetch",
 		vi.fn(async (url: string, init?: RequestInit) => {
 			if (!url.endsWith("/api/stream")) return Response.json({ sessionId: "fixture", messageCount: 0 });
-			const body = JSON.parse(String(init?.body)) as { observeTiming?: boolean };
+			const rawBody =
+				typeof init?.body === "string"
+					? init.body
+					: init?.body instanceof Uint8Array
+						? decodePiServerBody(Buffer.from(init.body))
+						: "";
+			const body = JSON.parse(rawBody) as { observeTiming?: boolean };
 			expect(body.observeTiming).toBe(true);
 			requests++;
 			const message: AssistantMessage = {

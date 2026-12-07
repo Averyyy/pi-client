@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -18,7 +19,7 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 const MAX_REQUEST_BYTES = 65_536;
-const largeText = "汉字😀".repeat(20_000);
+const largeText = randomBytes(70_000).toString("base64");
 
 async function listen(server: Server): Promise<string> {
 	server.listen(0, "127.0.0.1");
@@ -52,7 +53,7 @@ describe("pi-client session features through a 64 KiB HTTP proxy", () => {
 		const backend = createPiServer({ sessionStoreDir: join(directory, "server"), authToken: "test-token" }, models);
 		servers.push(backend);
 		const backendUrl = await listen(backend);
-		const requests: Array<{ path: string; bytes: number }> = [];
+		const requests: Array<{ path: string; bytes: number; target?: string }> = [];
 		let rejected = 0;
 		const proxy = createServer(async (request, response) => {
 			const controller = new AbortController();
@@ -61,7 +62,15 @@ describe("pi-client session features through a 64 KiB HTTP proxy", () => {
 				const chunks: Buffer[] = [];
 				for await (const chunk of request) chunks.push(Buffer.from(chunk));
 				const body = Buffer.concat(chunks);
-				requests.push({ path: request.url ?? "/", bytes: body.byteLength });
+				const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+				requests.push({
+					path: parsedUrl.pathname,
+					bytes: body.byteLength,
+					target:
+						parsedUrl.pathname === "/api/request/chunk"
+							? (parsedUrl.searchParams.get("t") ?? undefined)
+							: parsedUrl.pathname,
+				});
 				if (body.byteLength > MAX_REQUEST_BYTES) {
 					rejected++;
 					response.writeHead(413).end("Body exceeds 65536 UTF-8 bytes");
@@ -70,7 +79,10 @@ describe("pi-client session features through a 64 KiB HTTP proxy", () => {
 				const upstream = await fetch(`${backendUrl}${request.url}`, {
 					method: request.method,
 					signal: controller.signal,
-					headers: { authorization: request.headers.authorization ?? "", "content-type": "application/json" },
+					headers: {
+						authorization: request.headers.authorization ?? "",
+						"content-type": request.headers["content-type"] ?? "application/json",
+					},
 					...(body.byteLength > 0 ? { body } : {}),
 				});
 				response.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") ?? "" });
@@ -201,7 +213,7 @@ describe("pi-client session features through a 64 KiB HTTP proxy", () => {
 			const compacted = await session.compact();
 			expect(compacted?.summary).toContain("Compacted operational state");
 			expect(session.sessionManager.getBranch().at(-1)?.type).toBe("compaction");
-			expect(requests.some((request) => request.path === "/api/session/compact")).toBe(true);
+			expect(requests.some((request) => request.target === "/api/session/compact")).toBe(true);
 			expect(requests.every((request) => request.bytes <= MAX_REQUEST_BYTES)).toBe(true);
 			expect(rejected()).toBe(0);
 		} finally {

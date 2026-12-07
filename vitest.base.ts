@@ -90,6 +90,14 @@ export default defineConfig({
 			},
 			{ find: /^@earendil-works\/pi-agent-core$/, replacement: workspaceSourcePaths.agentIndex },
 			{
+				find: /^@earendil-works\/pi-coding-agent\/pi-server-protocol$/,
+				replacement: fileURLToPath(new URL("./packages/coding-agent/src/core/pi-server-protocol.ts", import.meta.url)),
+			},
+			{
+				find: /^@earendil-works\/pi-coding-agent\/pi-server-request$/,
+				replacement: fileURLToPath(new URL("./packages/coding-agent/src/core/pi-server-request.ts", import.meta.url)),
+			},
+			{
 				find: /^@earendil-works\/pi-coding-agent\/antigravity$/,
 				replacement: fileURLToPath(new URL("./packages/coding-agent/src/antigravity.ts", import.meta.url)),
 			},

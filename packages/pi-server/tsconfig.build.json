@@ -6,7 +6,11 @@
 			"@earendil-works/pi-ai": ["../ai/dist/index.d.ts"],
 			"@earendil-works/pi-ai/*": ["../ai/dist/*.d.ts", "../ai/dist/providers/*.d.ts"],
 			"@earendil-works/pi-agent-core": ["../agent/dist/index.d.ts"],
-			"@earendil-works/pi-agent-core/*": ["../agent/dist/*.d.ts"]
+			"@earendil-works/pi-agent-core/*": ["../agent/dist/*.d.ts"],
+			"@earendil-works/pi-coding-agent": ["../coding-agent/dist/index.d.ts"],
+			"@earendil-works/pi-coding-agent/antigravity": ["../coding-agent/dist/antigravity.d.ts"],
+			"@earendil-works/pi-coding-agent/pi-server-protocol": ["../coding-agent/dist/core/pi-server-protocol.d.ts"],
+			"@earendil-works/pi-coding-agent/pi-server-request": ["../coding-agent/dist/core/pi-server-request.d.ts"]
 		},
 		"rootDir": "./src"
 	},

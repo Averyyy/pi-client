@@ -1,34 +1,18 @@
 import { Buffer } from "node:buffer";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 const DEFAULT_MAX_REQUEST_KB = 512;
 const CHUNK_ENDPOINT = "/api/request/chunk";
 const CHUNK_UPLOAD_CONCURRENCY = 4;
+const GZIP_THRESHOLD_BYTES = 512;
+const GZIP_MAGIC_0 = 0x1f;
+const GZIP_MAGIC_1 = 0x8b;
 
 export interface PiServerRequestOptions {
 	serverUrl: string;
 	authToken: string;
 	signal?: AbortSignal;
-}
-
-interface ChunkBody {
-	requestId: string;
-	target: string;
-	chunkIndex: number;
-	totalChunks: number;
-	sha256: string;
-	chunk: string;
-}
-
-interface ChunkAckBody {
-	received: unknown;
-	requestId: unknown;
-	chunkIndex: unknown;
-	totalChunks: unknown;
-}
-
-function jsonByteLength(value: unknown): number {
-	return Buffer.byteLength(JSON.stringify(value), "utf-8");
 }
 
 export function getMaxRequestBytes(): number {
@@ -42,90 +26,34 @@ export function getMaxRequestBytes(): number {
 	return Math.floor(value * 1024);
 }
 
-function makeHeaders(authToken: string): Record<string, string> {
-	return {
-		"Content-Type": "application/json",
-		...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-	};
-}
-
-function sha256(value: string): string {
-	return createHash("sha256").update(value).digest("hex");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null;
-}
-
-function isChunkAckBody(value: unknown): value is ChunkAckBody {
-	return (
-		isRecord(value) && "received" in value && "requestId" in value && "chunkIndex" in value && "totalChunks" in value
-	);
-}
-
-async function isChunkAck(
-	response: Response,
-	requestId: string,
-	chunkIndex: number,
-	totalChunks: number,
-): Promise<boolean> {
-	if (!response.headers.get("Content-Type")?.includes("application/json")) return false;
-	try {
-		const body = (await response.clone().json()) as unknown;
-		return (
-			isChunkAckBody(body) &&
-			body.received === true &&
-			body.requestId === requestId &&
-			body.chunkIndex === chunkIndex &&
-			body.totalChunks === totalChunks
-		);
-	} catch {
-		return false;
-	}
-}
-
-function chunkBodyFits(
-	target: string,
-	requestId: string,
-	encodedLength: number,
-	chunkLength: number,
-	maxBytes: number,
-): boolean {
-	const total = Math.ceil(encodedLength / chunkLength);
-	const body: ChunkBody = {
-		requestId,
-		target,
-		chunkIndex: Math.max(0, total - 1),
-		totalChunks: total,
-		sha256: "0".repeat(64),
-		chunk: "x".repeat(Math.min(chunkLength, encodedLength)),
-	};
-	return jsonByteLength(body) <= maxBytes;
-}
-
-function splitEncodedBody(target: string, requestId: string, encoded: string, maxBytes: number): string[] {
-	if (!chunkBodyFits(target, requestId, encoded.length, 1, maxBytes)) {
-		throw new Error("PI_CLIENT_MAX_REQUEST_KB is too small for pi-server chunk envelopes");
-	}
-
-	let low = 1;
-	let high = encoded.length;
-	let best = 1;
-	while (low <= high) {
-		const mid = Math.floor((low + high) / 2);
-		if (chunkBodyFits(target, requestId, encoded.length, mid, maxBytes)) {
-			best = mid;
-			low = mid + 1;
-		} else {
-			high = mid - 1;
+/** Compress JSON bodies with fast level-1 gzip when smaller than raw UTF-8. */
+export function encodePiServerBody(body: unknown): { payload: Uint8Array<ArrayBuffer>; contentType: string } {
+	const raw = Buffer.from(JSON.stringify(body), "utf-8");
+	if (raw.length >= GZIP_THRESHOLD_BYTES) {
+		const compressed = gzipSync(raw, { level: 1 });
+		if (compressed.length < raw.length) {
+			return {
+				payload: new Uint8Array(compressed.buffer, compressed.byteOffset, compressed.byteLength),
+				contentType: "application/octet-stream",
+			};
 		}
 	}
+	return { payload: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), contentType: "application/json" };
+}
 
-	const chunks: string[] = [];
-	for (let offset = 0; offset < encoded.length; offset += best) {
-		chunks.push(encoded.slice(offset, offset + best));
+/** Decode either raw UTF-8 JSON bytes or gzip-compressed JSON bytes by magic header. */
+export function decodePiServerBody(body: Buffer): string {
+	if (body.length >= 2 && body[0] === GZIP_MAGIC_0 && body[1] === GZIP_MAGIC_1) {
+		return gunzipSync(body).toString("utf-8");
 	}
-	return chunks;
+	return body.toString("utf-8");
+}
+
+function makeHeaders(authToken: string, contentType: string): Record<string, string> {
+	return {
+		"Content-Type": contentType,
+		...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+	};
 }
 
 export class ChunkRequest {
@@ -138,54 +66,44 @@ export class ChunkRequest {
 	async getJson(endpoint: string, headers?: Record<string, string>): Promise<Response> {
 		return fetch(`${this.options.serverUrl}${endpoint}`, {
 			method: "GET",
-			headers: { ...makeHeaders(this.options.authToken), ...headers },
+			headers: { ...makeHeaders(this.options.authToken, "application/json"), ...headers },
 			signal: this.options.signal,
 		});
 	}
 
 	async postJson(endpoint: string, body: unknown): Promise<Response> {
-		const rawJson = JSON.stringify(body);
+		const { payload, contentType } = encodePiServerBody(body);
 		const maxBytes = getMaxRequestBytes();
-		if (Buffer.byteLength(rawJson, "utf-8") <= maxBytes) {
-			return this.#postRawJson(endpoint, rawJson);
+		if (payload.byteLength <= maxBytes) {
+			return this.#postBytes(endpoint, contentType, payload);
 		}
 
+		const totalChunks = Math.ceil(payload.byteLength / maxBytes);
 		const requestId = randomUUID();
-		const encoded = Buffer.from(rawJson, "utf-8").toString("base64");
-		const chunks = splitEncodedBody(endpoint, requestId, encoded, maxBytes);
+		const chunkPrefix = `${CHUNK_ENDPOINT}?id=${requestId}&t=${encodeURIComponent(endpoint)}&n=${totalChunks}&i=`;
 		let nextIndex = 0;
 		let finalResponse: Response | undefined;
 		let failureResponse: Response | undefined;
 
 		const uploadWorker = async (): Promise<void> => {
-			while (nextIndex < chunks.length && finalResponse === undefined && failureResponse === undefined) {
+			while (nextIndex < totalChunks && finalResponse === undefined && failureResponse === undefined) {
 				const index = nextIndex;
 				nextIndex++;
-				const chunk = chunks[index];
-				const chunkBody: ChunkBody = {
-					requestId,
-					target: endpoint,
-					chunkIndex: index,
-					totalChunks: chunks.length,
-					sha256: sha256(chunk),
-					chunk,
-				};
-				const response = await this.#postRawJson(CHUNK_ENDPOINT, JSON.stringify(chunkBody));
+				const chunk = payload.subarray(index * maxBytes, (index + 1) * maxBytes);
+				const response = await this.#postBytes(`${chunkPrefix}${index}`, "application/octet-stream", chunk);
 				if (finalResponse !== undefined || failureResponse !== undefined) return;
 				if (!response.ok) {
 					failureResponse = response;
 					return;
 				}
-				if (!(await isChunkAck(response, requestId, index, chunks.length))) {
+				if (response.status !== 202) {
 					finalResponse = response;
 					return;
 				}
 			}
 		};
 
-		await Promise.all(
-			Array.from({ length: Math.min(CHUNK_UPLOAD_CONCURRENCY, chunks.length) }, () => uploadWorker()),
-		);
+		await Promise.all(Array.from({ length: Math.min(CHUNK_UPLOAD_CONCURRENCY, totalChunks) }, () => uploadWorker()));
 
 		if (failureResponse) return failureResponse;
 		if (finalResponse) return finalResponse;
@@ -193,11 +111,11 @@ export class ChunkRequest {
 		throw new Error("No final chunk response received from pi-server");
 	}
 
-	async #postRawJson(endpoint: string, rawJson: string): Promise<Response> {
+	async #postBytes(endpoint: string, contentType: string, payload: Uint8Array<ArrayBuffer>): Promise<Response> {
 		return fetch(`${this.options.serverUrl}${endpoint}`, {
 			method: "POST",
-			headers: makeHeaders(this.options.authToken),
-			body: rawJson,
+			headers: makeHeaders(this.options.authToken, contentType),
+			body: payload,
 			signal: this.options.signal,
 		});
 	}

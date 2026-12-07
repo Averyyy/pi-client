@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,12 +14,8 @@ const modulePromise =
 				process.exitCode = code;
 			})
 		: args[0] === "update"
-		? import("./update.js").then(async ({ runPiClientUpdate }) => {
-				process.exitCode = await runPiClientUpdate(args.slice(1));
-			})
-		: args[0] === "web"
-			? import("./web.js").then(async ({ runPiClientWeb }) => {
-					process.exitCode = await runPiClientWeb(args.slice(1));
+			? import("./update.js").then(async ({ runPiClientUpdate }) => {
+					process.exitCode = await runPiClientUpdate(args.slice(1));
 				})
 			: runPiClientCli(args);
 
@@ -69,7 +65,9 @@ function runPiClientCli(args) {
 
 function getLocalCliPath() {
 	const entry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
-	return join(dirname(entry), "cli.js");
+	const distDir = dirname(entry);
+	const bundlePath = join(distDir, "bundle", "cli.js");
+	return existsSync(bundlePath) ? bundlePath : join(distDir, "cli.js");
 }
 
 function readRuntimeUpdateGeneration() {
@@ -94,7 +92,9 @@ function getUpdatedGlobalCliPath() {
 		throw new Error(`Could not locate the updated pi-client runtime: ${result.stderr.trim()}`);
 	}
 	const root = result.stdout.trim();
-	return join(root, "@averyyy", "pi-client", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
+	const distDir = join(root, "@averyyy", "pi-client", "node_modules", "@earendil-works", "pi-coding-agent", "dist");
+	const bundlePath = join(distDir, "bundle", "cli.js");
+	return existsSync(bundlePath) ? bundlePath : join(distDir, "cli.js");
 }
 
 function readReloadState(path) {

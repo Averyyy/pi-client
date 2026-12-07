@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -25,18 +25,10 @@ describe("pi-client package", () => {
 		expect(binContent).toContain("result.status !== 75");
 	});
 
-	it("routes the web subcommand through the Tau wrapper", () => {
+	it("does not expose the legacy web subcommand", () => {
 		const binContent = readFileSync(join(pkgRoot, "bin", "pi-client.js"), "utf-8");
-		const webContent = readFileSync(join(pkgRoot, "bin", "web.js"), "utf-8");
-		expect(binContent).toContain('args[0] === "web"');
-		expect(webContent).toContain("TAU_MIRROR_PORT: options.port");
-		expect(webContent).toContain("TAU_HOST: options.host");
-		expect(webContent).toContain('PI_SERVER_MODE: "true"');
-		expect(webContent).toContain('const defaultPort = "1838"');
-		expect(webContent).toContain("pi install npm:@averyyy/pi-tau-codex");
-		expect(webContent).toContain("pi-client install npm:@averyyy/pi-tau-codex");
-		expect(webContent).toContain("pi-client install git:github.com/Averyyy/pi-tau-codex");
-		expect(webContent).toContain("请安装");
+		expect(binContent).not.toContain('args[0] === "web"');
+		expect(existsSync(join(pkgRoot, "bin", "web.js"))).toBe(false);
 	});
 
 	it("routes the send subcommand through the chunked pi-server request", () => {

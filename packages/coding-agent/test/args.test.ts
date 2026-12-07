@@ -31,12 +31,12 @@ describe.sequential("printHelp", () => {
 	test("uses pi-client help for fork-specific commands and settings", () => {
 		const help = captureHelp(true);
 		expect(help).toContain("pi-client - AI coding assistant");
-		expect(help).toContain("pi-client web [--port <port>]");
+		expect(help).not.toContain("pi-client web");
 		expect(help).toContain("pi-client send <path>");
 		expect(help).toContain("PI_SERVER_URL");
 		expect(help).toContain("PI_SERVER_AUTH_TOKEN");
 		expect(help).toContain("PI_CLIENT_MAX_REQUEST_KB");
-		expect(help).toContain("TAU_HOST");
+		expect(help).not.toContain("TAU_HOST");
 		expect(help).toContain("/reload");
 		expect(help).toContain("@averyyy/pi-client");
 		expect(help).toContain("--plan");

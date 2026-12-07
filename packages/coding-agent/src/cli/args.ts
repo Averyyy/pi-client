@@ -327,10 +327,7 @@ export function printHelp(extensionFlags?: ExtensionFlag[]): void {
 	const updateCommand = isPiClient
 		? `  ${APP_NAME} update                    Update global @averyyy/pi-client and @averyyy/pi-server; run /reload in active sessions`
 		: `  ${APP_NAME} update [source|self|pi]   Update pi, extensions, or model catalogs`;
-	const forkCommands = isPiClient
-		? `  ${APP_NAME} web [--port <port>]       Start the Tau browser mirror
-  ${APP_NAME} send <path>              Upload a file or folder to pi-server`
-		: "";
+	const forkCommands = isPiClient ? `  ${APP_NAME} send <path>              Upload a file or folder to pi-server` : "";
 	const extensionFlagsText =
 		extensionFlags && extensionFlags.length > 0
 			? `\n${chalk.bold("Extension CLI Flags:")}\n${extensionFlags
@@ -533,9 +530,7 @@ ${
 	isPiClient
 		? `  PI_SERVER_URL                    - pi-server URL (default: http://127.0.0.1:4217)
   PI_SERVER_AUTH_TOKEN              - Bearer token for pi-server
-  PI_CLIENT_MAX_REQUEST_KB          - Maximum client-to-server JSON request size in KB (default: 512)
-  TAU_HOST                          - Tau bind host for ${APP_NAME} web (default: 127.0.0.1)
-  TAU_MIRROR_PORT                   - Tau mirror port for ${APP_NAME} web (default: 1838)`
+  PI_CLIENT_MAX_REQUEST_KB          - Maximum client-to-server request size in KB (default: 512)`
 		: ""
 }
 

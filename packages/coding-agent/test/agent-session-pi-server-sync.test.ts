@@ -1,9 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { decodePiServerBody } from "../src/core/pi-server-request.ts";
 import { createAgentSession as createSdkAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -22,9 +24,21 @@ async function createTestModelRuntime(provider: string) {
 	return getModelRuntime(modelRegistry);
 }
 
-function parseJsonObject(rawBody: string): Record<string, unknown> {
-	if (!rawBody) return {};
-	const parsed = JSON.parse(rawBody) as unknown;
+function rawRequestBytes(rawBody?: RequestInit["body"] | null): Uint8Array {
+	if (!rawBody) return new Uint8Array(0);
+	if (typeof rawBody === "string") return Buffer.from(rawBody, "utf-8");
+	if (ArrayBuffer.isView(rawBody)) {
+		return new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+	}
+	if (rawBody instanceof ArrayBuffer) return new Uint8Array(rawBody);
+	return new Uint8Array(0);
+}
+
+function parseJsonObject(rawBody?: RequestInit["body"] | null): Record<string, unknown> {
+	const bytes = rawRequestBytes(rawBody);
+	if (bytes.byteLength === 0) return {};
+	const text = decodePiServerBody(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+	const parsed = JSON.parse(text) as unknown;
 	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 		throw new Error("Expected JSON object request body");
 	}
@@ -60,32 +74,11 @@ describe("AgentSession pi-server sync", () => {
 			expect(userTwoEntry).toBeDefined();
 
 			const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
-				const body = parseJsonObject((init?.body as string | undefined) ?? "");
+				if (url.endsWith("/api/observer")) {
+					return Response.json({ accepted: true, watching: false });
+				}
+				const body = parseJsonObject(init?.body);
 				capturedRequests.push({ url, body });
-
-				if (url.endsWith("/api/session/init")) {
-					return new Response(
-						JSON.stringify({
-							sessionId: body.sessionId,
-							staticContextHash: "hash-tree",
-							messageCount: 4,
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-
-				if (url.endsWith("/api/session/tree/sync")) {
-					const entries = body.entries as unknown[];
-					return new Response(
-						JSON.stringify({
-							sessionId: body.sessionId,
-							leafId: body.leafId,
-							staticContextHash: "hash-tree",
-							entryCount: entries.length,
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
 
 				return new Response("Unexpected request", { status: 500 });
 			});
@@ -136,7 +129,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 					capturedRequests.push({ url, body });
 
 					if (url.endsWith("/api/stream")) {
@@ -229,7 +225,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 					capturedRequests.push({ url, body });
 
 					if (url.endsWith("/api/stream")) {
@@ -318,7 +317,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 
 					if (url.endsWith("/api/stream")) {
 						streamCount++;
@@ -391,7 +393,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 					capturedRequests.push({ url, body });
 
 					if (url.endsWith("/api/stream")) {
@@ -617,7 +622,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 					capturedRequests.push({ url, body });
 
 					if (url.endsWith("/api/stream")) {
@@ -705,12 +713,12 @@ describe("AgentSession pi-server sync", () => {
 		for (let index = 0; index < 30; index++) {
 			sessionManager.appendMessage({
 				role: "user",
-				content: `legacy question ${index} ${"x".repeat(1200)}`,
+				content: `legacy question ${index} ${randomBytes(200).toString("base64")}`,
 				timestamp: 1000 + index * 2,
 			});
 			sessionManager.appendMessage({
 				role: "assistant",
-				content: [{ type: "text", text: `legacy answer ${index} ${"y".repeat(1200)}` }],
+				content: [{ type: "text", text: `legacy answer ${index} ${randomBytes(200).toString("base64")}` }],
 				api: model!.api,
 				provider: model!.provider,
 				model: model!.id,
@@ -728,7 +736,8 @@ describe("AgentSession pi-server sync", () => {
 		}
 
 		const maxBytes = 2 * 1024;
-		const capturedRequests: { url: string; bodyBytes: number; body: Record<string, unknown> }[] = [];
+		const capturedRequests: { url: string; path: string; target?: string; bodyBytes: number }[] = [];
+		const chunksByRequest = new Map<string, { chunks: Array<Uint8Array | undefined>; received: number }>();
 
 		try {
 			process.env.PI_SERVER_MODE = "true";
@@ -736,11 +745,53 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const rawBody = (init?.body as string | undefined) ?? "";
-					const body = parseJsonObject(rawBody);
-					capturedRequests.push({ url, bodyBytes: Buffer.byteLength(rawBody, "utf-8"), body });
+					const parsedUrl = new URL(url);
+					const path = parsedUrl.pathname;
+					if (path === "/api/observer") {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const rawBytes = rawRequestBytes(init?.body);
 
-					if (url.endsWith("/api/stream")) {
+					if (path === "/api/request/chunk") {
+						const requestId = parsedUrl.searchParams.get("id");
+						const target = parsedUrl.searchParams.get("t");
+						const index = Number(parsedUrl.searchParams.get("i"));
+						const total = Number(parsedUrl.searchParams.get("n"));
+						if (!requestId || !target || !Number.isInteger(index) || !Number.isInteger(total) || total <= 0) {
+							throw new Error("Expected chunk query parameters");
+						}
+						capturedRequests.push({ url, path, target, bodyBytes: rawBytes.byteLength });
+						let state = chunksByRequest.get(requestId);
+						if (!state) {
+							state = { chunks: Array.from({ length: total }), received: 0 };
+							chunksByRequest.set(requestId, state);
+						}
+						if (!state.chunks[index]) {
+							state.chunks[index] = rawBytes;
+							state.received++;
+						}
+						if (state.received < total) {
+							return new Response(null, { status: 202 });
+						}
+						chunksByRequest.delete(requestId);
+						parseJsonObject(Buffer.concat(state.chunks.map((chunk) => Buffer.from(chunk!))));
+						if (target === "/api/stream") {
+							return new Response(
+								'event: cache_policy\ndata: {"cacheRetention":"short"}\n\n' +
+									'data: {"type":"done","reason":"stop","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2}}\n\n',
+								{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+							);
+						}
+						return new Response(JSON.stringify({ ok: true }), {
+							status: 200,
+							headers: { "Content-Type": "application/json" },
+						});
+					}
+
+					const body = parseJsonObject(init?.body);
+					capturedRequests.push({ url, path, bodyBytes: rawBytes.byteLength });
+
+					if (path === "/api/stream") {
 						return new Response(
 							[
 								'event: cache_policy\ndata: {"cacheRetention":"short"}\n\n',
@@ -751,43 +802,6 @@ describe("AgentSession pi-server sync", () => {
 								'data: {"type":"done","reason":"stop","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2}}\n\n',
 							].join(""),
 							{ status: 200, headers: { "Content-Type": "text/event-stream" } },
-						);
-					}
-
-					if (url.endsWith("/api/request/chunk")) {
-						const target = body.target;
-						if (typeof target !== "string") {
-							throw new Error("Expected chunk target");
-						}
-						const index = body.chunkIndex;
-						const total = body.totalChunks;
-						if (typeof index !== "number" || typeof total !== "number") {
-							throw new Error("Expected numeric chunk index and total");
-						}
-						if (index !== total - 1) {
-							return new Response(
-								JSON.stringify({
-									received: true,
-									requestId: body.requestId,
-									chunkIndex: index,
-									totalChunks: total,
-								}),
-								{ status: 200, headers: { "Content-Type": "application/json" } },
-							);
-						}
-						if (target === "/api/stream") {
-							return new Response(
-								'event: cache_policy\ndata: {"cacheRetention":"short"}\n\n' +
-									'data: {"type":"done","reason":"stop","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2}}\n\n',
-								{ status: 200, headers: { "Content-Type": "text/event-stream" } },
-							);
-						}
-						return new Response(
-							JSON.stringify({ sessionId: body.sessionId, staticContextHash: "hash-long-legacy" }),
-							{
-								status: 200,
-								headers: { "Content-Type": "application/json" },
-							},
 						);
 					}
 
@@ -821,10 +835,10 @@ describe("AgentSession pi-server sync", () => {
 
 			expect(capturedRequests.every((request) => request.bodyBytes <= maxBytes)).toBe(true);
 			const chunkTargets = capturedRequests
-				.filter((request) => request.url.endsWith("/api/request/chunk"))
-				.map((request) => request.body.target);
+				.filter((request) => request.path === "/api/request/chunk")
+				.map((request) => request.target);
 			expect(chunkTargets).toContain("/api/stream");
-			expect(chunkTargets).not.toContain("/api/session/tree/sync");
+			expect(chunkTargets.some((target) => target?.startsWith("/api/session/tree/"))).toBe(false);
 		} finally {
 			if (existsSync(tempDir)) {
 				rmSync(tempDir, { recursive: true, force: true });
@@ -853,7 +867,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 					capturedRequests.push({ url, body });
 
 					if (url.endsWith("/api/stream")) {
@@ -944,7 +961,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 					if (url.endsWith("/api/stream")) {
 						streamSignals.push(init?.signal ?? null);
 					}
@@ -1020,7 +1040,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 					capturedRequests.push({ url, body });
 
 					if (url.endsWith("/api/stream")) {
@@ -1125,7 +1148,10 @@ describe("AgentSession pi-server sync", () => {
 			vi.stubGlobal(
 				"fetch",
 				vi.fn(async (url: string, init?: RequestInit) => {
-					const body = parseJsonObject((init?.body as string | undefined) ?? "");
+					if (url.endsWith("/api/observer")) {
+						return Response.json({ accepted: true, watching: false });
+					}
+					const body = parseJsonObject(init?.body);
 
 					if (url.endsWith("/api/stream")) {
 						streamCount++;
@@ -1162,21 +1188,25 @@ describe("AgentSession pi-server sync", () => {
 						);
 					}
 
-					if (url.endsWith("/api/session/tree/sync")) {
-						serverEntries = [...((body.entries as Array<Record<string, unknown>> | undefined) ?? [])];
-						serverLeafId = (body.leafId as string | null | undefined) ?? null;
-					} else if (url.endsWith("/api/session/tree/append")) {
-						const existingIds = new Set(serverEntries.map((entry) => entry.id));
-						for (const entry of (body.entries as Array<Record<string, unknown>> | undefined) ?? []) {
-							if (!existingIds.has(entry.id)) {
-								serverEntries.push(entry);
-								existingIds.add(entry.id);
+					if (url.endsWith("/api/session/compact")) {
+						const treeOp = body.tree as
+							| { mode?: string; entries?: Array<Record<string, unknown>>; leafId?: string | null }
+							| undefined;
+						if (treeOp?.mode === "sync") {
+							serverEntries = [...(treeOp.entries ?? [])];
+							serverLeafId = treeOp.leafId ?? null;
+						} else if (treeOp?.mode === "append") {
+							const existingIds = new Set(serverEntries.map((entry) => entry.id));
+							for (const entry of treeOp.entries ?? []) {
+								if (!existingIds.has(entry.id)) {
+									serverEntries.push(entry);
+									existingIds.add(entry.id);
+								}
 							}
+							serverLeafId = treeOp.leafId ?? serverLeafId;
+						} else if (treeOp?.mode === "switch") {
+							serverLeafId = treeOp.leafId ?? null;
 						}
-						serverLeafId = (body.leafId as string | null | undefined) ?? null;
-					} else if (url.endsWith("/api/session/tree/switch")) {
-						serverLeafId = (body.leafId as string | null | undefined) ?? null;
-					} else if (url.endsWith("/api/session/compact")) {
 						const compactionEntry = {
 							type: "compaction",
 							id: "server-compact-1",

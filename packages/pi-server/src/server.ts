@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { createServer, type Server as HttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -75,6 +76,14 @@ import {
 	type AntigravityRuntime,
 	logoutAntigravity,
 } from "@earendil-works/pi-coding-agent/antigravity";
+import {
+	buildPiServerTreePrefixHashes,
+	hashPiServerProviderMessages,
+	type PiServerCompactTreeOp,
+	type PiServerContextDelta,
+	type PiServerProviderCallbackRequest,
+} from "@earendil-works/pi-coding-agent/pi-server-protocol";
+import { decodePiServerBody } from "@earendil-works/pi-coding-agent/pi-server-request";
 import { accountProvider, ServerAccounts } from "./accounts.ts";
 import { withAnthropicSubscription } from "./anthropic-subscription.ts";
 import { AntigravityCatalog } from "./antigravity-catalog.ts";
@@ -84,26 +93,24 @@ import { loadConfig } from "./config.ts";
 import { ContextStore } from "./context-store.ts";
 import { PiServerError, PiServerErrorCode, type PiServerErrorResponse } from "./error-codes.ts";
 import { encodeErrorEvent, encodeProxyEvent } from "./event-encoding.ts";
-import {
-	hashPiServerProviderMessages,
-	type PiServerContextDelta,
-	type PiServerProviderCallbackRequest,
-} from "./pi-server-protocol.ts";
 import { logProviderFailure } from "./provider-failure-log.ts";
 import { PublicCatalogRequestError, PublicModelCatalog } from "./public-model-catalog.ts";
 import { ReceiveUploadError, receiveUpload } from "./receive-upload.ts";
-import { CHUNK_ENDPOINT, type RequestChunkBody, type RequestVersion, receiveRequestChunk } from "./request-chunks.ts";
-import { deletePersistedSession, loadPersistedSessions, savePersistedSession } from "./session-persistence.ts";
+import { CHUNK_ENDPOINT, type RequestVersion, receiveRequestChunk } from "./request-chunks.ts";
+import {
+	deletePersistedSession,
+	flushPersistedSessions,
+	loadPersistedSessions,
+	savePersistedSession,
+} from "./session-persistence.ts";
 import {
 	appendCompactionEntry,
-	appendMessages,
 	appendSessionEntries,
 	deleteSession as deleteSessionFromStore,
 	getOrCreateSession,
 	getSession,
 	getSessionBranch,
 	listSessions,
-	replaceMessages,
 	replaceSessionTree,
 	type SessionState,
 	type SessionStaticContext,
@@ -121,13 +128,9 @@ interface ServerRuntime extends ServerConfig {
 	antigravityCatalog: AntigravityCatalog;
 	contexts: ContextStore;
 	viewer: ViewerHttp;
+	activeStreams: Map<string, Set<ServerResponse>>;
 	deletingSessions: Map<string, Promise<void>>;
 	requestVersion: RequestVersion;
-}
-
-interface SessionInitBody {
-	sessionId: string;
-	staticContext?: SessionStaticContext;
 }
 
 interface StreamRequestBody {
@@ -163,35 +166,13 @@ interface StreamRequestBody {
 	};
 }
 
-interface SessionSyncBody {
-	sessionId: string;
-	messages: Message[];
-	staticContext?: SessionStaticContext;
-}
-
-interface SessionAppendBody {
-	sessionId: string;
-	messages: Message[];
-	staticContext?: SessionStaticContext;
-}
-
-interface SessionTreeSyncBody {
-	sessionId: string;
-	entries: SessionTreeEntry[];
-	leafId: string | null;
-	staticContext?: SessionStaticContext;
-}
-
-interface SessionTreeSwitchBody {
-	sessionId: string;
-	leafId: string | null;
-}
-
 interface SessionCompactBody {
 	sessionId: string;
 	runId?: string;
 	model: Model<any>;
 	options?: SimpleStreamOptions & { authSource?: "server-account" };
+	staticContext?: SessionStaticContext;
+	tree?: PiServerCompactTreeOp;
 	settings?: CompactionSettings;
 	preparation?: CompactionPreparationOptions;
 	customInstructions?: string;
@@ -200,7 +181,6 @@ interface SessionCompactBody {
 	cacheFallbackReason?: string;
 	baseTreeHash?: string;
 	fullResponse?: boolean;
-	streamResponse?: boolean;
 }
 
 function createRequestModels(model: Model<any>, options: SimpleStreamOptions) {
@@ -287,18 +267,30 @@ interface StreamRunRecord {
 }
 
 const STREAM_HEARTBEAT = ": keep-alive\n\n";
-const JSON_HEARTBEAT = " \n";
 const STREAM_HEARTBEAT_INTERVAL_MS = 25_000;
 const STREAM_RUN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const streamRuns = new Map<string, StreamRunRecord>();
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBodyBuffer(req: IncomingMessage): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
 		req.on("data", (chunk: Buffer) => chunks.push(chunk));
-		req.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+		req.on("end", () => resolve(Buffer.concat(chunks)));
 		req.on("error", reject);
 	});
+}
+
+function registerActiveStream(config: ServerRuntime, sessionId: string, res: ServerResponse): () => void {
+	let streams = config.activeStreams.get(sessionId);
+	if (!streams) {
+		streams = new Set();
+		config.activeStreams.set(sessionId, streams);
+	}
+	streams.add(res);
+	return () => {
+		streams.delete(res);
+		if (streams.size === 0) config.activeStreams.delete(sessionId);
+	};
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
@@ -339,7 +331,9 @@ function sessionResponseBody(session: SessionState) {
 
 function persistSession(config: ServerRuntime, session: SessionState): void {
 	const changed = session.persistenceChange !== undefined;
-	savePersistedSession(config.sessionStoreDir, session);
+	void savePersistedSession(config.sessionStoreDir, session).catch((error: unknown) => {
+		console.error(`Failed to persist session ${session.sessionId}:`, error);
+	});
 	if (!changed) return;
 	void config.viewer.store.refreshSession(session.sessionId).catch((error: unknown) => {
 		console.error(`Failed to refresh viewer session ${session.sessionId}:`, error);
@@ -687,8 +681,8 @@ async function deleteServerSessions(config: ServerRuntime, ids: string[]): Promi
 		const operation = Promise.resolve().then(async () => {
 			await deleteStreamRunsForSession(id);
 			await config.antigravity.forget(id);
-			config.contexts.delete(id);
-			deletePersistedSession(config.sessionStoreDir, id);
+			await config.contexts.delete(id);
+			await deletePersistedSession(config.sessionStoreDir, id);
 			await config.viewer.store.remove(id);
 			deleteSessionFromStore(id);
 			cleanupSessionResources(id);
@@ -822,136 +816,6 @@ interface SessionCompactSuccessBody {
 interface SessionCompactHttpResponse {
 	status: number;
 	body: PiServerErrorResponse | SessionCompactSuccessBody;
-}
-
-function handleSessionInit(config: ServerRuntime, body: SessionInitBody, res: ServerResponse): void {
-	if (!body.sessionId) {
-		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (body.staticContext) {
-		setStaticContext(body.sessionId, body.staticContext);
-	} else {
-		getOrCreateSession(body.sessionId);
-	}
-	const session = getSession(body.sessionId)!;
-	persistSession(config, session);
-	sendJson(res, 200, sessionResponseBody(session));
-}
-
-function handleSessionUpdate(
-	config: ServerRuntime,
-	body: SessionInitBody & { staticContext: SessionStaticContext },
-	res: ServerResponse,
-): void {
-	if (!body.sessionId) {
-		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (!body.staticContext) {
-		sendError(res, 400, "staticContext is required for update", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	setStaticContext(body.sessionId, body.staticContext);
-	const session = getSession(body.sessionId)!;
-	persistSession(config, session);
-	sendJson(res, 200, sessionResponseBody(session));
-}
-
-function handleSessionSync(config: ServerRuntime, body: SessionSyncBody, res: ServerResponse): void {
-	if (!body.sessionId) {
-		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (!Array.isArray(body.messages)) {
-		sendError(res, 400, "messages is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (body.staticContext) {
-		setStaticContext(body.sessionId, body.staticContext);
-	}
-	const session = replaceMessages(body.sessionId, body.messages);
-	persistSession(config, session);
-	sendJson(res, 200, sessionResponseBody(session));
-}
-
-function handleSessionAppend(config: ServerRuntime, body: SessionAppendBody, res: ServerResponse): void {
-	if (!body.sessionId) {
-		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (!Array.isArray(body.messages)) {
-		sendError(res, 400, "messages is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (body.staticContext) {
-		setStaticContext(body.sessionId, body.staticContext);
-	}
-	const session = appendMessages(body.sessionId, body.messages);
-	persistSession(config, session);
-	sendJson(res, 200, sessionResponseBody(session));
-}
-
-function handleSessionTreeSync(config: ServerRuntime, body: SessionTreeSyncBody, res: ServerResponse): void {
-	if (!body.sessionId) {
-		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (!Array.isArray(body.entries)) {
-		sendError(res, 400, "entries is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (body.staticContext) {
-		setStaticContext(body.sessionId, body.staticContext);
-	}
-	const session = replaceSessionTree(body.sessionId, body.entries, body.leafId ?? null);
-	persistSession(config, session);
-	sendJson(res, 200, sessionResponseBody(session));
-}
-
-function handleSessionTreeAppend(config: ServerRuntime, body: SessionTreeSyncBody, res: ServerResponse): void {
-	if (!body.sessionId) {
-		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	if (!Array.isArray(body.entries)) {
-		sendError(res, 400, "entries is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	try {
-		if (body.staticContext) {
-			setStaticContext(body.sessionId, body.staticContext);
-		}
-		const session = appendSessionEntries(body.sessionId, body.entries, body.leafId ?? null);
-		persistSession(config, session);
-		sendJson(res, 200, sessionResponseBody(session));
-	} catch (error) {
-		if (error instanceof PiServerError) {
-			sendError(res, 400, error.message, error.code, error.details);
-		} else {
-			const message = error instanceof Error ? error.message : String(error);
-			sendError(res, 500, message, PiServerErrorCode.INTERNAL_ERROR);
-		}
-	}
-}
-
-function handleSessionTreeSwitch(config: ServerRuntime, body: SessionTreeSwitchBody, res: ServerResponse): void {
-	if (!body.sessionId) {
-		sendError(res, 400, "sessionId is required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
-		return;
-	}
-	try {
-		const session = switchSessionLeaf(body.sessionId, body.leafId ?? null);
-		persistSession(config, session);
-		sendJson(res, 200, sessionResponseBody(session));
-	} catch (error) {
-		if (error instanceof PiServerError) {
-			sendError(res, 400, error.message, error.code, error.details);
-		} else {
-			const message = error instanceof Error ? error.message : String(error);
-			sendError(res, 500, message, PiServerErrorCode.INTERNAL_ERROR);
-		}
-	}
 }
 
 function prepareSessionCompact(
@@ -1223,48 +1087,6 @@ async function handleSessionCompactStream(
 	}
 }
 
-async function handleSessionCompactJsonStream(
-	config: ServerRuntime,
-	body: SessionCompactBody,
-	prepared: PreparedSessionCompact,
-	res: ServerResponse,
-	run?: StreamRunRecord,
-): Promise<void> {
-	res.writeHead(200, {
-		"Content-Type": "application/json",
-		"Cache-Control": "no-cache",
-		Connection: "keep-alive",
-	});
-	res.flushHeaders();
-	res.write(JSON_HEARTBEAT);
-
-	const heartbeat = setInterval(() => {
-		touchStreamRun(run);
-		if (!res.writableEnded) {
-			res.write(JSON_HEARTBEAT);
-		}
-	}, STREAM_HEARTBEAT_INTERVAL_MS);
-	heartbeat.unref();
-
-	try {
-		const result = await completeSessionCompact(config, body, prepared, run);
-		finishCompactRun(run, result);
-		res.write(JSON.stringify(result.body));
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		if (run?.status === "running") {
-			run.status = run.cancelRequested ? "aborted" : "failed";
-			run.errorMessage = message;
-			run.updatedAt = Date.now();
-		}
-		res.write(JSON.stringify({ error: message }));
-	} finally {
-		clearInterval(heartbeat);
-		settleRun(run);
-		res.end();
-	}
-}
-
 function finishCompactRun(run: StreamRunRecord | undefined, result: SessionCompactHttpResponse): void {
 	if (!run) return;
 	if (run.cancelRequested || run.controller.signal.aborted) {
@@ -1296,6 +1118,40 @@ async function handleSessionCompact(
 		sendJson(res, 200, existingRun.compactResult);
 		return;
 	}
+	if (body.sessionId && (body.staticContext || body.tree)) {
+		if (body.tree?.mode === "sync" && !body.tree.replace) {
+			const existing = getSession(body.sessionId);
+			if (
+				existing &&
+				existing.entries.length > 0 &&
+				(body.tree.entries.length < existing.entries.length ||
+					buildPiServerTreePrefixHashes(body.tree.entries)[existing.entries.length] !== existing.treeHash)
+			) {
+				sendError(res, 409, "Session tree diverged from server history", PiServerErrorCode.SESSION_STATE_CONFLICT);
+				return;
+			}
+		}
+		try {
+			if (body.staticContext) setStaticContext(body.sessionId, body.staticContext);
+			if (body.tree) {
+				if (body.tree.mode === "sync") {
+					replaceSessionTree(body.sessionId, body.tree.entries, body.tree.leafId ?? null);
+				} else if (body.tree.mode === "append") {
+					appendSessionEntries(body.sessionId, body.tree.entries, body.tree.leafId ?? null);
+				} else {
+					switchSessionLeaf(body.sessionId, body.tree.leafId ?? null);
+				}
+			}
+			const synced = getSession(body.sessionId);
+			if (synced) persistSession(config, synced);
+		} catch (error) {
+			if (error instanceof PiServerError) {
+				sendError(res, 400, error.message, error.code, error.details);
+				return;
+			}
+			throw error;
+		}
+	}
 	const prepared = prepareSessionCompact(body, models);
 	if ("status" in prepared) {
 		sendJson(res, prepared.status, prepared.body);
@@ -1314,11 +1170,7 @@ async function handleSessionCompact(
 	const activityVersion = config.requestVersion;
 	recordSessionActivity(config, body.sessionId, activityVersion);
 	try {
-		if (body.streamResponse) {
-			await handleSessionCompactStream(config, body, prepared, res, run);
-		} else {
-			await handleSessionCompactJsonStream(config, body, prepared, res, run);
-		}
+		await handleSessionCompactStream(config, body, prepared, res, run);
 	} finally {
 		recordSessionActivity(config, body.sessionId, activityVersion);
 	}
@@ -1474,7 +1326,7 @@ async function handleStream(
 		sendError(
 			res,
 			400,
-			"Session has no static context. Initialize with /api/session/init first.",
+			"Session has no static context. Supply staticContext in /api/stream.",
 			PiServerErrorCode.SESSION_NO_STATIC_CONTEXT,
 		);
 		return;
@@ -1644,6 +1496,7 @@ async function handleStream(
 	});
 	res.flushHeaders();
 	res.write(STREAM_HEARTBEAT);
+	const unregisterStream = body.ephemeral ? undefined : registerActiveStream(config, body.sessionId, res);
 
 	const heartbeat = setInterval(() => {
 		touchStreamRun(run);
@@ -1721,6 +1574,7 @@ async function handleStream(
 					: requestModels.streamSimple(resolvedModel, context, streamOptions);
 		}
 	} catch (err) {
+		unregisterStream?.();
 		if (agySession) await config.antigravity.forget(body.sessionId);
 		clearInterval(heartbeat);
 		logFailure("dispatch", err);
@@ -1802,6 +1656,7 @@ async function handleStream(
 			sendTiming();
 			writeStreamError(res, message);
 		} finally {
+			unregisterStream?.();
 			clearInterval(heartbeat);
 			if (agySession && run?.status !== "completed") await config.antigravity.forget(body.sessionId);
 			if (!terminalSeen) logFailure("stream", undefined, undefined, "stream_ended_without_terminal");
@@ -2082,41 +1937,6 @@ async function handlePostRequest(
 		return true;
 	}
 
-	if (pathname === "/api/session/init") {
-		handleSessionInit(config, body as SessionInitBody, res);
-		return true;
-	}
-
-	if (pathname === "/api/session/update") {
-		handleSessionUpdate(config, body as SessionInitBody & { staticContext: SessionStaticContext }, res);
-		return true;
-	}
-
-	if (pathname === "/api/session/sync") {
-		handleSessionSync(config, body as SessionSyncBody, res);
-		return true;
-	}
-
-	if (pathname === "/api/session/append") {
-		handleSessionAppend(config, body as SessionAppendBody, res);
-		return true;
-	}
-
-	if (pathname === "/api/session/tree/sync") {
-		handleSessionTreeSync(config, body as SessionTreeSyncBody, res);
-		return true;
-	}
-
-	if (pathname === "/api/session/tree/append") {
-		handleSessionTreeAppend(config, body as SessionTreeSyncBody, res);
-		return true;
-	}
-
-	if (pathname === "/api/session/tree/switch") {
-		handleSessionTreeSwitch(config, body as SessionTreeSwitchBody, res);
-		return true;
-	}
-
 	if (pathname === "/api/session/compact") {
 		await handleSessionCompact(config, body as SessionCompactBody, res, streamModels);
 		return true;
@@ -2221,8 +2041,6 @@ interface ModelOperationBody {
 }
 
 interface ImageOperationBody extends ModelOperationBody {
-	/** Pi 1.7 used openrouter-images for chat completions. */
-	openrouterImageEndpoint?: "/images";
 	model: ImageModel<ImageApi>;
 	context: ImagesContext;
 	options?: ImagesOptions & { authSource?: "server-account" };
@@ -2263,14 +2081,7 @@ async function handleModelOperation(
 		);
 		return;
 	}
-	const legacyOpenRouterImage =
-		body.kind === "image" &&
-		body.model.provider === "openrouter" &&
-		body.model.api === "openrouter-images" &&
-		body.openrouterImageEndpoint === undefined;
-	const operation = legacyOpenRouterImage
-		? { ...body, model: { ...body.model, api: "openrouter-chat-images" } }
-		: body;
+	const operation = body;
 	const existing = getStreamRun(body.sessionId, body.runId);
 	if (existing && existing.kind !== body.kind) {
 		sendError(res, 409, "runId belongs to a different operation", PiServerErrorCode.INVALID_REQUEST);
@@ -2349,9 +2160,7 @@ async function handleModelOperation(
 			if (result.stopReason === "error") logFailure("result");
 			run.operationResult = run.cancelRequested
 				? { ...result, stopReason: "aborted", errorMessage: "Model operation aborted" }
-				: legacyOpenRouterImage
-					? { ...result, api: body.model.api }
-					: result;
+				: result;
 			run.status =
 				run.cancelRequested || result.stopReason === "aborted"
 					? "aborted"
@@ -2430,9 +2239,20 @@ export function createPiServer(
 		antigravityCatalog: new AntigravityCatalog(() => antigravity.cwd()),
 		contexts: new ContextStore(serverConfig.sessionStoreDir),
 		viewer,
+		activeStreams: new Map(),
 		deletingSessions: new Map(),
 		requestVersion: { version: 0 },
 	};
+	viewer.store.watchStartListeners.add((sessionId) => {
+		const streams = config.activeStreams.get(sessionId);
+		if (!streams) return;
+		const frame = `data: ${JSON.stringify({ type: "viewer_watching" })}\n\n`;
+		for (const streamRes of streams) {
+			if (!streamRes.destroyed && !streamRes.writableEnded) {
+				streamRes.write(frame);
+			}
+		}
+	});
 
 	const server = createServer(async (req, res) => {
 		const requestStartedAt = performance.now();
@@ -2461,6 +2281,52 @@ export function createPiServer(
 		}
 		if (authStatus !== 200) {
 			sendJson(res, authStatus, { error: authStatus === 423 ? "Viewer locked" : "Unauthorized" });
+			return;
+		}
+		if (req.method === "GET" && url.pathname === "/api/model-catalog") {
+			const piVersion = url.searchParams.get("pi-version");
+			const providersParam = url.searchParams.get("providers");
+			const force = url.searchParams.get("force") === "true";
+			const providerIds = providersParam
+				? providersParam
+						.split(",")
+						.map((value) => value.trim())
+						.filter(Boolean)
+				: [...catalog.providerIds()];
+			try {
+				const entries = await Promise.all(
+					providerIds.map(async (providerId) => {
+						try {
+							const entry = await catalog.get(providerId, piVersion, force);
+							return [
+								providerId,
+								{
+									status: entry.status,
+									body: JSON.parse(entry.body) as unknown,
+									...(entry.etag ? { etag: entry.etag } : {}),
+									...(entry.lastModified ? { lastModified: entry.lastModified } : {}),
+								},
+							] as const;
+						} catch (error) {
+							if (error instanceof PublicCatalogRequestError && error.status === 400) throw error;
+							return [
+								providerId,
+								{
+									status: error instanceof PublicCatalogRequestError ? error.status : 502,
+									error: error instanceof Error ? error.message : String(error),
+								},
+							] as const;
+						}
+					}),
+				);
+				sendJson(res, 200, { version: piVersion, providers: Object.fromEntries(entries) });
+			} catch (error) {
+				sendError(
+					res,
+					error instanceof PublicCatalogRequestError ? error.status : 502,
+					error instanceof Error ? error.message : String(error),
+				);
+			}
 			return;
 		}
 		const catalogMatch = /^\/api\/model-catalog\/providers\/([^/]+)$/.exec(url.pathname);
@@ -2521,29 +2387,6 @@ export function createPiServer(
 			}
 			return;
 		}
-		if (req.method === "GET" && url.pathname === "/api/models") {
-			try {
-				const stripHeaders = <T extends { headers?: unknown }>(model: T): T => ({ ...model, headers: undefined });
-				sendJson(res, 200, {
-					models: models.getAllModels().map(stripHeaders),
-					available: (await models.getAllAvailable()).map(stripHeaders),
-					providers: models.getProviders().map((provider) => ({
-						id: provider.id,
-						fetchDeferred: provider.fetchDeferred !== undefined,
-						cancelDeferred: provider.cancelDeferred !== undefined,
-					})),
-				});
-			} catch (error) {
-				sendError(
-					res,
-					500,
-					error instanceof Error ? error.message : String(error),
-					PiServerErrorCode.INTERNAL_ERROR,
-				);
-			}
-			return;
-		}
-
 		const runMatch = /^\/api\/session\/([^/]+)\/runs\/([^/]+)$/.exec(url.pathname);
 		if (req.method === "GET" && runMatch) {
 			handleSessionRun(decodeURIComponent(runMatch[1]), decodeURIComponent(runMatch[2]), res);
@@ -2552,7 +2395,7 @@ export function createPiServer(
 
 		const runAbortMatch = /^\/api\/session\/([^/]+)\/runs\/([^/]+)\/abort$/.exec(url.pathname);
 		if (req.method === "POST" && runAbortMatch) {
-			await readBody(req);
+			await readBodyBuffer(req);
 			if (rejectDeletingSession(config, { sessionId: decodeURIComponent(runAbortMatch[1]) }, res, requestVersion))
 				return;
 			await handleSessionRunAbort(decodeURIComponent(runAbortMatch[1]), decodeURIComponent(runAbortMatch[2]), res);
@@ -2592,10 +2435,16 @@ export function createPiServer(
 
 		if (req.method === "POST" && url.pathname === CHUNK_ENDPOINT) {
 			try {
-				const body = JSON.parse(await readBody(req)) as RequestChunkBody;
-				const chunkResult = receiveRequestChunk(body, { requestVersion });
+				const meta = {
+					requestId: url.searchParams.get("id") ?? "",
+					target: url.searchParams.get("t") ?? "",
+					chunkIndex: Number(url.searchParams.get("i")),
+					totalChunks: Number(url.searchParams.get("n")),
+				};
+				const chunk = await readBodyBuffer(req);
+				const chunkResult = receiveRequestChunk(meta, chunk, { requestVersion });
 				if (!chunkResult.complete) {
-					sendJson(res, 200, chunkResult.ack);
+					res.writeHead(202).end();
 					return;
 				}
 				const handled = await handlePostRequest(
@@ -2625,7 +2474,7 @@ export function createPiServer(
 
 		if (req.method === "POST") {
 			try {
-				const body = JSON.parse(await readBody(req)) as unknown;
+				const body = JSON.parse(decodePiServerBody(await readBodyBuffer(req))) as unknown;
 				if (
 					await handlePostRequest(
 						config,
@@ -2673,6 +2522,8 @@ export function createPiServer(
 		const catalogCleanup = catalog.close();
 		return close.call(this, (error) => {
 			void Promise.all([
+				config.contexts.flush(),
+				flushPersistedSessions(),
 				viewer.store.flush(),
 				accountCleanup,
 				catalogCleanup,

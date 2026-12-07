@@ -49,7 +49,12 @@ const packageDefs = [
 		id: "pi-coding-agent",
 		source: "packages/coding-agent",
 		name: "@averyyy/pi-coding-agent",
-		requiredFiles: ["dist/cli.js", "dist/core/pi-server-request.js", "dist/antigravity.js"],
+		requiredFiles: [
+			"dist/cli.js",
+			"dist/core/pi-server-protocol.js",
+			"dist/core/pi-server-request.js",
+			"dist/antigravity.js",
+		],
 		removeFiles: ["npm-shrinkwrap.json"],
 		mutate: (pkg, version) => {
 			setDependency(pkg, "@earendil-works/pi-agent-core", `npm:@averyyy/pi-agent-core@${version}`);

@@ -49,6 +49,15 @@ describe("asynchronous viewer authentication", () => {
 		expect(auth.hasCookie(request(undefined, nextCookie))).toBe(false);
 	});
 
+	it("skips disk reads on unlocked valid Bearer requests", async () => {
+		const auth = new ViewerAuth(directory, "fixture");
+		auths.push(auth);
+		const readSpy = vi.spyOn(fs, "readFile");
+		readSpy.mockClear();
+		expect(await auth.authenticate(request("fixture"))).toBe(200);
+		expect(readSpy).not.toHaveBeenCalled();
+	});
+
 	it("awaits state reads without blocking the event loop and keeps missing credentials outside the failure budget", async () => {
 		const auth = new ViewerAuth(directory, "fixture");
 		auths.push(auth);
@@ -68,7 +77,7 @@ describe("asynchronous viewer authentication", () => {
 			return JSON.stringify({ failures: 0, generation: 1 });
 		});
 		let settled = false;
-		const pending = auth.authenticate(request("fixture"));
+		const pending = auth.authenticate(request("fixture"), true);
 		void pending.then(() => {
 			settled = true;
 		});

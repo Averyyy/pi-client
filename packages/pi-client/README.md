@@ -32,16 +32,6 @@ PI_SERVER_URL=https://pi-server.example.com pi-client send /path/to/file-or-fold
 
 The server saves it under its configured upload directory, which defaults to `~/.pi/upload_files`.
 
-Start the browser UI:
-
-```bash
-pi-client install npm:@averyyy/pi-tau-codex
-# or: pi install npm:@averyyy/pi-tau-codex
-PI_SERVER_URL=https://pi-server.example.com pi-client web
-```
-
-The web command starts `pi-client` in Tau mirror mode. Install the standalone `@averyyy/pi-tau-codex` extension into the shared `~/.pi/agent` settings first. Tau listens on `http://127.0.0.1:1838` by default.
-
 ## Server Auth
 
 If your server uses an auth token, set it on the client:
@@ -52,17 +42,15 @@ PI_SERVER_AUTH_TOKEN=your-token PI_SERVER_URL=http://127.0.0.1:4217 pi-client
 
 Use matching client and server releases. Ordinary provider credentials, environment overrides, and request headers are configured on the client and forwarded for inference. Devin accounts store and resolve their credentials on the server. Google Antigravity uses `agy` on the PiServer host.
 
-Ordinary built-in model catalogs come from pi-server's shared pi.dev cache. Server metadata takes precedence over bundled metadata for the same model type and ID, independently of the package build date. The client requests catalogs only for providers with configured authentication and determines chat, image, and classifier availability from its own credentials and configuration. OpenRouter's credential-specific model filtering runs on the client. The Devin catalog comes from PiServer and the Antigravity catalog comes from `agy`. Extensions and codemode scripts use the normal model registry APIs. MCP connections, tools, and other provider logins remain in the client process.
+Ordinary built-in model catalogs come from pi-server's shared pi.dev cache via batched `GET /api/model-catalog` requests for configured providers, and startup shares a single `/api/accounts` snapshot read. Server metadata takes precedence over bundled metadata for the same model type and ID, independently of the package build date. The client determines chat, image, and classifier availability from its own credentials and configuration. OpenRouter's credential-specific model filtering runs on the client. The Devin catalog comes from PiServer and the Antigravity catalog comes from `agy`. Extensions and codemode scripts use the normal model registry APIs. MCP connections, tools, and other provider logins remain in the client process.
 
-`PI_CLIENT_MAX_REQUEST_KB=64` limits each client HTTP request body to 65,536 UTF-8 bytes. Larger prompts, tool definitions, images, operation payloads, and session trees use the shared chunk transport.
+`PI_CLIENT_MAX_REQUEST_KB` (default `512`, e.g. `64`) strictly bounds each client HTTP request body. Payloads of at least 512 bytes use level-1 gzip when smaller than raw UTF-8; requests whose wire payload still exceeds the limit stream parallel raw binary slices through `POST /api/request/chunk` (`202` empty acks).
 
 ## Read-only Server Viewer
 
-Open the server URL in a browser and sign in with its Bearer token to browse saved threads by project. The client publishes committed conversation history and live thinking/tool activity through an independent observation channel. Observer connection errors are reported in the terminal and do not interrupt prompts or tools. Reconnecting refreshes the server's read-only projection of the current branch.
+Open the server URL in a browser and sign in with its Bearer token to browse saved threads by project. The client publishes committed conversation history and live thinking/tool activity through `/api/observer` when at least one viewer is watching; while no viewer is watching, transient mid-turn drafts are skipped and committed entries flush once turns settle. Active viewers wake observer live streaming through `/api/observer` responses and `viewer_watching` SSE events on `/api/stream`. Observer connection errors are reported in the terminal and do not interrupt prompts or tools.
 
-The browser can view threads but cannot operate the client. Run and idle indicators follow the client lifecycle; an interrupted observation connection is shown explicitly. Both client and server must include the observer feature for live updates and project metadata.
-
-Normal runtime shutdown waits up to ten seconds for the final observation update. A delivery failure is reported without changing the prompt result or exit status.
+The browser can view threads but cannot operate the client. Run and idle indicators follow the client lifecycle. Normal runtime shutdown waits up to ten seconds for the final observation update, and delivery failures are reported without changing the prompt result or exit status.
 
 ## Prompt Cache Warming
 

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPiServer, type ServerConfig } from "../src/server.ts";
 import {
-	appendMessages,
+	appendSessionEntries,
 	clearAllSessions,
 	getOrCreateSession,
 	type SessionStaticContext,
@@ -58,55 +58,68 @@ describe("pi-server integration", () => {
 		};
 		setStaticContext(sessionId, ctx);
 
-		appendMessages(sessionId, [{ role: "user", content: "Hello", timestamp: 1000 }]);
+		appendSessionEntries(
+			sessionId,
+			[
+				{
+					type: "message",
+					id: "m1",
+					parentId: null,
+					timestamp: new Date(1000).toISOString(),
+					message: { role: "user", content: "Hello", timestamp: 1000 },
+				},
+			],
+			"m1",
+		);
 
 		const session = getOrCreateSession(sessionId);
 		expect(session.messages.length).toBe(1);
 		expect(session.messages[0].role).toBe("user");
 
-		appendMessages(sessionId, [
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "Hi!" }],
-				api: "openai-completions",
-				provider: "opencode-go",
-				model: "glm-5.1",
-				usage: {
-					input: 5,
-					output: 2,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 7,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		appendSessionEntries(
+			sessionId,
+			[
+				{
+					type: "message",
+					id: "m2",
+					parentId: "m1",
+					timestamp: new Date(2000).toISOString(),
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "Hi!" }],
+						api: "openai-completions",
+						provider: "opencode-go",
+						model: "glm-5.1",
+						usage: {
+							input: 5,
+							output: 2,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 7,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: 2000,
+					},
 				},
-				stopReason: "stop",
-				timestamp: 2000,
-			},
-		]);
+			],
+			"m2",
+		);
 
 		const updated = getOrCreateSession(sessionId);
 		expect(updated.messages.length).toBe(2);
 	});
 
-	it("session init endpoint creates session with static context", async () => {
+	it("returns 404 for removed /api/session/init endpoint", async () => {
 		const res = await fetch(`${baseUrl}/api/session/init`, {
 			method: "POST",
 			headers: {
 				"Content-Type": "application/json",
 				Authorization: "Bearer test-token",
 			},
-			body: JSON.stringify({
-				sessionId: "http-test",
-				staticContext: {
-					systemPrompt: "You are a coding assistant.",
-					tools: [{ name: "read", description: "Read a file", parameters: {} }],
-				},
-			}),
+			body: JSON.stringify({ sessionId: "http-test" }),
 		});
-		expect(res.status).toBe(200);
-		const body = (await res.json()) as ServerResponse;
-		expect(body.sessionId).toBe("http-test");
-		expect(body.staticContextHash).toBeTruthy();
+		expect(res.status).toBe(404);
 	});
 
 	it("rejects stream without prior static context", async () => {
@@ -167,10 +180,11 @@ describe("pi-server integration", () => {
 			}),
 		});
 		expect(res.status).toBe(200);
+		await res.text();
 	});
 
 	it("rejects unauthenticated requests when auth token is configured", async () => {
-		const res = await fetch(`${baseUrl}/api/session/init`, {
+		const res = await fetch(`${baseUrl}/api/stream`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ sessionId: "unauth" }),
@@ -181,6 +195,7 @@ describe("pi-server integration", () => {
 	it("health check works without auth", async () => {
 		const res = await fetch(`${baseUrl}/health`);
 		expect(res.status).toBe(200);
+		await res.text();
 	});
 
 	it("returns 404 for unknown routes with auth", async () => {

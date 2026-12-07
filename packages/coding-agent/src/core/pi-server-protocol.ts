@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import type { SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import type { AnyModel, Message, ProviderResponse, Tool } from "@earendil-works/pi-ai";
 import type { AntigravityCallback } from "../antigravity.ts";
@@ -27,29 +27,63 @@ export function hashPiServerStaticContext(context: PiServerStaticContext | undef
 	return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
-function canonicalizeJson(value: unknown): unknown {
-	if (Array.isArray(value)) return value.map(canonicalizeJson);
-	if (value && typeof value === "object") {
-		const record = value as Record<string, unknown>;
-		return Object.fromEntries(
-			Object.entries(record)
-				.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-				.map(([key, item]) => [key, canonicalizeJson(item)]),
-		);
+function writeCanonicalJson(hash: Hash, value: unknown): void {
+	if (value !== null && typeof value === "object") {
+		const withToJson = value as { toJSON?: () => unknown };
+		if (typeof withToJson.toJSON === "function") {
+			value = withToJson.toJSON();
+		}
 	}
-	return value;
+	if (value === null || typeof value !== "object") {
+		hash.update(JSON.stringify(value) ?? "null");
+		return;
+	}
+	if (Array.isArray(value)) {
+		hash.update("[");
+		for (let i = 0; i < value.length; i++) {
+			if (i > 0) hash.update(",");
+			const item = value[i];
+			if (item === undefined || typeof item === "function" || typeof item === "symbol") {
+				hash.update("null");
+			} else {
+				writeCanonicalJson(hash, item);
+			}
+		}
+		hash.update("]");
+		return;
+	}
+	const record = value as Record<string, unknown>;
+	const keys = Object.keys(record).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+	hash.update("{");
+	let wroteEntry = false;
+	for (const key of keys) {
+		const item = record[key];
+		if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+		if (wroteEntry) hash.update(",");
+		wroteEntry = true;
+		hash.update(JSON.stringify(key));
+		hash.update(":");
+		writeCanonicalJson(hash, item);
+	}
+	hash.update("}");
 }
 
 export function hashPiServerProviderMessages(messages: readonly Message[]): string {
-	return createHash("sha256")
-		.update(JSON.stringify(canonicalizeJson(messages)))
-		.digest("hex");
+	const hash = createHash("sha256");
+	writeCanonicalJson(hash, messages);
+	return hash.digest("hex");
 }
 
 export const PI_SERVER_EMPTY_TREE_HASH = createHash("sha256").update("pi-tree-v1").digest("hex");
 
+const treeEntryHashCache = new WeakMap<SessionTreeEntry, string>();
+
 export function hashPiServerTreeEntry(entry: SessionTreeEntry): string {
-	return createHash("sha256").update(JSON.stringify(entry)).digest("hex");
+	const cached = treeEntryHashCache.get(entry);
+	if (cached !== undefined) return cached;
+	const digest = createHash("sha256").update(JSON.stringify(entry)).digest("hex");
+	treeEntryHashCache.set(entry, digest);
+	return digest;
 }
 
 export function appendPiServerTreeHash(previousHash: string, entryHash: string): string {
@@ -86,7 +120,23 @@ export interface PiServerContextDelta {
 	store?: PiServerContextStoreMode;
 }
 
+export type PiServerCompactTreeOp =
+	| { mode: "sync"; entries: SessionTreeEntry[]; leafId: string | null; replace?: boolean }
+	| { mode: "append"; entries: SessionTreeEntry[]; leafId: string | null }
+	| { mode: "switch"; leafId: string | null };
+
 export const PI_SERVER_EMPTY_CONTEXT_HASH = createHash("sha256").update("pi-context-v1").digest("hex");
+
+const contextMessageHashCache = new WeakMap<Message, string>();
+
+/** Hash one projected message from its JSON, memoizing finalized message objects in memory. */
+export function hashPiServerContextMessage(message: Message): string {
+	const cached = contextMessageHashCache.get(message);
+	if (cached !== undefined) return cached;
+	const digest = createHash("sha256").update(JSON.stringify(message)).digest("hex");
+	contextMessageHashCache.set(message, digest);
+	return digest;
+}
 
 /** Hash one projected message from its exact JSON, so client and server name the same bytes. */
 export function hashPiServerContextJson(json: string): string {

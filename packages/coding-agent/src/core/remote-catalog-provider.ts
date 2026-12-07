@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	type AnyModel,
 	getModelType,
@@ -80,6 +81,137 @@ function remoteModels(entry: ModelsStoreEntry | undefined, localGeneratedAt: num
  * `scripts/model-catalog-protocol.ts`). So a client receives catalogs published after its release,
  * and those catalogs must work with this client's code.
  */
+interface CatalogBatchRequest {
+	providerId: string;
+	validator: string | undefined;
+	force: boolean | undefined;
+	signal: AbortSignal;
+	resolve: (response: Response) => void;
+	reject: (error: unknown) => void;
+}
+
+interface ServerCatalogBatch {
+	pending: CatalogBatchRequest[];
+	scheduled: boolean;
+}
+
+interface BatchCatalogEntryResponse {
+	status: number;
+	body?: unknown;
+	etag?: string;
+	lastModified?: string;
+	error?: string;
+}
+
+const catalogBatchStorage = new AsyncLocalStorage<ServerCatalogBatch>();
+
+/** Coalesce concurrent PI_SERVER_MODE catalog refreshes into one GET /api/model-catalog request. */
+export async function runWithServerCatalogBatch<T>(fn: () => Promise<T>): Promise<T> {
+	if (process.env.PI_SERVER_MODE !== "true") return fn();
+	if (catalogBatchStorage.getStore()) return fn();
+	return catalogBatchStorage.run({ pending: [], scheduled: false }, fn);
+}
+
+function fetchServerProviderCatalog(
+	providerId: string,
+	validator: string | undefined,
+	force: boolean | undefined,
+	signal: AbortSignal,
+): Promise<Response> {
+	return new ChunkRequest({
+		serverUrl: process.env.PI_SERVER_URL ?? "http://127.0.0.1:4217",
+		authToken: process.env.PI_SERVER_AUTH_TOKEN ?? "",
+		signal,
+	}).getJson(
+		`/api/model-catalog/providers/${encodeURIComponent(providerId)}?pi-version=${encodeURIComponent(VERSION)}${force ? "&force=true" : ""}`,
+		validator ? { "if-none-match": validator } : undefined,
+	);
+}
+
+async function flushCatalogBatch(batch: ServerCatalogBatch): Promise<void> {
+	const items = batch.pending.splice(0, batch.pending.length);
+	batch.scheduled = false;
+	const active: CatalogBatchRequest[] = [];
+	for (const item of items) {
+		if (item.signal.aborted) item.reject(item.signal.reason);
+		else active.push(item);
+	}
+	if (active.length === 0) return;
+	if (active.length === 1) {
+		const single = active[0];
+		try {
+			single.resolve(
+				await fetchServerProviderCatalog(single.providerId, single.validator, single.force, single.signal),
+			);
+		} catch (error) {
+			single.reject(error);
+		}
+		return;
+	}
+
+	const combinedController = new AbortController();
+	let remaining = active.length;
+	const cleanupListeners: (() => void)[] = [];
+	for (const item of active) {
+		const onAbort = () => {
+			remaining--;
+			if (remaining === 0) combinedController.abort(item.signal.reason);
+		};
+		item.signal.addEventListener("abort", onAbort, { once: true });
+		cleanupListeners.push(() => item.signal.removeEventListener("abort", onAbort));
+	}
+
+	try {
+		const providerIds = [...new Set(active.map((item) => item.providerId))];
+		const anyForce = active.some((item) => item.force);
+		const response = await new ChunkRequest({
+			serverUrl: process.env.PI_SERVER_URL ?? "http://127.0.0.1:4217",
+			authToken: process.env.PI_SERVER_AUTH_TOKEN ?? "",
+			signal: combinedController.signal,
+		}).getJson(
+			`/api/model-catalog?pi-version=${encodeURIComponent(VERSION)}&providers=${encodeURIComponent(providerIds.join(","))}${anyForce ? "&force=true" : ""}`,
+		);
+		if (!response.ok) {
+			const errorText = await response.text();
+			for (const item of active) {
+				if (item.signal.aborted) item.reject(item.signal.reason);
+				else item.resolve(new Response(errorText, { status: response.status, headers: response.headers }));
+			}
+			return;
+		}
+		const payload = (await response.json()) as { providers?: Record<string, BatchCatalogEntryResponse> };
+		for (const item of active) {
+			if (item.signal.aborted) {
+				item.reject(item.signal.reason);
+				continue;
+			}
+			const entry = payload.providers?.[item.providerId];
+			if (!entry) {
+				item.resolve(new Response(null, { status: 404 }));
+				continue;
+			}
+			if (entry.error !== undefined || entry.status !== 200) {
+				item.resolve(new Response(entry.error ?? "", { status: entry.status }));
+				continue;
+			}
+			const headers = new Headers({ "Content-Type": "application/json" });
+			if (entry.etag) headers.set("ETag", entry.etag);
+			if (entry.lastModified) headers.set("Last-Modified", entry.lastModified);
+			const normalizedEtag = entry.etag?.replace(/^W\//, "");
+			const normalizedValidator = item.validator?.replace(/^W\//, "");
+			if (normalizedValidator && normalizedEtag && normalizedValidator === normalizedEtag) {
+				item.resolve(new Response(null, { status: 304, headers }));
+			} else {
+				item.resolve(new Response(JSON.stringify(entry.body), { status: 200, headers }));
+			}
+		}
+	} catch (error) {
+		for (const item of active) item.reject(error);
+	} finally {
+		for (const remove of cleanupListeners) remove();
+	}
+}
+
 function requestCatalog(
 	providerId: string,
 	catalogBaseUrl: string,
@@ -88,14 +220,19 @@ function requestCatalog(
 	force?: boolean,
 ): Promise<Response> {
 	if (process.env.PI_SERVER_MODE === "true") {
-		return new ChunkRequest({
-			serverUrl: process.env.PI_SERVER_URL ?? "http://127.0.0.1:4217",
-			authToken: process.env.PI_SERVER_AUTH_TOKEN ?? "",
-			signal,
-		}).getJson(
-			`/api/model-catalog/providers/${encodeURIComponent(providerId)}?pi-version=${encodeURIComponent(VERSION)}${force ? "&force=true" : ""}`,
-			validator ? { "if-none-match": validator } : undefined,
-		);
+		const batch = catalogBatchStorage.getStore();
+		if (batch) {
+			return new Promise<Response>((resolve, reject) => {
+				batch.pending.push({ providerId, validator, force, signal, resolve, reject });
+				if (!batch.scheduled) {
+					batch.scheduled = true;
+					queueMicrotask(() => {
+						void flushCatalogBatch(batch);
+					});
+				}
+			});
+		}
+		return fetchServerProviderCatalog(providerId, validator, force, signal);
 	}
 	const url = new URL(`/api/models/providers/${encodeURIComponent(providerId)}`, catalogBaseUrl);
 	url.searchParams.set("types", REMOTE_CATALOG_MODEL_TYPES.join(","));

@@ -1,37 +1,37 @@
-import type {
-	appendFileSync,
-	existsSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import type { existsSync, readdirSync, readFileSync, truncateSync } from "node:fs";
+import type { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { savePersistedSession } from "../src/session-persistence.ts";
 import { clearAllSessions, replaceSessionTree } from "../src/session-store.ts";
 
-const fsMock = vi.hoisted(() => ({
-	appendFileSync: vi.fn<typeof appendFileSync>(),
+const fsSyncMock = vi.hoisted(() => ({
 	existsSync: vi.fn<typeof existsSync>(),
-	mkdirSync: vi.fn<typeof mkdirSync>(),
 	readdirSync: vi.fn<typeof readdirSync>(),
 	readFileSync: vi.fn<typeof readFileSync>(),
-	renameSync: vi.fn<typeof renameSync>(),
-	rmSync: vi.fn<typeof rmSync>(),
-	writeFileSync: vi.fn<typeof writeFileSync>(),
+	truncateSync: vi.fn<typeof truncateSync>(),
+}));
+
+const fsMock = vi.hoisted(() => ({
+	appendFile: vi.fn<typeof appendFile>().mockResolvedValue(undefined),
+	mkdir: vi.fn<typeof mkdir>().mockResolvedValue(undefined),
+	rename: vi.fn<typeof rename>().mockResolvedValue(undefined),
+	rm: vi.fn<typeof rm>().mockResolvedValue(undefined),
+	writeFile: vi.fn<typeof writeFile>().mockResolvedValue(undefined),
 }));
 
 vi.mock("node:fs", () => ({
-	appendFileSync: fsMock.appendFileSync,
-	existsSync: fsMock.existsSync,
-	mkdirSync: fsMock.mkdirSync,
-	readdirSync: fsMock.readdirSync,
-	readFileSync: fsMock.readFileSync,
-	renameSync: fsMock.renameSync,
-	rmSync: fsMock.rmSync,
-	writeFileSync: fsMock.writeFileSync,
+	existsSync: fsSyncMock.existsSync,
+	readdirSync: fsSyncMock.readdirSync,
+	readFileSync: fsSyncMock.readFileSync,
+	truncateSync: fsSyncMock.truncateSync,
+}));
+
+vi.mock("node:fs/promises", () => ({
+	appendFile: fsMock.appendFile,
+	mkdir: fsMock.mkdir,
+	rename: fsMock.rename,
+	rm: fsMock.rm,
+	writeFile: fsMock.writeFile,
 }));
 
 const originalPlatform = process.platform;
@@ -66,6 +66,11 @@ describe("session-persistence rename retry", () => {
 	beforeEach(() => {
 		clearAllSessions();
 		vi.clearAllMocks();
+		fsMock.appendFile.mockResolvedValue(undefined);
+		fsMock.mkdir.mockResolvedValue(undefined);
+		fsMock.rename.mockResolvedValue(undefined);
+		fsMock.rm.mockResolvedValue(undefined);
+		fsMock.writeFile.mockResolvedValue(undefined);
 		setPlatform(originalPlatform);
 	});
 
@@ -74,55 +79,35 @@ describe("session-persistence rename retry", () => {
 		setPlatform(originalPlatform);
 	});
 
-	it("retries Windows rename EPERM without deleting the target file", () => {
+	it("retries Windows rename EPERM without deleting the target file", async () => {
 		setPlatform("win32");
-		fsMock.renameSync
-			.mockImplementationOnce(() => {
-				throw errno("EPERM");
-			})
-			.mockImplementationOnce(() => undefined);
+		fsMock.rename.mockRejectedValueOnce(errno("EPERM")).mockResolvedValueOnce(undefined);
 
-		savePersistedSession("/sessions", persistedSession());
+		await savePersistedSession("/sessions", persistedSession());
 
-		expect(fsMock.renameSync).toHaveBeenCalledTimes(2);
-		expect(fsMock.rmSync.mock.calls.every(([path]) => String(path).endsWith(".wal"))).toBe(true);
+		expect(fsMock.rename).toHaveBeenCalledTimes(2);
+		expect(fsMock.rm.mock.calls.every(([path]) => String(path).endsWith(".wal"))).toBe(true);
 	});
 
-	it("does not retry EPERM outside Windows", () => {
+	it("does not retry EPERM outside Windows", async () => {
 		setPlatform("linux");
 		const error = errno("EPERM");
-		fsMock.renameSync.mockImplementationOnce(() => {
-			throw error;
-		});
+		fsMock.rename.mockRejectedValueOnce(error);
 
-		let thrown: unknown;
-		try {
-			savePersistedSession("/sessions", persistedSession());
-		} catch (caught) {
-			thrown = caught;
-		}
+		await expect(savePersistedSession("/sessions", persistedSession())).rejects.toBe(error);
 
-		expect(thrown).toBe(error);
-		expect(fsMock.renameSync).toHaveBeenCalledTimes(1);
-		expect(fsMock.rmSync).toHaveBeenCalledTimes(1);
+		expect(fsMock.rename).toHaveBeenCalledTimes(1);
+		expect(fsMock.rm).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not retry non-EPERM rename errors on Windows", () => {
+	it("does not retry non-EPERM rename errors on Windows", async () => {
 		setPlatform("win32");
 		const error = errno("EACCES");
-		fsMock.renameSync.mockImplementationOnce(() => {
-			throw error;
-		});
+		fsMock.rename.mockRejectedValueOnce(error);
 
-		let thrown: unknown;
-		try {
-			savePersistedSession("/sessions", persistedSession());
-		} catch (caught) {
-			thrown = caught;
-		}
+		await expect(savePersistedSession("/sessions", persistedSession())).rejects.toBe(error);
 
-		expect(thrown).toBe(error);
-		expect(fsMock.renameSync).toHaveBeenCalledTimes(1);
-		expect(fsMock.rmSync).toHaveBeenCalledTimes(1);
+		expect(fsMock.rename).toHaveBeenCalledTimes(1);
+		expect(fsMock.rm).toHaveBeenCalledTimes(1);
 	});
 });

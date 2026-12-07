@@ -2,13 +2,13 @@ import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ContextStore } from "../src/context-store.ts";
 import {
 	appendPiServerContextHash,
 	hashPiServerContextJson,
 	PI_SERVER_EMPTY_CONTEXT_HASH,
-} from "../src/pi-server-protocol.ts";
+} from "@earendil-works/pi-coding-agent/pi-server-protocol";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ContextStore } from "../src/context-store.ts";
 
 const user = (text: string, timestamp: number): Message => ({ role: "user", content: text, timestamp });
 const hash = (message: Message) => hashPiServerContextJson(JSON.stringify(message));
@@ -42,10 +42,11 @@ describe("ContextStore", () => {
 		expect(store.resolve("session", { base: prefix(first), messages: [hash(third)] })).toEqual([first, third]);
 	});
 
-	it("reads a context from stored messages without recording its new messages", () => {
+	it("reads a context from stored messages without recording its new messages", async () => {
 		const store = new ContextStore(directory);
 		const [first, second, oneOff] = [user("first", 1), user("second", 2), user("one-off", 3)];
 		store.resolve("session", { messages: [first, second] });
+		await store.flush();
 		const [file] = readdirSync(directory);
 		const recorded = readFileSync(join(directory, file), "utf-8");
 		// A warm replay names the whole stored prefix; a one-off request appends its own message.
@@ -68,7 +69,7 @@ describe("ContextStore", () => {
 		expect(store.resolve("session", { messages: [hash(first)] })).toBeUndefined();
 	});
 
-	it("restores messages, prefixes, and stored replies after a restart", () => {
+	it("restores messages, prefixes, and stored replies after a restart", async () => {
 		const first = user("first", 1);
 		const reply: Message = {
 			role: "assistant",
@@ -90,6 +91,7 @@ describe("ContextStore", () => {
 		const before = new ContextStore(directory);
 		before.resolve("session", { messages: [first] });
 		before.add("session", [reply]);
+		await before.flush();
 		const after = new ContextStore(directory);
 		expect(after.resolve("session", { base: prefix(first), messages: [hash(reply), user("next", 3)] })).toEqual([
 			first,
@@ -98,9 +100,11 @@ describe("ContextStore", () => {
 		]);
 	});
 
-	it("drops a torn final record and keeps the records before it", () => {
+	it("drops a torn final record and keeps the records before it", async () => {
 		const first = user("first", 1);
-		new ContextStore(directory).resolve("session", { messages: [first] });
+		const before = new ContextStore(directory);
+		before.resolve("session", { messages: [first] });
+		await before.flush();
 		const [file] = readdirSync(directory);
 		const intact = readFileSync(join(directory, file), "utf-8");
 		appendFileSync(join(directory, file), '{"hash":"torn","mess');
@@ -109,9 +113,11 @@ describe("ContextStore", () => {
 		expect(readFileSync(join(directory, file), "utf-8")).toBe(intact);
 	});
 
-	it("discards a store with a damaged record so the client uploads its context again", () => {
+	it("discards a store with a damaged record so the client uploads its context again", async () => {
 		const first = user("first", 1);
-		new ContextStore(directory).resolve("session", { messages: [first] });
+		const before = new ContextStore(directory);
+		before.resolve("session", { messages: [first] });
+		await before.flush();
 		const [file] = readdirSync(directory);
 		const lines = readFileSync(join(directory, file), "utf-8").split("\n");
 		rmSync(join(directory, file));
@@ -119,11 +125,12 @@ describe("ContextStore", () => {
 		expect(new ContextStore(directory).resolve("session", { base: prefix(first), messages: [] })).toBeUndefined();
 	});
 
-	it("deletes a session's messages", () => {
+	it("deletes a session's messages", async () => {
 		const store = new ContextStore(directory);
 		const first = user("first", 1);
 		store.resolve("session", { messages: [first] });
 		store.delete("session");
+		await store.flush();
 		expect(readdirSync(directory)).toEqual([]);
 		expect(store.resolve("session", { messages: [hash(first)] })).toBeUndefined();
 	});

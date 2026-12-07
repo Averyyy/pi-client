@@ -34,6 +34,7 @@ import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "@earendil-works/pi-mcp";
 import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AntigravityCatalog } from "../../pi-server/src/antigravity-catalog.ts";
 import { clearAllRequestChunks } from "../../pi-server/src/request-chunks.ts";
 import { createPiServer } from "../../pi-server/src/server.ts";
 import { clearAllSessions } from "../../pi-server/src/session-store.ts";
@@ -138,6 +139,7 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 	let providerOptions: SimpleStreamOptions[];
 
 	beforeEach(async () => {
+		vi.spyOn(AntigravityCatalog.prototype, "snapshot").mockResolvedValue({ models: null });
 		clearAllSessions();
 		clearAllRequestChunks();
 		resetAllSessionTracking();
@@ -233,13 +235,14 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 			const chunks: Buffer[] = [];
 			for await (const chunk of req) chunks.push(Buffer.from(chunk));
 			const body = Buffer.concat(chunks);
+			const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
 			requests.push({
-				path: req.url ?? "/",
+				path: parsedUrl.pathname,
 				bytes: body.length,
 				target:
-					req.url === "/api/request/chunk"
-						? (JSON.parse(body.toString()) as { target: string }).target
-						: undefined,
+					parsedUrl.pathname === "/api/request/chunk"
+						? (parsedUrl.searchParams.get("t") ?? undefined)
+						: parsedUrl.pathname,
 			});
 			if (body.length > 65_536 || rejected) {
 				res.writeHead(body.length > 65_536 ? 413 : 503, { "Content-Type": "application/json" });
@@ -253,7 +256,10 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 			try {
 				const reply = await fetch(`${serverUrl}${req.url}`, {
 					method: req.method,
-					headers: { Authorization: req.headers.authorization ?? "", "Content-Type": "application/json" },
+					headers: {
+						Authorization: req.headers.authorization ?? "",
+						"Content-Type": req.headers["content-type"] ?? "application/json",
+					},
 					body: req.method === "POST" ? body : undefined,
 					signal: controller.signal,
 				});
@@ -308,9 +314,8 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 		return runtime;
 	}
 
-	it("preserves the OpenRouter image endpoint across the Pi 1.7 and 1.8 wire formats", async () => {
+	it("routes OpenRouter image models through pi-server", async () => {
 		const current = { ...image, provider: "openrouter", api: "openrouter-images" } as const;
-		const chatImages = { ...current, id: "chat-images", api: "openrouter-chat-images" } as const;
 		const generateImages = vi.fn(
 			async (model: ImageModel<string>): Promise<AssistantImages> => ({
 				api: model.api,
@@ -325,27 +330,23 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 		models.setProvider(
 			createProvider({
 				id: "openrouter",
-				models: [current, chatImages],
+				models: [current],
 				auth: { apiKey: { name: "Fixture key", resolve: async () => ({ auth: { apiKey: "fixture" } }) } },
 				images: {
 					"openrouter-images": { generateImages },
-					"openrouter-chat-images": { generateImages },
 				},
 			}),
 		);
 		const context = { input: [{ type: "text", text: "draw" }] } as const;
-		const legacy = await fetch(`${process.env.PI_SERVER_URL}/api/generate-images`, {
+		const response = await fetch(`${process.env.PI_SERVER_URL}/api/generate-images`, {
 			method: "POST",
 			headers: { Authorization: "Bearer fixture-proxy-token", "Content-Type": "application/json" },
-			body: JSON.stringify({ model: current, context, sessionId: "legacy", runId: "legacy", ephemeral: true }),
+			body: JSON.stringify({ model: current, context, sessionId: "current", runId: "current", ephemeral: true }),
 		});
 
-		expect(await legacy.text()).toContain('"api":"openrouter-images"');
+		expect(await response.text()).toContain('"api":"openrouter-images"');
 		expect((await generateImagesPiServer(current, { input: [...context.input] })).api).toBe("openrouter-images");
-		expect(generateImages.mock.calls.map(([model]) => model.api)).toEqual([
-			"openrouter-chat-images",
-			"openrouter-images",
-		]);
+		expect(generateImages.mock.calls.map(([model]) => model.api)).toEqual(["openrouter-images", "openrouter-images"]);
 	});
 
 	it("uses client model types and availability while routing operations through the server", async () => {
@@ -370,7 +371,7 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 		expect((await runtime.getAvailableOfType("image", providerId))[0]?.id).toBe("shared");
 		expect((await runtime.getAvailableOfType("classifier", providerId))[0]?.id).toBe("shared");
 		expect(requests.filter((request) => request.path === "/api/models")).toHaveLength(0);
-		const largeText = "你".repeat(30_000);
+		const largeText = randomBytes(72_000).toString("base64");
 		const generated = await remoteProvider.generateImages!(runtime.getModelOfType("image", providerId, "shared")!, {
 			input: [
 				{ type: "text", text: largeText },
@@ -1450,11 +1451,7 @@ describe("pi-client model operations through HTTP with a 65536-byte request limi
 				}
 				expect(requests.every((request) => request.bytes <= 65_536)).toBe(true);
 				if (exposure !== "codemode")
-					expect(
-						requests.some(
-							(request) => request.target === "/api/stream" || request.target === "/api/session/init",
-						),
-					).toBe(true);
+					expect(requests.some((request) => request.target === "/api/stream")).toBe(true);
 			} finally {
 				session.dispose();
 			}

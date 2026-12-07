@@ -1,16 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
-import {
-	appendFileSync,
-	existsSync,
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	truncateSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, truncateSync } from "node:fs";
+import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import {
@@ -48,6 +39,9 @@ interface PersistedSessionMeta {
 }
 
 const persistedSessions = new Map<string, PersistedSessionMeta>();
+const writeQueues = new Map<string, Promise<void>>();
+const generations = new Map<string, number>();
+const ensuredDirs = new Set<string>();
 
 function sessionFileName(sessionId: string): string {
 	return `${createHash("sha256").update(sessionId).digest("hex")}.json`;
@@ -65,121 +59,51 @@ function persistedSessionKey(sessionStoreDir: string, sessionId: string): string
 	return `${sessionStoreDir}\0${sessionId}`;
 }
 
+function enqueuePersistence(key: string, task: () => Promise<void>): Promise<void> {
+	const previous = writeQueues.get(key) ?? Promise.resolve();
+	const op = previous.then(task);
+	const settled = op
+		.then(
+			() => {},
+			() => {},
+		)
+		.finally(() => {
+			if (writeQueues.get(key) === settled) {
+				writeQueues.delete(key);
+			}
+		});
+	writeQueues.set(key, settled);
+	return op;
+}
+
+async function ensureDir(sessionStoreDir: string): Promise<void> {
+	if (ensuredDirs.has(sessionStoreDir)) return;
+	await mkdir(sessionStoreDir, { recursive: true });
+	ensuredDirs.add(sessionStoreDir);
+}
+
 function isRetryableRenameError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	const code = (error as NodeJS.ErrnoException).code;
 	return process.platform === "win32" && code === "EPERM";
 }
 
-function sleepSync(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function replaceFileSync(sourcePath: string, targetPath: string): void {
+async function replaceFile(sourcePath: string, targetPath: string): Promise<void> {
 	for (let attempt = 0; attempt <= REPLACE_RETRY_DELAYS_MS.length; attempt++) {
 		try {
-			renameSync(sourcePath, targetPath);
+			await rename(sourcePath, targetPath);
 			return;
 		} catch (error) {
 			if (!isRetryableRenameError(error) || attempt === REPLACE_RETRY_DELAYS_MS.length) {
 				throw error;
 			}
-			sleepSync(REPLACE_RETRY_DELAYS_MS[attempt]);
+			await delay(REPLACE_RETRY_DELAYS_MS[attempt]);
 		}
 	}
-}
-
-function assertRecord(value: unknown, path: string): asserts value is Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		throw new Error(`${path} must be an object`);
-	}
-}
-
-function assertString(value: unknown, path: string): asserts value is string {
-	if (typeof value !== "string") {
-		throw new Error(`${path} must be a string`);
-	}
-}
-
-function assertNumber(value: unknown, path: string): asserts value is number {
-	if (typeof value !== "number" || !Number.isFinite(value)) {
-		throw new Error(`${path} must be a finite number`);
-	}
-}
-
-function assertNullableString(value: unknown, path: string): asserts value is string | null {
-	if (value !== null && typeof value !== "string") {
-		throw new Error(`${path} must be a string or null`);
-	}
-}
-
-function assertStaticContext(value: unknown): asserts value is SessionStaticContext | undefined {
-	if (value === undefined) return;
-	assertRecord(value, "session.staticContext");
-	const systemPrompt = value.systemPrompt;
-	if (systemPrompt !== undefined && typeof systemPrompt !== "string") {
-		throw new Error("session.staticContext.systemPrompt must be a string");
-	}
-	const tools = value.tools;
-	if (tools !== undefined) {
-		if (!Array.isArray(tools)) {
-			throw new Error("session.staticContext.tools must be an array");
-		}
-		for (const [index, tool] of tools.entries()) {
-			assertRecord(tool, `session.staticContext.tools[${index}]`);
-			assertString(tool.name, `session.staticContext.tools[${index}].name`);
-			assertString(tool.description, `session.staticContext.tools[${index}].description`);
-			if (tool.parameters === undefined) {
-				throw new Error(`session.staticContext.tools[${index}].parameters is required`);
-			}
-		}
-	}
-}
-
-function assertSessionTreeEntries(value: unknown): asserts value is SessionTreeEntry[] {
-	if (!Array.isArray(value)) {
-		throw new Error("session.entries must be an array");
-	}
-	for (const [index, entry] of value.entries()) {
-		assertRecord(entry, `session.entries[${index}]`);
-		assertString(entry.type, `session.entries[${index}].type`);
-		assertString(entry.id, `session.entries[${index}].id`);
-		assertNullableString(entry.parentId, `session.entries[${index}].parentId`);
-		assertString(entry.timestamp, `session.entries[${index}].timestamp`);
-		if (entry.type === "message") {
-			assertRecord(entry.message, `session.entries[${index}].message`);
-		}
-	}
-}
-
-function assertPersistedSessionState(value: unknown): asserts value is PersistedSessionState {
-	assertRecord(value, "session");
-	assertString(value.sessionId, "session.sessionId");
-	assertStaticContext(value.staticContext);
-	assertSessionTreeEntries(value.entries);
-	assertNullableString(value.leafId, "session.leafId");
-	assertNumber(value.revision, "session.revision");
-	assertNumber(value.createdAt, "session.createdAt");
-	assertNumber(value.updatedAt, "session.updatedAt");
-}
-
-function assertPersistedWalRecord(
-	value: unknown,
-	sourcePath: string,
-	lineNumber: number,
-): asserts value is PersistedSessionWalRecord {
-	const path = `${sourcePath}:${lineNumber}`;
-	assertRecord(value, path);
-	if (value.version !== PERSISTED_SESSION_VERSION) {
-		throw new Error(`Unsupported persisted session WAL version in ${path}`);
-	}
-	assertString(value.sessionId, `${path}.sessionId`);
-	assertNumber(value.baseEntryCount, `${path}.baseEntryCount`);
-	assertSessionTreeEntries(value.entries);
-	assertNullableString(value.leafId, `${path}.leafId`);
-	assertNumber(value.revision, `${path}.revision`);
-	assertNumber(value.updatedAt, `${path}.updatedAt`);
-	assertStaticContext(value.staticContext);
 }
 
 function parsePersistedSessionFile(raw: string, sourcePath: string): PersistedSessionFile {
@@ -189,15 +113,11 @@ function parsePersistedSessionFile(raw: string, sourcePath: string): PersistedSe
 	} catch (error) {
 		throw new Error(`Persisted session file contains invalid JSON: ${sourcePath}`, { cause: error });
 	}
-	assertRecord(parsed, "persisted session file");
-	if (parsed.version !== PERSISTED_SESSION_VERSION) {
-		throw new Error(`Unsupported persisted session version in ${sourcePath}`);
+	const file = parsed as Partial<PersistedSessionFile>;
+	if (!file || typeof file !== "object" || file.version !== PERSISTED_SESSION_VERSION || !file.session?.sessionId) {
+		throw new Error(`Unsupported persisted session file in ${sourcePath}`);
 	}
-	assertPersistedSessionState(parsed.session);
-	return {
-		version: PERSISTED_SESSION_VERSION,
-		session: parsed.session,
-	};
+	return file as PersistedSessionFile;
 }
 
 class PersistedSessionWalSyntaxError extends Error {
@@ -214,8 +134,11 @@ function parseWalLine(raw: string, sourcePath: string, lineNumber: number): Pers
 	} catch (error) {
 		throw new PersistedSessionWalSyntaxError(sourcePath, lineNumber, error);
 	}
-	assertPersistedWalRecord(parsed, sourcePath, lineNumber);
-	return parsed;
+	const record = parsed as Partial<PersistedSessionWalRecord>;
+	if (!record || typeof record !== "object" || record.version !== PERSISTED_SESSION_VERSION || !record.sessionId) {
+		throw new Error(`Unsupported persisted session WAL version in ${sourcePath}:${lineNumber}`);
+	}
+	return record as PersistedSessionWalRecord;
 }
 
 function applyWalRecord(session: PersistedSessionState, record: PersistedSessionWalRecord): void {
@@ -285,55 +208,70 @@ export function loadPersistedSessions(sessionStoreDir: string): void {
 	}
 }
 
-function writeSnapshot(sessionStoreDir: string, session: SessionState): void {
-	mkdirSync(sessionStoreDir, { recursive: true });
-	const filePath = sessionPath(sessionStoreDir, session.sessionId);
-	const tempPath = `${filePath}.${randomUUID()}.tmp`;
-	const body: PersistedSessionFile = {
-		version: PERSISTED_SESSION_VERSION,
-		session: exportSessionState(session),
-	};
-	try {
-		writeFileSync(tempPath, JSON.stringify(body), "utf-8");
-		replaceFileSync(tempPath, filePath);
-		rmSync(walPath(sessionStoreDir, session.sessionId), { force: true });
-	} catch (error) {
-		rmSync(tempPath, { force: true });
-		throw error;
-	}
-}
+export function savePersistedSession(sessionStoreDir: string, session: SessionState): Promise<void> {
+	const key = persistedSessionKey(sessionStoreDir, session.sessionId);
+	const meta = persistedSessions.get(key);
+	if (meta && !session.persistenceChange) return Promise.resolve();
 
-function appendWalRecord(sessionStoreDir: string, session: SessionState, baseEntryCount: number): void {
-	const record: PersistedSessionWalRecord = {
+	const gen = generations.get(key) ?? 0;
+	if (!meta || session.persistenceChange?.kind === "snapshot" || meta.walRecords >= WAL_SNAPSHOT_INTERVAL) {
+		const payload = JSON.stringify({
+			version: PERSISTED_SESSION_VERSION,
+			session: exportSessionState(session),
+		} satisfies PersistedSessionFile);
+		const filePath = sessionPath(sessionStoreDir, session.sessionId);
+		const walFile = walPath(sessionStoreDir, session.sessionId);
+		persistedSessions.set(key, { entryCount: session.entries.length, walRecords: 0 });
+		markSessionPersisted(session);
+		return enqueuePersistence(key, async () => {
+			if ((generations.get(key) ?? 0) !== gen) return;
+			await ensureDir(sessionStoreDir);
+			const tempPath = `${filePath}.${randomUUID()}.tmp`;
+			try {
+				await writeFile(tempPath, payload, "utf-8");
+				await replaceFile(tempPath, filePath);
+				await rm(walFile, { force: true });
+			} catch (error) {
+				await rm(tempPath, { force: true });
+				throw error;
+			}
+		});
+	}
+
+	const walLine = `${JSON.stringify({
 		version: PERSISTED_SESSION_VERSION,
 		sessionId: session.sessionId,
-		baseEntryCount,
+		baseEntryCount: meta.entryCount,
 		entries: session.persistenceChange?.kind === "wal" ? session.persistenceChange.entries : [],
 		leafId: session.leafId,
 		revision: session.revision,
 		updatedAt: session.updatedAt,
 		staticContext: session.staticContext,
-	};
-	appendFileSync(walPath(sessionStoreDir, session.sessionId), `${JSON.stringify(record)}\n`, "utf-8");
-}
-
-export function savePersistedSession(sessionStoreDir: string, session: SessionState): void {
-	const key = persistedSessionKey(sessionStoreDir, session.sessionId);
-	const meta = persistedSessions.get(key);
-	if (meta && !session.persistenceChange) return;
-	if (!meta || session.persistenceChange?.kind === "snapshot" || meta.walRecords >= WAL_SNAPSHOT_INTERVAL) {
-		writeSnapshot(sessionStoreDir, session);
-		persistedSessions.set(key, { entryCount: session.entries.length, walRecords: 0 });
-		markSessionPersisted(session);
-		return;
-	}
-	appendWalRecord(sessionStoreDir, session, meta.entryCount);
+	} satisfies PersistedSessionWalRecord)}\n`;
+	const walFile = walPath(sessionStoreDir, session.sessionId);
 	persistedSessions.set(key, { entryCount: session.entries.length, walRecords: meta.walRecords + 1 });
 	markSessionPersisted(session);
+	return enqueuePersistence(key, async () => {
+		if ((generations.get(key) ?? 0) !== gen) return;
+		await ensureDir(sessionStoreDir);
+		await appendFile(walFile, walLine, "utf-8");
+	});
 }
 
-export function deletePersistedSession(sessionStoreDir: string, sessionId: string): void {
-	rmSync(sessionPath(sessionStoreDir, sessionId), { force: true });
-	rmSync(walPath(sessionStoreDir, sessionId), { force: true });
-	persistedSessions.delete(persistedSessionKey(sessionStoreDir, sessionId));
+export function deletePersistedSession(sessionStoreDir: string, sessionId: string): Promise<void> {
+	const key = persistedSessionKey(sessionStoreDir, sessionId);
+	generations.set(key, (generations.get(key) ?? 0) + 1);
+	persistedSessions.delete(key);
+	const filePath = sessionPath(sessionStoreDir, sessionId);
+	const walFile = walPath(sessionStoreDir, sessionId);
+	return enqueuePersistence(key, async () => {
+		await rm(filePath, { force: true });
+		await rm(walFile, { force: true });
+	});
+}
+
+export async function flushPersistedSessions(): Promise<void> {
+	while (writeQueues.size > 0) {
+		await Promise.all([...writeQueues.values()]);
+	}
 }

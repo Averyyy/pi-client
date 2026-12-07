@@ -12,26 +12,35 @@ import {
 } from "@earendil-works/pi-ai";
 import { registerApiProvider, resetApiProviders } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearAllRequestChunks, type RequestChunkBody } from "../src/request-chunks.ts";
+import { clearAllRequestChunks } from "../src/request-chunks.ts";
 import { createPiServer } from "../src/server.ts";
 import * as persistence from "../src/session-persistence.ts";
-import { clearAllSessions, getSession } from "../src/session-store.ts";
+import {
+	appendSessionEntries,
+	clearAllSessions,
+	getSession,
+	replaceSessionTree,
+	setStaticContext,
+} from "../src/session-store.ts";
 import type { ViewerCatalog, ViewerDeleteResult, ViewerThread } from "../src/viewer-types.ts";
 
 function chunks(
 	sessionId: string,
-	target = "/api/session/init",
-	fields: Record<string, unknown> = {},
-): RequestChunkBody[] {
-	const encoded = Buffer.from(JSON.stringify({ sessionId, ...fields })).toString("base64");
+	target = "/api/observer",
+	fields: Record<string, unknown> = {
+		observerId: "chunk-observer",
+		sequence: 1,
+		create: true,
+		cwd: "D:/project",
+		replace: [],
+	},
+): { url: string; body: Buffer }[] {
+	const raw = Buffer.from(JSON.stringify({ sessionId, ...fields }), "utf-8");
+	const split = Math.floor(raw.length / 2);
 	const requestId = randomUUID();
-	return [encoded.slice(0, 4), encoded.slice(4)].map((chunk, chunkIndex) => ({
-		requestId,
-		target,
-		chunkIndex,
-		totalChunks: 2,
-		sha256: createHash("sha256").update(chunk).digest("hex"),
-		chunk,
+	return [raw.subarray(0, split), raw.subarray(split)].map((body, chunkIndex) => ({
+		url: `/api/request/chunk?id=${requestId}&t=${encodeURIComponent(target)}&i=${chunkIndex}&n=2`,
+		body,
 	}));
 }
 
@@ -65,23 +74,99 @@ describe("viewer server deletion", () => {
 		return fetch(`${base}${path}`, { method: "POST", headers: bearer, body: JSON.stringify(body) });
 	}
 
+	async function postRaw(path: string, body: Buffer): Promise<Response> {
+		return fetch(`${base}${path}`, {
+			method: "POST",
+			headers: { Authorization: "Bearer deletion-fixture", "Content-Type": "application/octet-stream" },
+			body: new Uint8Array(body),
+		});
+	}
+
 	async function seed(id: string, cwd = "D:/project"): Promise<void> {
+		await persistence.savePersistedSession(
+			directory,
+			setStaticContext(id, { systemPrompt: `Pi\nCurrent working directory: ${cwd}` }),
+		);
+		await persistence.savePersistedSession(
+			directory,
+			replaceSessionTree(
+				id,
+				[
+					{
+						type: "message",
+						id: `m-${id}`,
+						parentId: null,
+						timestamp: new Date(1).toISOString(),
+						message: { role: "user", content: `Question ${id}`, timestamp: 1 },
+					},
+				],
+				`m-${id}`,
+			),
+		);
+		await persistence.savePersistedSession(
+			directory,
+			appendSessionEntries(
+				id,
+				[
+					{
+						type: "session_info",
+						id: `info-${id}`,
+						parentId: `m-${id}`,
+						timestamp: new Date(2).toISOString(),
+						name: id,
+					},
+				],
+				`m-${id}`,
+			),
+		);
 		expect(
 			(
-				await post("/api/session/init", {
+				await post("/api/observer", {
 					sessionId: id,
-					staticContext: { systemPrompt: `Pi\nCurrent working directory: ${cwd}` },
+					observerId: `seed-${id}`,
+					sequence: 1,
+					create: true,
+					cwd,
+					replace: [
+						{
+							id: `m-${id}`,
+							role: "user",
+							content: `Question ${id}`,
+							timestamp: 1,
+						},
+					],
+					status: "idle",
+					live: { message: null, tools: [] },
 				})
 			).status,
 		).toBe(200);
-		expect(
-			(
-				await post("/api/session/append", {
-					sessionId: id,
-					messages: [{ role: "user", content: `Question ${id}`, timestamp: 1 }],
-				})
-			).status,
-		).toBe(200);
+	}
+
+	async function holdRaw(path: string, body: Buffer): Promise<{ finish: () => void; result: Promise<number> }> {
+		const received = new Promise<void>((resolve) => server.once("request", () => resolve()));
+		let finish = () => {};
+		const result = new Promise<number>((resolve, reject) => {
+			const req = request(
+				`${base}${path}`,
+				{
+					method: "POST",
+					headers: {
+						Authorization: "Bearer deletion-fixture",
+						"Content-Type": "application/octet-stream",
+						"Content-Length": body.byteLength,
+					},
+				},
+				(res) => {
+					res.resume();
+					res.once("end", () => resolve(res.statusCode!));
+				},
+			);
+			req.once("error", reject);
+			req.write(body.subarray(0, 1));
+			finish = () => req.end(body.subarray(1));
+		});
+		await received;
+		return { finish, result };
 	}
 
 	async function viewer(path: string): Promise<Response> {
@@ -262,9 +347,9 @@ describe("viewer server deletion", () => {
 		await seed("good");
 		await seed("failed");
 		const original = persistence.deletePersistedSession;
-		const disk = vi.spyOn(persistence, "deletePersistedSession").mockImplementation((dir, id) => {
+		const disk = vi.spyOn(persistence, "deletePersistedSession").mockImplementation(async (dir, id) => {
 			if (id === "failed") throw new Error("Storage denied");
-			original(dir, id);
+			await original(dir, id);
 		});
 		const response = await remove(`projects/${encodeURIComponent("D:/project")}`);
 		expect(response.status).toBe(207);
@@ -282,60 +367,136 @@ describe("viewer server deletion", () => {
 
 	it("rejects a pre-deletion held POST and permits a subsequent explicit request", async () => {
 		await seed("late");
-		const held = await hold("/api/session/init", { sessionId: "late" });
+		const lateModel = {
+			id: "m",
+			name: "m",
+			api: "viewer-delete-late",
+			provider: "viewer-delete-late",
+			baseUrl: "http://fixture.invalid",
+			reasoning: false,
+			input: ["text"] as const,
+			contextWindow: 1000,
+			maxTokens: 100,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		};
+		const lateStream = createAssistantMessageEventStream();
+		lateStream.push({
+			type: "done",
+			reason: "stop",
+			message: {
+				role: "assistant",
+				content: [],
+				api: lateModel.api,
+				provider: lateModel.provider,
+				model: lateModel.id,
+				stopReason: "stop",
+				timestamp: 2,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			},
+		});
+		lateStream.end();
+		registerApiProvider({ api: lateModel.api, stream: () => lateStream, streamSimple: () => lateStream });
+		const held = await hold("/api/stream", {
+			sessionId: "late",
+			model: lateModel,
+			staticContext: { systemPrompt: "Pi\nCurrent working directory: D:/project" },
+			contextOverlay: [],
+		});
 		expect((await remove("threads/late")).status).toBe(200);
 		held.finish();
 		expect(await held.result).toBe(410);
 		expect(getSession("late")).toBeUndefined();
-		expect((await post("/api/session/init", { sessionId: "late" })).status).toBe(200);
+		const recreated = await post("/api/stream", {
+			sessionId: "late",
+			model: lateModel,
+			staticContext: { systemPrompt: "Pi\nCurrent working directory: D:/project" },
+			contextOverlay: [],
+		});
+		expect(recreated.status).toBe(200);
+		await recreated.text();
 		expect(getSession("late")).toBeDefined();
 	});
 
 	it("permits a held request for another session after deletion", async () => {
 		await seed("deleted-a");
 		await seed("held-b");
-		const held = await hold("/api/session/append", {
+		const held = await hold("/api/observer", {
 			sessionId: "held-b",
-			messages: [{ role: "user", content: "Still active", timestamp: 2 }],
+			observerId: "held-b-obs",
+			sequence: 1,
+			create: true,
+			cwd: "D:/project",
+			replace: [{ id: "m-held-2", role: "user", content: "Still active", timestamp: 2 }],
+			status: "idle",
+			live: { message: null, tools: [] },
 		});
 		expect((await remove("threads/deleted-a")).status).toBe(200);
 		held.finish();
 		expect(await held.result).toBe(200);
-		expect(getSession("held-b")!.messages.at(-1)).toMatchObject({ content: "Still active" });
+		expect((await (await viewer("threads/held-b/rounds")).json()).rounds.at(-1).messages[0]).toMatchObject({
+			content: "Still active",
+		});
 	});
 
 	it("rejects old held requests and chunk uploads after explicit recreation", async () => {
 		await seed("recreated");
-		const held = await hold("/api/session/init", { sessionId: "recreated" });
+		const held = await hold("/api/observer", {
+			sessionId: "recreated",
+			observerId: "held-obs",
+			sequence: 1,
+			create: true,
+			cwd: "D:/project",
+			replace: [],
+			status: "idle",
+			live: { message: null, tools: [] },
+		});
 		const pending = chunks("recreated");
-		const completed = chunks("recreated");
-		expect((await post("/api/request/chunk", pending[0])).status).toBe(200);
-		expect((await post("/api/request/chunk", completed[0])).status).toBe(200);
-		expect((await post("/api/request/chunk", completed[1])).status).toBe(200);
+		expect((await postRaw(pending[0].url, pending[0].body)).status).toBe(202);
 		expect((await remove("threads/recreated")).status).toBe(200);
 		await seed("recreated");
 		held.finish();
 		expect(await held.result).toBe(410);
-		expect((await post("/api/request/chunk", pending[1])).status).toBe(410);
-		expect((await post("/api/request/chunk", completed[1])).status).toBe(410);
-		const fresh = chunks("recreated");
-		expect((await post("/api/request/chunk", fresh[0])).status).toBe(200);
-		expect((await post("/api/request/chunk", fresh[1])).status).toBe(200);
-		expect(getSession("recreated")!.messages).toHaveLength(1);
+		expect((await postRaw(pending[1].url, pending[1].body)).status).toBe(410);
+		const fresh = chunks("recreated", "/api/observer", {
+			observerId: "fresh-obs",
+			sequence: 1,
+			create: true,
+			cwd: "D:/project",
+			replace: [{ id: "fresh-1", role: "user", content: "Fresh", timestamp: 2 }],
+			status: "idle",
+			live: { message: null, tools: [] },
+		});
+		expect((await postRaw(fresh[0].url, fresh[0].body)).status).toBe(202);
+		expect((await postRaw(fresh[1].url, fresh[1].body)).status).toBe(200);
 	});
 
 	it("rejects delayed observer updates after deletion and rejects old connections after explicit recreation", async () => {
 		await seed("observer-lifetime");
 		const observerId = "publisher";
-		const update = { observerId, sequence: 1, create: true, cwd: "D:/project", replace: [] };
+		const update = {
+			observerId,
+			sequence: 1,
+			create: true,
+			cwd: "D:/project",
+			replace: [],
+			status: "idle",
+			live: { message: null, tools: [] },
+		};
 		expect((await post("/api/observer", { sessionId: "observer-lifetime", ...update })).status).toBe(200);
 		const held = await hold("/api/observer", { sessionId: "observer-lifetime", ...update, sequence: 2 });
 		const pending = chunks("observer-lifetime", "/api/observer", { ...update, sequence: 3 });
-		expect((await post("/api/request/chunk", pending[0])).status).toBe(200);
+		expect((await postRaw(pending[0].url, pending[0].body)).status).toBe(202);
 		expect((await remove("threads/observer-lifetime")).status).toBe(200);
 		held.finish();
 		expect(await held.result).toBe(410);
-		expect((await post("/api/request/chunk", pending[1])).status).toBe(410);
+		expect((await postRaw(pending[1].url, pending[1].body)).status).toBe(410);
 		expect(
 			(await post("/api/observer", { sessionId: "observer-lifetime", ...update, create: false, sequence: 4 }))
 				.status,
@@ -352,6 +513,8 @@ describe("viewer server deletion", () => {
 					sequence: 5,
 					create: false,
 					append: [],
+					status: "idle",
+					live: { message: null, tools: [] },
 				})
 			).status,
 		).toBe(409);
@@ -377,22 +540,19 @@ describe("viewer server deletion", () => {
 		).toBe(200);
 	});
 
-	it("rejects uploads begun before deletion and completed-chunk retries after deletion", async () => {
+	it("rejects uploads begun before deletion", async () => {
 		await seed("chunked");
 		const pending = chunks("chunked");
-		expect((await post("/api/request/chunk", pending[0])).status).toBe(200);
-		const held = await hold("/api/request/chunk", pending[1]);
+		expect((await postRaw(pending[0].url, pending[0].body)).status).toBe(202);
+		const held = await holdRaw(pending[1].url, pending[1].body);
 		expect((await remove("threads/chunked")).status).toBe(200);
 		held.finish();
 		expect(await held.result).toBe(410);
-		expect((await post("/api/request/chunk", pending[1])).status).toBe(410);
 		expect(getSession("chunked")).toBeUndefined();
+		await seed("chunked");
 		const fresh = chunks("chunked");
-		await post("/api/request/chunk", fresh[0]);
-		expect((await post("/api/request/chunk", fresh[1])).status).toBe(200);
-		expect((await remove("threads/chunked")).status).toBe(200);
-		expect((await post("/api/request/chunk", fresh[1])).status).toBe(410);
-		expect(getSession("chunked")).toBeUndefined();
+		await postRaw(fresh[0].url, fresh[0].body);
+		expect((await postRaw(fresh[1].url, fresh[1].body)).status).toBe(200);
 	});
 
 	it("marks the full project before cancellation and waits for every provider cleanup", async () => {
@@ -457,9 +617,21 @@ describe("viewer server deletion", () => {
 		});
 		await Promise.all(aborted);
 		expect(settled).toBe(false);
-		const during = await hold("/api/session/init", { sessionId: "active-a" });
+		const during = await hold("/api/stream", {
+			sessionId: "active-a",
+			model,
+			staticContext: { systemPrompt: "Pi\nCurrent working directory: D:/project" },
+		});
 		for (const id of ["active-a", "active-b"]) {
-			expect((await post("/api/session/init", { sessionId: id })).status).toBe(410);
+			expect(
+				(
+					await post("/api/stream", {
+						sessionId: id,
+						model,
+						staticContext: { systemPrompt: "Pi\nCurrent working directory: D:/project" },
+					})
+				).status,
+			).toBe(410);
 			expect(
 				(
 					await post("/api/observer", {
@@ -469,6 +641,8 @@ describe("viewer server deletion", () => {
 						create: true,
 						cwd: "D:/project",
 						replace: [],
+						status: "idle",
+						live: { message: null, tools: [] },
 					})
 				).status,
 			).toBe(410);
