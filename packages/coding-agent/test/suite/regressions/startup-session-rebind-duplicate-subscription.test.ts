@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 
 type RebindContext = {
-	session: object;
+	session: { getAntigravitySubagents(): readonly unknown[] };
 	unsubscribe?: () => void;
 	applyRuntimeSettings: () => void;
 	programStatus: { reset(): void };
@@ -10,6 +10,7 @@ type RebindContext = {
 	bindCurrentSessionExtensions: () => Promise<void>;
 	subscribeToAgent: () => void;
 	updateAvailableProviderCount: () => Promise<void>;
+	syncAntigravitySubagentWidget: (subagents: readonly unknown[]) => void;
 	updateEditorBorderColor: () => void;
 	updateTerminalTitle: () => void;
 };
@@ -22,8 +23,8 @@ const interactiveModePrototype = InteractiveMode.prototype as unknown as Interac
 
 describe("overlapping startup and replacement session rebinds", () => {
 	it("does not subscribe from the stale startup rebind", async () => {
-		const startupSession = {};
-		const replacementSession = {};
+		const startupSession = { getAntigravitySubagents: () => [] };
+		const replacementSession = { getAntigravitySubagents: () => [] };
 		let resolveStartupBind!: () => void;
 		let resolveReplacementBind!: () => void;
 
@@ -49,6 +50,7 @@ describe("overlapping startup and replacement session rebinds", () => {
 			},
 			subscribeToAgent,
 			updateAvailableProviderCount: async () => {},
+			syncAntigravitySubagentWidget: () => {},
 			updateEditorBorderColor: () => {},
 			updateTerminalTitle,
 		};
