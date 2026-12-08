@@ -209,7 +209,15 @@ export class ViewerHttp {
 				});
 				return true;
 			}
-			res.setHeader("Set-Cookie", this.auth.createCookie(req));
+			try {
+				res.setHeader("Set-Cookie", await this.auth.createCookie(req));
+			} catch (error) {
+				if (error instanceof Error && error.message === "Viewer locked") {
+					json(res, 423, { error: "Viewer locked", remainingAttempts: 0 });
+					return true;
+				}
+				throw error;
+			}
 			json(res, 200, { authenticated: true });
 			return true;
 		}
@@ -222,7 +230,7 @@ export class ViewerHttp {
 			return true;
 		}
 		if (req.method === "POST" && url.pathname === "/viewer/logout") {
-			res.setHeader("Set-Cookie", this.auth.clearCookie(req));
+			res.setHeader("Set-Cookie", await this.auth.clearCookie(req));
 			json(res, 200, { authenticated: false });
 			return true;
 		}

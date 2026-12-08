@@ -77,6 +77,7 @@ import {
 	logoutAntigravity,
 } from "@earendil-works/pi-coding-agent/antigravity";
 import {
+	type AntigravityStaticConfig,
 	buildPiServerTreePrefixHashes,
 	hashPiServerProviderMessages,
 	type PiServerCompactTreeOp,
@@ -155,14 +156,18 @@ interface StreamRequestBody {
 	callbacks?: { onPayload?: boolean; onResponse?: boolean };
 	/**
 	 * A turn of the Pi session's agy conversation, with the client's UI, workspace, Pi tools, and the
-	 * instructions PiServer writes as agy's native files on this host.
+	 * instructions PiServer forwards via ACP systemPrompt.append.
 	 */
 	antigravity?: {
 		questions: boolean;
+		configHash?: string;
+		config?: AntigravityStaticConfig;
 		cwd?: string;
 		tools?: string[];
 		instructions?: AntigravityInstructions;
 		promptExtension?: string;
+		additionalDirectories?: string[];
+		autoApproveTools?: string[];
 	};
 }
 
@@ -1397,6 +1402,35 @@ async function handleStream(
 		sendError(res, 409, "PiServer does not hold this context prefix", PiServerErrorCode.CONTEXT_NOT_FOUND);
 		return;
 	}
+	let resolvedAgyConfig: AntigravityStaticConfig | undefined;
+	if (agy) {
+		if (typeof agy.configHash === "string" && agy.configHash) {
+			if (agy.config !== undefined) {
+				config.antigravity.setConfig(body.sessionId, agy.configHash, agy.config);
+				resolvedAgyConfig = agy.config;
+			} else {
+				resolvedAgyConfig = config.antigravity.getConfig(body.sessionId, agy.configHash);
+				if (!resolvedAgyConfig) {
+					sendError(
+						res,
+						409,
+						"PiServer does not hold this Antigravity configuration",
+						PiServerErrorCode.ANTIGRAVITY_CONFIG_NOT_FOUND,
+					);
+					return;
+				}
+			}
+		} else {
+			resolvedAgyConfig = {
+				...(agy.cwd !== undefined ? { cwd: agy.cwd } : {}),
+				...(agy.tools ? { tools: agy.tools } : {}),
+				...(agy.instructions ? { instructions: agy.instructions } : {}),
+				...(typeof agy.promptExtension === "string" ? { promptExtension: agy.promptExtension } : {}),
+				...(agy.additionalDirectories ? { additionalDirectories: agy.additionalDirectories } : {}),
+				...(agy.autoApproveTools !== undefined ? { autoApproveTools: agy.autoApproveTools } : {}),
+			};
+		}
+	}
 	let agySession: ReturnType<AntigravitySessions["begin"]> | undefined;
 	if (agy) {
 		try {
@@ -1552,10 +1586,26 @@ async function handleStream(
 				showCompaction: (update) => {
 					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_compaction", update);
 				},
-				toolNames: agy.tools ?? [],
-				cwd: agy.cwd,
-				instructions: agy.instructions,
-				promptExtension: typeof agy.promptExtension === "string" ? agy.promptExtension : undefined,
+				showSubagent: (event) => {
+					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_subagent", event);
+				},
+				updateCommands: (commands) => {
+					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_commands", commands);
+				},
+				updateUsage: (usage) => {
+					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_usage", usage);
+				},
+				toolNames: resolvedAgyConfig?.tools ?? [],
+				...(resolvedAgyConfig?.toolDefinitions ? { tools: resolvedAgyConfig.toolDefinitions } : {}),
+				cwd: resolvedAgyConfig?.cwd,
+				instructions: resolvedAgyConfig?.instructions,
+				promptExtension: resolvedAgyConfig?.promptExtension,
+				...(resolvedAgyConfig?.additionalDirectories
+					? { additionalDirectories: resolvedAgyConfig.additionalDirectories }
+					: {}),
+				...(resolvedAgyConfig?.autoApproveTools !== undefined
+					? { autoApproveTools: resolvedAgyConfig.autoApproveTools }
+					: {}),
 			};
 			agyStream = runtime.stream(
 				resolvedModel,
@@ -1821,6 +1871,79 @@ function handleAntigravitySteer(config: ServerRuntime, body: unknown, res: Serve
 	sendJson(res, 200, { steered: runtime ? runtime.steer(request.prompt).steered : false });
 }
 
+async function handleAntigravitySessionsList(config: ServerRuntime, body: unknown, res: ServerResponse): Promise<void> {
+	const request = (typeof body === "object" && body !== null ? body : {}) as {
+		filterCwd?: unknown;
+		limit?: unknown;
+	};
+	if (request.filterCwd !== undefined && typeof request.filterCwd !== "string") {
+		sendError(res, 400, "filterCwd must be a string", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	if (request.limit !== undefined && (typeof request.limit !== "number" || !Number.isFinite(request.limit))) {
+		sendError(res, 400, "limit must be a finite number", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	const controller = new AbortController();
+	const onClose = () => controller.abort();
+	res.once("close", onClose);
+	try {
+		const sessions = await config.antigravity.listSessions({
+			...(typeof request.filterCwd === "string" && request.filterCwd ? { filterCwd: request.filterCwd } : {}),
+			...(typeof request.limit === "number" ? { limit: request.limit } : {}),
+			signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
+		});
+		sendJson(res, 200, { sessions });
+	} catch (error) {
+		sendError(res, 500, error instanceof Error ? error.message : String(error), PiServerErrorCode.INTERNAL_ERROR);
+	} finally {
+		res.off("close", onClose);
+	}
+}
+
+async function handleAntigravitySessionsAttach(
+	config: ServerRuntime,
+	body: unknown,
+	res: ServerResponse,
+): Promise<void> {
+	if (!body || typeof body !== "object") {
+		sendError(res, 400, "Antigravity attach request must be an object", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	const request = body as { sessionId?: unknown; targetSessionId?: unknown; targetCwd?: unknown };
+	if (
+		typeof request.sessionId !== "string" ||
+		!request.sessionId ||
+		typeof request.targetSessionId !== "string" ||
+		!request.targetSessionId
+	) {
+		sendError(res, 400, "sessionId and targetSessionId are required", PiServerErrorCode.REQUIRED_FIELD_MISSING);
+		return;
+	}
+	if (request.targetCwd !== undefined && typeof request.targetCwd !== "string") {
+		sendError(res, 400, "targetCwd must be a string", PiServerErrorCode.INVALID_REQUEST);
+		return;
+	}
+	const controller = new AbortController();
+	const onClose = () => controller.abort();
+	res.once("close", onClose);
+	try {
+		const result = await config.antigravity.attachRemoteSession(request.sessionId, request.targetSessionId, {
+			...(typeof request.targetCwd === "string" && request.targetCwd ? { targetCwd: request.targetCwd } : {}),
+			signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
+		});
+		sendJson(res, 200, result);
+	} catch (error) {
+		if (error instanceof PiServerError) {
+			sendError(res, 409, error.message, error.code);
+			return;
+		}
+		sendError(res, 500, error instanceof Error ? error.message : String(error), PiServerErrorCode.INTERNAL_ERROR);
+	} finally {
+		res.off("close", onClose);
+	}
+}
+
 async function handlePostRequest(
 	config: ServerRuntime,
 	pathname: string,
@@ -1880,6 +2003,14 @@ async function handlePostRequest(
 	}
 	if (pathname === "/api/antigravity/steer") {
 		handleAntigravitySteer(config, body, res);
+		return true;
+	}
+	if (pathname === "/api/antigravity/sessions/list") {
+		await handleAntigravitySessionsList(config, body, res);
+		return true;
+	}
+	if (pathname === "/api/antigravity/sessions/attach") {
+		await handleAntigravitySessionsAttach(config, body, res);
 		return true;
 	}
 	const accountRequest = body as {
@@ -2524,6 +2655,7 @@ export function createPiServer(
 			void Promise.all([
 				config.contexts.flush(),
 				flushPersistedSessions(),
+				viewer.auth.flush(),
 				viewer.store.flush(),
 				accountCleanup,
 				catalogCleanup,

@@ -230,7 +230,7 @@ export class ViewerStore {
 		if (!summary) return undefined;
 		const stored = this.threads.get(id);
 		const session = getSession(id);
-		const relations = stored?.subagents ?? (session ? this.sessionMetadata(session).subagents : undefined);
+		const relations = this.subagentRelations(id);
 		if (stored?.subagents === undefined && relations) this.indexSubagents(id, relations);
 		const subagents = relations?.flatMap((relation): ViewerSubagent[] => {
 			const child = this.summary(relation.sessionId);
@@ -299,10 +299,12 @@ export class ViewerStore {
 	refreshSession(id: string): Promise<void> {
 		return this.enqueue(id, async () => {
 			const session = getSession(id);
-			if (session && this.threads.get(id)?.subagents === undefined) {
-				this.indexSubagents(id, this.sessionMetadata(session).subagents ?? []);
-			}
-			this.refreshCatalog(id);
+			const changedChildren =
+				session && this.threads.get(id)?.subagents === undefined
+					? this.indexSubagents(id, this.sessionMetadata(session).subagents ?? [], false)
+					: [];
+			const ancestors = this.ancestors(id);
+			this.refreshCatalogEntries([id, ...changedChildren, ...ancestors]);
 			const listeners = this.listeners.get(id);
 			if (listeners?.size) {
 				const thread = this.get(id);
@@ -316,7 +318,7 @@ export class ViewerStore {
 					for (const listener of listeners) listener(update);
 				}
 			}
-			this.emitParents(id);
+			this.emitAncestors(ancestors);
 		});
 	}
 
@@ -360,11 +362,12 @@ export class ViewerStore {
 				await fs.rm(join(this.directory, `${stored.logId}.jsonl`), { force: true });
 				this.threads.delete(id);
 			}
-			this.indexSubagents(id, []);
+			const changedChildren = this.indexSubagents(id, [], false);
+			const ancestors = this.ancestors(id);
 			this.archiveMetadata.delete(id);
 			for (const listener of this.removedListeners) listener(id);
-			this.refreshCatalog(id, true);
-			this.emitParents(id);
+			this.refreshCatalogEntries([id, ...changedChildren, ...ancestors], id);
+			this.emitAncestors(ancestors);
 			this.indexedSubagents.delete(id);
 		});
 	}
@@ -544,13 +547,20 @@ export class ViewerStore {
 				stored.thread.lastActiveAt = latest.thread.lastActiveAt;
 			}
 			this.threads.set(body.sessionId, stored);
-			if (body.subagents !== undefined) this.indexSubagents(body.sessionId, body.subagents);
+			const changedChildren =
+				body.subagents !== undefined ? this.indexSubagents(body.sessionId, body.subagents, false) : [];
 			this.observers.set(body.sessionId, { id: body.observerId, sequence: body.sequence });
 			await this.emit(
 				stored,
 				body.append,
 				body.replace !== undefined || replacesArchive,
-				created || messages.length > 0 || body.replace !== undefined || metadataChanged || statusChanged,
+				created ||
+					messages.length > 0 ||
+					body.replace !== undefined ||
+					metadataChanged ||
+					statusChanged ||
+					body.subagents !== undefined,
+				changedChildren,
 			);
 			if (body.replace && oldLogId !== stored.logId)
 				await fs.rm(join(this.directory, `${oldLogId}.jsonl`), { force: true });
@@ -656,55 +666,80 @@ export class ViewerStore {
 		};
 	}
 
-	private refreshCatalog(id: string, removed = false): void {
+	private refreshCatalogEntries(ids: Iterable<string>, removedId?: string): void {
 		if (!this.catalogInitialized) {
 			if (this.catalogListeners.size === 0) return;
 			this.initializeCatalog();
 			for (const listener of this.catalogListeners) listener();
 			return;
 		}
-		const previous = this.indexedSummaries.get(id);
-		const next = removed || this.parents.has(id) ? undefined : this.summary(id);
-		if (
-			previous?.title === next?.title &&
-			previous?.projectId === next?.projectId &&
-			previous?.cwd === next?.cwd &&
-			previous?.status === next?.status &&
-			previous?.lastActiveAt === next?.lastActiveAt
-		)
-			return;
-		const revision = `${this.catalogEpoch}:${++this.catalogSequence}`;
-		if (previous) {
-			const project = this.projectIndex.get(previous.projectId)!;
-			project.threads.splice(threadOffset(project.threads, previous), 1);
-			project.project = {
-				...project.project,
-				threadCount: project.threads.length,
-				lastActiveAt: project.threads[0]?.lastActiveAt ?? null,
-				revision,
-			};
-			if (project.threads.length === 0) this.projectIndex.delete(previous.projectId);
-		}
-		this.indexedSummaries.delete(id);
-		this.running.delete(id);
-		if (next) {
-			this.indexedSummaries.set(id, next);
-			let project = this.projectIndex.get(next.projectId);
-			if (!project) {
-				project = this.createProjectIndex(next);
-				this.projectIndex.set(next.projectId, project);
+		const seen = new Set<string>();
+		let revision: string | undefined;
+		for (const id of ids) {
+			if (seen.has(id)) continue;
+			seen.add(id);
+			const previous = this.indexedSummaries.get(id);
+			const next = id === removedId || this.parents.has(id) ? undefined : this.summary(id);
+			if (
+				previous?.title === next?.title &&
+				previous?.projectId === next?.projectId &&
+				previous?.cwd === next?.cwd &&
+				previous?.status === next?.status &&
+				previous?.lastActiveAt === next?.lastActiveAt
+			)
+				continue;
+			revision ??= `${this.catalogEpoch}:${++this.catalogSequence}`;
+			if (previous) {
+				const project = this.projectIndex.get(previous.projectId)!;
+				project.threads.splice(threadOffset(project.threads, previous), 1);
+				project.project = {
+					...project.project,
+					threadCount: project.threads.length,
+					lastActiveAt: project.threads[0]?.lastActiveAt ?? null,
+					revision,
+				};
+				if (project.threads.length === 0) this.projectIndex.delete(previous.projectId);
 			}
-			project.threads.splice(threadOffset(project.threads, next), 0, next);
-			project.project = {
-				...project.project,
-				threadCount: project.threads.length,
-				lastActiveAt: project.threads[0].lastActiveAt,
-				revision,
-			};
-			if (next.status === "running") this.running.set(id, next);
+			this.indexedSummaries.delete(id);
+			this.running.delete(id);
+			if (next) {
+				this.indexedSummaries.set(id, next);
+				let project = this.projectIndex.get(next.projectId);
+				if (!project) {
+					project = this.createProjectIndex(next);
+					this.projectIndex.set(next.projectId, project);
+				}
+				project.threads.splice(threadOffset(project.threads, next), 0, next);
+				project.project = {
+					...project.project,
+					threadCount: project.threads.length,
+					lastActiveAt: project.threads[0].lastActiveAt,
+					revision,
+				};
+				if (next.status === "running") this.running.set(id, next);
+			}
 		}
+		if (revision === undefined) return;
 		this.catalog = undefined;
 		for (const listener of this.catalogListeners) listener();
+	}
+
+	private subagentRelations(id: string): ObserverSubagent[] | undefined {
+		const stored = this.threads.get(id);
+		if (stored?.subagents !== undefined) return stored.subagents;
+		const session = getSession(id);
+		return session ? this.sessionMetadata(session).subagents : undefined;
+	}
+
+	private effectiveStatus(id: string, visited = new Set<string>()): ThreadSummary["status"] {
+		const own = this.threads.get(id)?.thread.status ?? "unknown";
+		if (own === "running") return "running";
+		if (visited.has(id)) return own;
+		visited.add(id);
+		for (const relation of this.subagentRelations(id) ?? []) {
+			if (this.effectiveStatus(relation.sessionId, visited) === "running") return "running";
+		}
+		return own;
 	}
 
 	private summary(id: string): ThreadSummary | undefined {
@@ -719,13 +754,20 @@ export class ViewerStore {
 			title: metadata?.title ?? stored?.title ?? id,
 			cwd,
 			projectId: cwd ?? "unassigned",
-			status: stored?.status ?? "unknown",
+			status: this.effectiveStatus(id),
 			lastActiveAt: projection?.serverLastActiveAt ?? metadata?.lastActiveAt ?? null,
 		};
 	}
 
-	private async emit(stored: StoredThread, append?: ViewerMessage[], replace = false, catalog = true): Promise<void> {
-		if (catalog) this.refreshCatalog(stored.thread.id);
+	private async emit(
+		stored: StoredThread,
+		append?: ViewerMessage[],
+		replace = false,
+		catalog = true,
+		extraCatalogIds: readonly string[] = [],
+	): Promise<void> {
+		const ancestors = catalog ? this.ancestors(stored.thread.id) : [];
+		if (catalog) this.refreshCatalogEntries([stored.thread.id, ...extraCatalogIds, ...ancestors]);
 		const listeners = this.listeners.get(stored.thread.id);
 		if (listeners?.size) {
 			const thread = this.get(stored.thread.id)!;
@@ -734,11 +776,11 @@ export class ViewerStore {
 				: { thread, ...(append?.length ? { append: append.map(browserMessage) } : {}) };
 			for (const listener of listeners) listener(update);
 		}
-		if (catalog) this.emitParents(stored.thread.id);
+		if (catalog) this.emitAncestors(ancestors);
 	}
 
-	private indexSubagents(id: string, next: ObserverSubagent[]): void {
-		if (this.indexedSubagents.get(id) === next) return;
+	private indexSubagents(id: string, next: ObserverSubagent[], refresh = true): string[] {
+		if (this.indexedSubagents.get(id) === next) return [];
 		const previous = this.indexedSubagents.get(id) ?? [];
 		const children = new Map(
 			[...previous, ...next].map((child) => [child.sessionId, this.parents.has(child.sessionId)]),
@@ -757,16 +799,37 @@ export class ViewerStore {
 			parents.add(id);
 		}
 		this.indexedSubagents.set(id, next);
-		if (this.catalogInitialized)
-			for (const [childId, wasChild] of children)
-				if (wasChild !== this.parents.has(childId)) this.refreshCatalog(childId);
+		const changedChildren: string[] = [];
+		for (const [childId, wasChild] of children) {
+			if (wasChild !== this.parents.has(childId)) changedChildren.push(childId);
+		}
+		if (refresh && this.catalogInitialized && changedChildren.length) {
+			this.refreshCatalogEntries([id, ...changedChildren, ...this.ancestors(id)]);
+		}
+		return changedChildren;
 	}
 
-	private emitParents(id: string): void {
-		for (const parentId of [...(this.parents.get(id) ?? [])]) {
-			const listeners = this.listeners.get(parentId);
+	private ancestors(id: string): string[] {
+		const result: string[] = [];
+		const visited = new Set<string>([id]);
+		const queue = [...(this.parents.get(id) ?? [])];
+		while (queue.length > 0) {
+			const parentId = queue.shift()!;
+			if (visited.has(parentId)) continue;
+			visited.add(parentId);
+			result.push(parentId);
+			for (const nextParent of this.parents.get(parentId) ?? []) {
+				if (!visited.has(nextParent)) queue.push(nextParent);
+			}
+		}
+		return result;
+	}
+
+	private emitAncestors(ancestorIds: readonly string[]): void {
+		for (const ancestorId of ancestorIds) {
+			const listeners = this.listeners.get(ancestorId);
 			if (!listeners?.size) continue;
-			const thread = this.get(parentId);
+			const thread = this.get(ancestorId);
 			if (thread) for (const listener of listeners) listener({ thread });
 		}
 	}

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Api, AuthEvent, AuthInteraction, AuthPrompt, Model } from "@earendil-works/pi-ai";
 import { raceWithAbortSignal } from "../utils/abort.ts";
+import type { AcpAntigravityTier, AcpAvailableCommand } from "./antigravity-acp.ts";
 import { ChunkRequest } from "./pi-server-request.ts";
 
 export type PiServerAccountProviderId = "devin";
@@ -17,7 +18,13 @@ export interface PiServerAccount {
 export interface PiServerAccountsSnapshot {
 	accounts: PiServerAccount[];
 	/** PiServer's agy catalog; `models: null` means agy there is missing or signed out. */
-	antigravity?: { models: Model<Api>[] | null; error?: string; user?: string };
+	antigravity?: {
+		models: Model<Api>[] | null;
+		tier?: AcpAntigravityTier;
+		commands?: AcpAvailableCommand[];
+		error?: string;
+		user?: string;
+	};
 }
 
 export function isPiServerAccountProvider(providerId: string): providerId is PiServerAccountProviderId {

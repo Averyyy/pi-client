@@ -35,11 +35,23 @@ interface Terminal {
 export class AntigravityWorkspace {
 	private readonly cwd: string;
 	private readonly shellPath: string | undefined;
+	private additionalDirectories: readonly string[];
 	private readonly terminals = new Map<string, Terminal>();
 
-	constructor(cwd: string, shellPath?: string) {
+	constructor(cwd: string, shellPath?: string, additionalDirectories: readonly string[] = []) {
 		this.cwd = cwd;
 		this.shellPath = shellPath;
+		this.additionalDirectories = [...additionalDirectories];
+	}
+
+	/** Update extra directories associated with this workspace. */
+	setAdditionalDirectories(directories: readonly string[]): void {
+		this.additionalDirectories = [...directories];
+	}
+
+	/** Configured extra directories accessible in this workspace. */
+	getAdditionalDirectories(): readonly string[] {
+		return this.additionalDirectories;
 	}
 
 	/** Answer one ACP workspace request. Parameters are wire input from the agent. */

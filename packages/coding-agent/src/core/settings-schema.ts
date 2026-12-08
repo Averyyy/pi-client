@@ -203,6 +203,25 @@ const AntigravitySettingsSchema = Type.Object({
 				"Optional allowlist of extension or SDK tool names or wildcard patterns (using *) exposed to Antigravity over MCP. When omitted, all non-builtin tools except todo and ask_user_question are exposed; set [] to disable.",
 		}),
 	),
+	additionalDirectories: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Optional extra workspace directories accessible to Antigravity (passed via ACP additionalDirectories in standalone mode, or via client MCP workspace instructions in pi-server mode).",
+		}),
+	),
+	autoApproveTools: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Optional allowlist of client MCP tool names or wildcard patterns (using *) auto-approved in pi-server mode. When omitted, all exposed client MCP tools auto-approve; when set, matched tools and read-only tools (unless []) auto-approve while others prompt.",
+		}),
+	),
+	exposeDeferredTools: Type.Optional(
+		Type.Boolean({
+			description:
+				"When true, also expose deferred or codemode-only non-builtin tools to Antigravity over MCP even when not matched explicitly in antigravity.tools.",
+			default: SETTINGS_DEFAULTS.antigravity.exposeDeferredTools,
+		}),
+	),
 });
 
 const PackageSourceSchema = Type.Union(

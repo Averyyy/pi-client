@@ -1383,6 +1383,54 @@ export class SettingsManager {
 		this.save();
 	}
 
+	/** Optional extra workspace directories accessible to Antigravity. */
+	getAntigravityAdditionalDirectories(): string[] | undefined {
+		const dirs = this.settings.antigravity?.additionalDirectories;
+		if (!Array.isArray(dirs)) return undefined;
+		return dirs
+			.filter((dir): dir is string => typeof dir === "string")
+			.map((dir) => dir.trim())
+			.filter(Boolean);
+	}
+
+	setAntigravityAdditionalDirectories(dirs: string[] | undefined): void {
+		if (!this.globalSettings.antigravity) {
+			this.globalSettings.antigravity = {};
+		}
+		this.globalSettings.antigravity.additionalDirectories = dirs ? [...dirs] : undefined;
+		this.markModified("antigravity", "additionalDirectories");
+		this.save();
+	}
+
+	/** Optional allowlist patterns for client MCP tool auto-approval in pi-server mode. */
+	getAntigravityAutoApproveTools(): string[] | undefined {
+		const tools = this.settings.antigravity?.autoApproveTools;
+		return Array.isArray(tools) ? tools.filter((tool): tool is string => typeof tool === "string") : undefined;
+	}
+
+	setAntigravityAutoApproveTools(tools: string[] | undefined): void {
+		if (!this.globalSettings.antigravity) {
+			this.globalSettings.antigravity = {};
+		}
+		this.globalSettings.antigravity.autoApproveTools = tools ? [...tools] : undefined;
+		this.markModified("antigravity", "autoApproveTools");
+		this.save();
+	}
+
+	/** Whether deferred or codemode-only non-builtin tools are exposed to Antigravity by default. */
+	getAntigravityExposeDeferredTools(): boolean {
+		return this.settings.antigravity?.exposeDeferredTools ?? SETTINGS_DEFAULTS.antigravity.exposeDeferredTools;
+	}
+
+	setAntigravityExposeDeferredTools(enabled: boolean): void {
+		if (!this.globalSettings.antigravity) {
+			this.globalSettings.antigravity = {};
+		}
+		this.globalSettings.antigravity.exposeDeferredTools = enabled;
+		this.markModified("antigravity", "exposeDeferredTools");
+		this.save();
+	}
+
 	setEnabledModels(patterns: string[] | undefined): void {
 		this.globalSettings.enabledModels = patterns;
 		this.markModified("enabledModels");

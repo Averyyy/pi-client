@@ -1,12 +1,17 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 
+export const VIEWER_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+const VIEWER_SESSION_TTL_MS = VIEWER_SESSION_TTL_SECONDS * 1000;
+const MAX_VIEWER_SESSIONS = 64;
+
 interface AuthState {
 	failures: number;
 	generation: number;
+	sessions?: Record<string, number>;
 }
 
 function readStateSync(directory: string): AuthState {
@@ -45,35 +50,86 @@ export class ViewerAuth {
 	private readonly cookies = new Map<string, number>();
 	private readonly responses = new Map<ServerResponse, string | undefined>();
 	private cookieTimer: ReturnType<typeof setTimeout> | undefined;
+	private closed = false;
 
 	constructor(sessionStoreDir: string, token: string | undefined) {
 		this.directory = join(sessionStoreDir, ".viewer");
 		this.token = token;
 		this.expectedTokenBuffer = token ? Buffer.from(token) : undefined;
 		this.state = readStateSync(this.directory);
+		if (this.expectedTokenBuffer && this.state.failures < 10 && this.state.sessions) {
+			const now = Date.now();
+			for (const [key, expires] of Object.entries(this.state.sessions)) {
+				if (typeof expires === "number" && Number.isFinite(expires) && expires > now) {
+					this.cookies.set(key, expires);
+				}
+			}
+			this.scheduleCookieExpiry();
+		}
 	}
 
 	get configured(): boolean {
 		return Boolean(this.token);
 	}
 
+	flush(): Promise<void> {
+		return this.pendingStateOperation;
+	}
+
 	close(): void {
+		this.closed = true;
 		clearTimeout(this.cookieTimer);
 		this.cookieTimer = undefined;
 		this.cookies.clear();
 	}
 
-	private scheduleCookieExpiry(): void {
+	private cookieKey(cookie: string): string | undefined {
+		if (!this.expectedTokenBuffer) return undefined;
+		return createHmac("sha256", this.expectedTokenBuffer)
+			.update(`pi-viewer-session-v1:${cookie}`)
+			.digest("base64url");
+	}
+
+	private snapshotState(): AuthState {
+		return {
+			failures: this.state.failures,
+			generation: this.state.generation,
+			...(this.cookies.size > 0 ? { sessions: Object.fromEntries(this.cookies) } : {}),
+		};
+	}
+
+	private persistSessionsInBackground(): void {
+		void this.withState(async () => {
+			if (this.closed) return;
+			const previousGeneration = this.state.generation;
+			if (await this.refreshState()) return;
+			if (this.closed || this.state.generation !== previousGeneration) return;
+			await writeState(this.directory, this.snapshotState());
+		}).catch((error: unknown) => {
+			if (!this.closed) console.error("Failed to persist viewer auth state:", error);
+		});
+	}
+
+	private scheduleCookieExpiry(persistExpired = false): void {
 		clearTimeout(this.cookieTimer);
 		this.cookieTimer = undefined;
 		const now = Date.now();
 		let next = Infinity;
-		for (const [cookie, expiry] of this.cookies) {
-			if (expiry <= now) this.cookies.delete(cookie);
-			else next = Math.min(next, expiry);
+		let expired = false;
+		for (const [key, expiry] of this.cookies) {
+			if (expiry <= now) {
+				this.cookies.delete(key);
+				expired = true;
+				for (const [response, boundKey] of this.responses) {
+					if (boundKey === key) response.end();
+				}
+			} else next = Math.min(next, expiry);
+		}
+		if (expired && persistExpired && !this.closed) {
+			this.persistSessionsInBackground();
 		}
 		if (next === Infinity) return;
-		this.cookieTimer = setTimeout(() => this.scheduleCookieExpiry(), next - now);
+		this.cookieTimer = setTimeout(() => this.scheduleCookieExpiry(true), Math.max(0, next - now));
 		this.cookieTimer.unref();
 	}
 
@@ -133,52 +189,90 @@ export class ViewerAuth {
 			) {
 				if (login && this.state.failures) {
 					this.state.failures = 0;
-					await writeState(this.directory, this.state);
+					await writeState(this.directory, this.snapshotState());
 				}
 				return 200;
 			}
 			this.state.failures++;
-			await writeState(this.directory, this.state);
-			if (this.state.failures < 10) return 401;
+			if (this.state.failures < 10) {
+				await writeState(this.directory, this.snapshotState());
+				return 401;
+			}
 			this.cookies.clear();
 			this.scheduleCookieExpiry();
 			for (const response of this.responses.keys()) response.end();
 			this.responses.clear();
+			await writeState(this.directory, this.snapshotState());
 			return 423;
 		});
 	}
 
-	createCookie(req: IncomingMessage): string {
-		const cookie = randomBytes(32).toString("base64url");
-		this.cookies.set(cookie, Date.now() + 12 * 60 * 60 * 1000);
-		this.scheduleCookieExpiry();
-		return `pi_viewer=${cookie}; Path=/viewer; HttpOnly; SameSite=Strict; Max-Age=43200${this.secure(req) ? "; Secure" : ""}`;
+	async createCookie(req: IncomingMessage): Promise<string> {
+		if (!this.expectedTokenBuffer) throw new Error("Viewer token is not configured");
+		const cookie = await this.withState(async () => {
+			if (await this.refreshState()) throw new Error("Viewer locked");
+			const now = Date.now();
+			for (const [key, expiry] of this.cookies) {
+				if (expiry <= now) this.cookies.delete(key);
+			}
+			const rawCookie = randomBytes(32).toString("base64url");
+			const key = this.cookieKey(rawCookie)!;
+			this.cookies.set(key, now + VIEWER_SESSION_TTL_MS);
+			while (this.cookies.size > MAX_VIEWER_SESSIONS) {
+				let oldestKey: string | undefined;
+				let oldestExpiry = Infinity;
+				for (const [existingKey, expiry] of this.cookies) {
+					if (expiry < oldestExpiry) {
+						oldestExpiry = expiry;
+						oldestKey = existingKey;
+					}
+				}
+				if (!oldestKey) break;
+				this.cookies.delete(oldestKey);
+				for (const [response, boundKey] of this.responses) {
+					if (boundKey === oldestKey) response.end();
+				}
+			}
+			this.scheduleCookieExpiry();
+			await writeState(this.directory, this.snapshotState());
+			return rawCookie;
+		});
+		return `pi_viewer=${cookie}; Path=/viewer; HttpOnly; SameSite=Strict; Max-Age=${VIEWER_SESSION_TTL_SECONDS}${this.secure(req) ? "; Secure" : ""}`;
 	}
 
-	clearCookie(req: IncomingMessage): string {
-		const cookie = this.cookie(req);
-		if (cookie) {
-			this.cookies.delete(cookie);
-			this.scheduleCookieExpiry();
-			for (const [response, boundCookie] of this.responses) if (boundCookie === cookie) response.end();
+	async clearCookie(req: IncomingMessage): Promise<string> {
+		const rawCookie = this.cookie(req);
+		const key = rawCookie ? this.cookieKey(rawCookie) : undefined;
+		if (key) {
+			await this.withState(async () => {
+				if (await this.refreshState()) return;
+				const existed = this.cookies.delete(key);
+				this.scheduleCookieExpiry();
+				for (const [response, boundKey] of this.responses) {
+					if (boundKey === key) response.end();
+				}
+				if (existed) await writeState(this.directory, this.snapshotState());
+			});
 		}
 		return `pi_viewer=; Path=/viewer; HttpOnly; SameSite=Strict; Max-Age=0${this.secure(req) ? "; Secure" : ""}`;
 	}
 
 	hasCookie(req: IncomingMessage): boolean {
-		const cookie = this.cookie(req);
-		const expires = cookie ? this.cookies.get(cookie) : undefined;
-		if (!cookie || expires === undefined) return false;
+		const rawCookie = this.cookie(req);
+		const key = rawCookie ? this.cookieKey(rawCookie) : undefined;
+		const expires = key ? this.cookies.get(key) : undefined;
+		if (!key || expires === undefined) return false;
 		if (expires <= Date.now()) {
-			this.cookies.delete(cookie);
-			this.scheduleCookieExpiry();
+			this.cookies.delete(key);
+			this.scheduleCookieExpiry(true);
 			return false;
 		}
 		return true;
 	}
 
 	track(response: ServerResponse, req?: IncomingMessage): void {
-		this.responses.set(response, req ? this.cookie(req) : undefined);
+		const rawCookie = req ? this.cookie(req) : undefined;
+		this.responses.set(response, rawCookie ? this.cookieKey(rawCookie) : undefined);
 		response.once("close", () => this.responses.delete(response));
 	}
 
@@ -191,6 +285,10 @@ export class ViewerAuth {
 	}
 
 	private secure(req: IncomingMessage): boolean {
-		return "encrypted" in req.socket || req.headers.origin?.startsWith("https://") === true;
+		return (
+			"encrypted" in req.socket ||
+			req.headers["x-forwarded-proto"] === "https" ||
+			req.headers.origin?.startsWith("https://") === true
+		);
 	}
 }

@@ -1,6 +1,7 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
+import { type AcpUsageUpdate, ANTIGRAVITY_PROVIDER } from "../../../core/antigravity-acp.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
@@ -53,6 +54,7 @@ interface SessionStats {
 	usageTotals: UsageTotals;
 	latestCacheHitRate: number | undefined;
 	contextUsage: ContextUsage | undefined;
+	antigravityUsage: AcpUsageUpdate | undefined;
 }
 
 /**
@@ -105,6 +107,7 @@ export class FooterComponent implements Component {
 		const sessionId = sessionManager.getSessionId();
 		const leafId = sessionManager.getLeafId();
 		const limitsModel = this.session.routedModel?.model ?? this.session.model;
+		const antigravityUsage = this.session.getAntigravityUsage();
 		const cached = this.sessionStats;
 		if (
 			cached &&
@@ -112,7 +115,9 @@ export class FooterComponent implements Component {
 			cached.sessionId === sessionId &&
 			cached.leafId === leafId &&
 			cached.entryCount === entryCount &&
-			cached.limitsModel === limitsModel
+			cached.limitsModel === limitsModel &&
+			cached.antigravityUsage?.used === antigravityUsage?.used &&
+			cached.antigravityUsage?.size === antigravityUsage?.size
 		) {
 			return cached;
 		}
@@ -150,6 +155,7 @@ export class FooterComponent implements Component {
 			usageTotals,
 			latestCacheHitRate,
 			contextUsage,
+			antigravityUsage,
 		};
 		return this.sessionStats;
 	}
@@ -197,7 +203,8 @@ export class FooterComponent implements Component {
 
 		// Colorize context percentage based on usage
 		let contextPercentStr: string;
-		const autoIndicator = this.autoCompactEnabled ? " (auto)" : "";
+		const isAntigravity = state.model?.provider === ANTIGRAVITY_PROVIDER;
+		const autoIndicator = this.autoCompactEnabled && !isAntigravity ? " (auto)" : "";
 		const contextPercentDisplay =
 			contextPercent === "?"
 				? `?/${formatTokens(contextWindow)}${autoIndicator}`

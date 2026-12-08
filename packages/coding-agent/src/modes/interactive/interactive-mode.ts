@@ -77,10 +77,13 @@ import {
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
 import {
+	type AcpListedSession,
 	ANTIGRAVITY_COMPACTION_CUSTOM_TYPE,
 	ANTIGRAVITY_PROVIDER,
 	isAntigravityCompactionRecord,
+	parseAntigravitySlashCommand,
 } from "../../core/antigravity-acp.ts";
+import type { AntigravitySubagentSnapshot } from "../../core/antigravity-subagents.ts";
 import {
 	CACHE_TTL_MS,
 	type CacheMiss,
@@ -163,9 +166,12 @@ import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
+import { AntigravitySessionSelector } from "./components/antigravity-session-selector.ts";
+import { AntigravitySubagentInspector, AntigravitySubagentWidget } from "./components/antigravity-subagents.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { AssistantMessageComponent, type AssistantMessageRenderOptions } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
+import { BorderedLoader } from "./components/bordered-loader.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
@@ -925,6 +931,8 @@ export class InteractiveMode {
 
 	// Skill commands: command name -> skill file path
 	private skillCommands = new Map<string, string>();
+	private antigravitySubagentWidget?: AntigravitySubagentWidget;
+	private antigravitySubagentInspector?: AntigravitySubagentInspector;
 
 	// Agent subscription unsubscribe function
 	private unsubscribe?: () => void;
@@ -1233,9 +1241,11 @@ export class InteractiveMode {
 
 		// Build skill commands from session.skills (if enabled)
 		this.skillCommands.clear();
+		const loadedSkillNames = new Set<string>();
 		const skillCommandList: SlashCommand[] = [];
-		if (this.settingsManager.getEnableSkillCommands()) {
-			for (const skill of this.session.resourceLoader.getSkills().skills) {
+		for (const skill of this.session.resourceLoader.getSkills().skills) {
+			loadedSkillNames.add(skill.name);
+			if (this.settingsManager.getEnableSkillCommands()) {
 				const commandName = `skill:${skill.name}`;
 				this.skillCommands.set(commandName, skill.filePath);
 				skillCommandList.push({
@@ -1245,8 +1255,42 @@ export class InteractiveMode {
 			}
 		}
 
+		// Expose Antigravity native and TUI slash commands when an Antigravity model is active.
+		const antigravityCommands: SlashCommand[] = [];
+		if (this.session.model?.provider === ANTIGRAVITY_PROVIDER) {
+			antigravityCommands.push(
+				{ name: "agy-agents", description: "Inspect Antigravity subagents and live transcripts" },
+				{ name: "agy-sessions", description: "List and attach a persisted Antigravity session" },
+			);
+			const isRemoteServer = process.env.PI_SERVER_MODE === "true";
+			const seenAgy = new Set(["agents", "sessions"]);
+			for (const cmd of this.session.getAntigravityCommands()) {
+				if (seenAgy.has(cmd.name) || loadedSkillNames.has(cmd.name)) continue;
+				seenAgy.add(cmd.name);
+				const baseDescription =
+					cmd.name === "compact"
+						? "Compact Antigravity context only (use /compact for double compact)"
+						: cmd.description || `Run Antigravity /${cmd.name}`;
+				const description =
+					isRemoteServer && (cmd.name === "browser" || cmd.name === "schedule")
+						? `${baseDescription} [server host]`
+						: baseDescription;
+				antigravityCommands.push({
+					name: `agy-${cmd.name}`,
+					description,
+					...(cmd.input?.hint ? { argumentHint: cmd.input.hint } : {}),
+				});
+			}
+			if (!seenAgy.has("compact")) {
+				antigravityCommands.push({
+					name: "agy-compact",
+					description: "Compact Antigravity context only (use /compact for double compact)",
+				});
+			}
+		}
+
 		return new CombinedAutocompleteProvider(
-			[...slashCommands, ...templateCommands, ...extensionCommands, ...skillCommandList],
+			[...slashCommands, ...templateCommands, ...extensionCommands, ...skillCommandList, ...antigravityCommands],
 			this.sessionManager.getCwd(),
 			this.fdPath,
 		);
@@ -2649,6 +2693,7 @@ export class InteractiveMode {
 		}
 
 		await this.updateAvailableProviderCount();
+		this.syncAntigravitySubagentWidget(this.session.getAntigravitySubagents());
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
 	}
@@ -3114,20 +3159,25 @@ export class InteractiveMode {
 	 */
 	private renderWidgets(): void {
 		if (!this.widgetContainerAbove || !this.widgetContainerBelow) return;
-		this.renderWidgetContainer(this.widgetContainerAbove, this.extensionWidgetsAbove, true, true);
-		this.renderWidgetContainer(this.widgetContainerBelow, this.extensionWidgetsBelow, false, false);
+		const aboveComponents: Array<Component & { dispose?(): void }> = [];
+		if (this.antigravitySubagentWidget?.hasEntries()) {
+			aboveComponents.push(this.antigravitySubagentWidget);
+		}
+		aboveComponents.push(...this.extensionWidgetsAbove.values());
+		this.renderWidgetContainer(this.widgetContainerAbove, aboveComponents, true, true);
+		this.renderWidgetContainer(this.widgetContainerBelow, [...this.extensionWidgetsBelow.values()], false, false);
 		this.ui.requestRender();
 	}
 
 	private renderWidgetContainer(
 		container: Container,
-		widgets: Map<string, Component & { dispose?(): void }>,
+		widgets: readonly (Component & { dispose?(): void })[],
 		spacerWhenEmpty: boolean,
 		leadingSpacer: boolean,
 	): void {
 		container.clear();
 
-		if (widgets.size === 0) {
+		if (widgets.length === 0) {
 			if (spacerWhenEmpty) {
 				container.addChild(new Spacer(1));
 			}
@@ -3137,9 +3187,22 @@ export class InteractiveMode {
 		if (leadingSpacer) {
 			container.addChild(new Spacer(1));
 		}
-		for (const component of widgets.values()) {
+		for (const component of widgets) {
 			container.addChild(component);
 		}
+	}
+
+	private syncAntigravitySubagentWidget(subagents: readonly AntigravitySubagentSnapshot[]): void {
+		if (subagents.length === 0 && !this.antigravitySubagentWidget?.hasEntries()) return;
+		this.antigravitySubagentWidget ??= new AntigravitySubagentWidget();
+		const wasVisible = this.antigravitySubagentWidget.hasEntries();
+		this.antigravitySubagentWidget.update(subagents);
+		if (wasVisible !== this.antigravitySubagentWidget.hasEntries()) {
+			this.renderWidgets();
+		} else {
+			this.ui.requestRender();
+		}
+		this.antigravitySubagentInspector?.refresh(subagents);
 	}
 
 	/**
@@ -4004,6 +4067,29 @@ export class InteractiveMode {
 				await this.handleCompactCommand(customInstructions);
 				return;
 			}
+			const agySlash = parseAntigravitySlashCommand(text);
+			if (agySlash) {
+				if (agySlash.command === "agents") {
+					this.editor.setText("");
+					this.showAntigravitySubagentsInspector();
+					return;
+				}
+				if (agySlash.command === "sessions") {
+					this.editor.setText("");
+					await this.handleAntigravitySessionsCommand();
+					return;
+				}
+				if (agySlash.command === "compact") {
+					this.editor.setText("");
+					await this.handleAntigravityCompactCommand(agySlash.args || undefined);
+					return;
+				}
+				if (this.session.model?.provider !== ANTIGRAVITY_PROVIDER) {
+					this.showWarning("Antigravity slash commands require an Antigravity model. Switch with /model first.");
+					this.editor.setText(text);
+					return;
+				}
+			}
 			if (text === "/reload") {
 				this.editor.setText("");
 				await this.handleReloadCommand();
@@ -4532,6 +4618,22 @@ export class InteractiveMode {
 					this.showAbortingStatusIndicator();
 				}
 				this.ui.requestRender();
+				break;
+			}
+
+			case "antigravity_usage_changed": {
+				this.footer.invalidate();
+				this.ui.requestRender();
+				break;
+			}
+
+			case "antigravity_commands_changed": {
+				this.setupAutocompleteProvider();
+				break;
+			}
+
+			case "antigravity_subagent_changed": {
+				this.syncAntigravitySubagentWidget(event.subagents);
 				break;
 			}
 		}
@@ -5581,6 +5683,7 @@ export class InteractiveMode {
 			} else {
 				this.footer.invalidate();
 				this.updateEditorBorderColor();
+				this.setupAutocompleteProvider();
 				const thinkingStr =
 					result.model.reasoning && result.thinkingLevel !== "off" ? ` (thinking: ${result.thinkingLevel})` : "";
 				this.showStatus(`Switched to ${result.model.name || result.model.id}${thinkingStr}`);
@@ -5827,6 +5930,13 @@ export class InteractiveMode {
 	private isInteractiveCommand(text: string): boolean {
 		if (text.startsWith("!")) return true;
 		if (!text.startsWith("/")) return false;
+		const agySlash = parseAntigravitySlashCommand(text);
+		if (
+			agySlash &&
+			(agySlash.command === "agents" || agySlash.command === "sessions" || agySlash.command === "compact")
+		) {
+			return true;
+		}
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 		return BUILTIN_SLASH_COMMANDS.some((command) => command.name === commandName) || this.isExtensionCommand(text);
@@ -6286,6 +6396,7 @@ export class InteractiveMode {
 				await this.session.setModel(model, { persist: false });
 				this.footer.invalidate();
 				this.updateEditorBorderColor();
+				this.setupAutocompleteProvider();
 				this.showStatus(`Model: ${model.id}`);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(model);
 			} catch (error) {
@@ -6434,6 +6545,7 @@ export class InteractiveMode {
 					this.updateAvailableProviderCount();
 					this.footer.invalidate();
 					this.updateEditorBorderColor();
+					this.setupAutocompleteProvider();
 					done();
 					this.showStatus(persist ? `Default model: ${model.provider}/${model.id}` : `Model: ${model.id}`);
 					void this.maybeWarnAboutAnthropicSubscriptionAuth(model);
@@ -7223,6 +7335,7 @@ export class InteractiveMode {
 			await this.updateAvailableProviderCount();
 			this.footer.invalidate();
 			this.updateEditorBorderColor();
+			this.setupAutocompleteProvider();
 			if (selectedModel) {
 				this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. ${credentialLocation}`);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(selectedModel);
@@ -7868,6 +7981,9 @@ export class InteractiveMode {
 		const cacheWarmingStatus = this.session.cacheWarmingStatus;
 		const cacheWarmingMode = this.settingsManager.getCacheWarmingMode();
 		const model = this.session.model;
+		const agyTier = model?.provider === ANTIGRAVITY_PROVIDER ? this.session.getAntigravityTier() : undefined;
+		const agyUsage = model?.provider === ANTIGRAVITY_PROVIDER ? this.session.getAntigravityUsage() : undefined;
+		const agySubagents = model?.provider === ANTIGRAVITY_PROVIDER ? this.session.getAntigravitySubagents() : [];
 		const selectedModelKey = `${model?.provider}/${model?.id}`;
 		const renderInfo = (): string => {
 			let info = `${theme.bold("Session Info")}\n\n`;
@@ -7924,6 +8040,22 @@ export class InteractiveMode {
 						cacheWaste.missedCost >= 0.0001
 							? `\n${theme.fg("dim", "Cache Re-billed:")} $${cacheWaste.missedCost.toFixed(3)} ${theme.fg("dim", `(${detail})`)}`
 							: `\n${theme.fg("dim", "Cache Re-billed:")} ${detail}`;
+				}
+			}
+			if (model?.provider === ANTIGRAVITY_PROVIDER) {
+				info += `\n\n${theme.bold("Antigravity")}\n`;
+				const tierDisplay = agyTier
+					? `${agyTier.name}${agyTier.id && agyTier.id !== agyTier.name ? ` (${agyTier.id})` : ""}`
+					: "Unknown";
+				info += `${theme.fg("dim", "Tier:")} ${tierDisplay}\n`;
+				const contextDisplay =
+					agyUsage && agyUsage.size > 0
+						? `${agyUsage.used.toLocaleString()} / ${agyUsage.size.toLocaleString()} (${((agyUsage.used / agyUsage.size) * 100).toFixed(1)}%)`
+						: "Pending first turn";
+				info += `${theme.fg("dim", "Context:")} ${contextDisplay}`;
+				if (agySubagents.length > 0) {
+					const runningCount = agySubagents.filter((entry) => entry.status === "running").length;
+					info += `\n${theme.fg("dim", "Subagents:")} ${runningCount} running, ${agySubagents.length} total`;
 				}
 			}
 			return info;
@@ -8254,6 +8386,136 @@ export class InteractiveMode {
 		} catch {
 			// Ignore, will be emitted as an event
 		}
+	}
+
+	private async handleAntigravityCompactCommand(customInstructions?: string): Promise<void> {
+		this.clearStatusIndicator();
+
+		try {
+			await this.session.compactAntigravityOnly(customInstructions);
+		} catch {
+			// Ignore, will be emitted as an event
+		}
+	}
+
+	private showAntigravitySubagentsInspector(): void {
+		this.showSelector((done) => {
+			const inspector = new AntigravitySubagentInspector(this.session.getAntigravitySubagents(), () => {
+				done();
+				this.ui.requestRender();
+			});
+			this.antigravitySubagentInspector = inspector;
+			return {
+				component: inspector,
+				focus: inspector,
+				dispose: () => {
+					if (this.antigravitySubagentInspector === inspector) {
+						this.antigravitySubagentInspector = undefined;
+					}
+				},
+			};
+		});
+	}
+
+	private async handleAntigravitySessionsCommand(): Promise<void> {
+		let listAbortSignal: AbortSignal | undefined;
+		let closeListLoader: (() => void) | undefined;
+		this.showSelector((done) => {
+			closeListLoader = done;
+			const loader = new BorderedLoader(this.ui, theme, "Listing Antigravity sessions...");
+			listAbortSignal = loader.signal;
+			loader.onAbort = () => done();
+			return { component: loader, focus: loader, dispose: () => loader.dispose() };
+		});
+
+		let sessions: Awaited<ReturnType<AgentSession["listAntigravitySessions"]>>;
+		try {
+			sessions = await this.session.listAntigravitySessions({ signal: listAbortSignal });
+		} catch (error) {
+			closeListLoader?.();
+			if (!listAbortSignal?.aborted) {
+				this.showError(error instanceof Error ? error.message : String(error));
+			}
+			this.ui.requestRender();
+			return;
+		}
+		if (listAbortSignal?.aborted) {
+			this.ui.requestRender();
+			return;
+		}
+		closeListLoader?.();
+		if (sessions.length === 0) {
+			this.showStatus("No persisted Antigravity sessions found.");
+			this.ui.requestRender();
+			return;
+		}
+
+		this.showSelector((done) => {
+			const selector = new AntigravitySessionSelector(
+				sessions,
+				(selected) => {
+					done();
+					void this.attachSelectedAntigravitySession(selected);
+				},
+				() => {
+					done();
+					this.ui.requestRender();
+				},
+			);
+			return { component: selector, focus: selector };
+		});
+	}
+
+	private async attachSelectedAntigravitySession(selected: AcpListedSession): Promise<void> {
+		let attachAbortSignal: AbortSignal | undefined;
+		let closeAttachLoader: (() => void) | undefined;
+		this.showSelector((done) => {
+			closeAttachLoader = done;
+			const loader = new BorderedLoader(
+				this.ui,
+				theme,
+				`Attaching Antigravity session ${selected.sessionId.slice(0, 8)}...`,
+			);
+			attachAbortSignal = loader.signal;
+			loader.onAbort = () => done();
+			return { component: loader, focus: loader, dispose: () => loader.dispose() };
+		});
+
+		try {
+			const result = await this.session.attachAntigravitySession(selected.sessionId, {
+				targetCwd: selected.cwd,
+				signal: attachAbortSignal,
+			});
+			closeAttachLoader?.();
+			if (attachAbortSignal?.aborted) {
+				this.ui.requestRender();
+				return;
+			}
+			if (this.session.model?.provider !== ANTIGRAVITY_PROVIDER) {
+				const agyModel = this.session.modelRuntime
+					.getAvailableSnapshot()
+					.find((candidate) => candidate.provider === ANTIGRAVITY_PROVIDER);
+				if (agyModel) {
+					await this.session.setModel(agyModel, { persist: false });
+					this.footer.invalidate();
+					this.updateEditorBorderColor();
+					this.setupAutocompleteProvider();
+				}
+			}
+			const title = selected.title ?? result.title;
+			if (!this.sessionManager.getSessionName() && title) {
+				this.sessionManager.appendSessionInfo(title);
+			}
+			const label = title || selected.sessionId.slice(0, 12);
+			const replayNote = result.replayed.length > 0 ? ` (${result.replayed.length} replayed turns)` : "";
+			this.showStatus(`Attached Antigravity session: ${label}${replayNote}. Next prompt resumes natively.`);
+		} catch (error) {
+			closeAttachLoader?.();
+			if (!attachAbortSignal?.aborted) {
+				this.showError(error instanceof Error ? error.message : String(error));
+			}
+		}
+		this.ui.requestRender();
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {

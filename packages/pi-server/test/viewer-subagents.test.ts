@@ -45,7 +45,16 @@ describe("viewer subagent relationships", () => {
 			});
 		}
 		expect(store.projects().projects).toMatchObject([{ id: "D:/project", threadCount: 7 }]);
-		expect(store.projects().running).toEqual([]);
+		expect(store.projects().running.map((thread) => thread.id)).toEqual([
+			"root-0",
+			"root-1",
+			"root-2",
+			"root-3",
+			"root-4",
+			"root-5",
+			"root-6",
+		]);
+		expect(store.projects().running.every((thread) => thread.status === "running")).toBe(true);
 		const first = store.page("D:/project", null);
 		expect(first.threads.map((thread) => thread.id)).toEqual(["root-0", "root-1", "root-2", "root-3", "root-4"]);
 		const second = store.page("D:/project", first.nextCursor);
@@ -68,16 +77,19 @@ describe("viewer subagent relationships", () => {
 		store.catalogListeners.add(catalog);
 		await parent.update({ subagents: [relation] });
 		expect(store.projects().projects[0].threadCount).toBe(2);
-		expect(store.projects().running).toEqual([]);
+		expect(store.projects().running.map((thread) => thread.id)).toEqual(["parent"]);
 		expect(store.projects().revision).not.toBe(before.revision);
 		expect(catalog).toHaveBeenCalledTimes(1);
-		const hidden = store.projects();
 		await child.update({ status: "idle" });
+		expect(store.projects().running).toEqual([]);
+		expect(store.get("parent")?.status).toBe("idle");
+		expect(catalog).toHaveBeenCalledTimes(2);
+		const settled = store.projects();
 		await parent.update({ subagents: [{ ...relation, taskStatus: "completed" }] });
-		expect(store.projects()).toBe(hidden);
+		expect(store.projects()).toBe(settled);
 		await other.update({ subagents: [relation] });
 		await parent.update({ subagents: [] });
-		expect(store.projects()).toBe(hidden);
+		expect(store.projects()).toBe(settled);
 		await store.remove("other");
 		expect(store.page("D:/project", null).threads.map((thread) => thread.id)).toEqual(["child", "parent"]);
 		expect(store.projects().projects[0].threadCount).toBe(2);
@@ -223,5 +235,74 @@ describe("viewer subagent relationships", () => {
 		await store.refreshSession("parent");
 		expect(store.page("unassigned", null).threads.map((thread) => thread.id)).toEqual(["child", "parent"]);
 		expect(store.projects().projects[0].threadCount).toBe(2);
+	});
+
+	it("reports an idle parent as running while a subagent is running and clears when settled or removed", async () => {
+		const store = new ViewerStore(directory);
+		await observe(store, "parent", [relation]);
+		const child = await observe(store, "child");
+		const updates: ViewerUpdate[] = [];
+		store.subscribe("parent", (update) => updates.push(update));
+		await child.update({ status: "running" });
+		expect(store.get("parent")?.status).toBe("running");
+		expect(store.page("D:/project", null).threads.map((thread) => [thread.id, thread.status])).toEqual([
+			["parent", "running"],
+		]);
+		expect(store.projects().running.map((thread) => [thread.id, thread.status])).toEqual([["parent", "running"]]);
+		expect(updates.at(-1)?.thread.status).toBe("running");
+		await child.update({ status: "idle" });
+		expect(store.get("parent")?.status).toBe("idle");
+		expect(store.projects().running).toEqual([]);
+		expect(updates.at(-1)?.thread.status).toBe("idle");
+		await child.update({ status: "running" });
+		expect(store.projects().running.map((thread) => thread.id)).toEqual(["parent"]);
+		await store.remove("child");
+		expect(store.get("parent")?.status).toBe("idle");
+		expect(store.projects().running).toEqual([]);
+		expect(updates.at(-1)?.thread.status).toBe("idle");
+	});
+
+	it("propagates running status across nested subagents", async () => {
+		const store = new ViewerStore(directory);
+		await observe(store, "grandparent", [
+			{ agentId: "parent-task", sessionId: "parent", title: "Parent", taskStatus: "running" },
+		]);
+		await observe(store, "parent", [
+			{ agentId: "child-task", sessionId: "child", title: "Child", taskStatus: "running" },
+		]);
+		const child = await observe(store, "child");
+		const parentUpdates: ViewerUpdate[] = [];
+		const grandparentUpdates: ViewerUpdate[] = [];
+		store.subscribe("parent", (update) => parentUpdates.push(update));
+		store.subscribe("grandparent", (update) => grandparentUpdates.push(update));
+		await child.update({ status: "running" });
+		expect(store.get("parent")?.status).toBe("running");
+		expect(store.get("grandparent")?.status).toBe("running");
+		expect(store.projects().running.map((thread) => [thread.id, thread.status])).toEqual([
+			["grandparent", "running"],
+		]);
+		expect(store.page("D:/project", null).threads.map((thread) => [thread.id, thread.status])).toEqual([
+			["grandparent", "running"],
+		]);
+		expect(parentUpdates.at(-1)?.thread.status).toBe("running");
+		expect(grandparentUpdates.at(-1)?.thread.status).toBe("running");
+		await child.update({ status: "idle" });
+		expect(store.get("parent")?.status).toBe("idle");
+		expect(store.get("grandparent")?.status).toBe("idle");
+		expect(store.projects().running).toEqual([]);
+		expect(parentUpdates.at(-1)?.thread.status).toBe("idle");
+		expect(grandparentUpdates.at(-1)?.thread.status).toBe("idle");
+	});
+
+	it("restores an idle parent as idle after restart when a subagent was running", async () => {
+		const store = new ViewerStore(directory);
+		await observe(store, "parent", [relation]);
+		const child = await observe(store, "child");
+		await child.update({ status: "running" });
+		expect(store.projects().running.map((thread) => thread.id)).toEqual(["parent"]);
+		const restarted = new ViewerStore(directory);
+		expect(restarted.get("child")?.status).toBe("unknown");
+		expect(restarted.get("parent")?.status).toBe("idle");
+		expect(restarted.projects().running).toEqual([]);
 	});
 });

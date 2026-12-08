@@ -66,6 +66,52 @@ export interface AcpSession {
 	sessionId: string;
 	configOptions?: AcpConfigOption[];
 	models?: { availableModels?: { modelId: string; name?: string }[] };
+	_meta?: { antigravity?: { tier?: AcpAntigravityTier } };
+}
+
+export interface AcpAvailableCommand {
+	name: string;
+	description: string;
+	input?: { hint?: string };
+}
+
+export interface AcpAntigravityTier {
+	id?: string;
+	name: string;
+	upgradeUri?: string;
+}
+
+export interface AcpUsageUpdate {
+	used: number;
+	size: number;
+}
+
+export interface AcpListedSession {
+	sessionId: string;
+	cwd?: string;
+	title?: string;
+	updatedAt?: string;
+}
+
+export interface AntigravityCatalogInfo {
+	models: Model<"google-antigravity">[];
+	tier?: AcpAntigravityTier;
+	commands?: AcpAvailableCommand[];
+}
+
+export interface AntigravityReplayedTurn {
+	role: "user" | "assistant";
+	text: string;
+	thinking?: string;
+}
+
+export interface AntigravityAttachResult {
+	sessionId: string;
+	title?: string;
+	cwd?: string;
+	tier?: AcpAntigravityTier;
+	usage?: AcpUsageUpdate;
+	replayed: AntigravityReplayedTurn[];
 }
 
 /** The ACP major version Pi implements. */
@@ -77,9 +123,16 @@ export interface AcpInitialize {
 		auth?: { logout?: object };
 		loadSession?: boolean;
 		mcpCapabilities?: { http?: boolean };
-		promptCapabilities?: { image?: boolean };
-		sessionCapabilities?: { close?: object | null; resume?: object | null; systemPrompt?: object | null };
-		_meta?: { antigravity?: { systemPrompt?: { append?: boolean } } };
+		promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
+		sessionCapabilities?: {
+			close?: object | null;
+			resume?: object | null;
+			load?: object | null;
+			list?: object | null;
+			additionalDirectories?: object | null;
+			systemPrompt?: object | null;
+		};
+		_meta?: { antigravity?: { tier?: boolean; systemPrompt?: { append?: boolean } } };
 	};
 }
 
@@ -91,6 +144,8 @@ export interface AcpClientFeatures {
 	questions: boolean;
 	/** Show agy's context compactions. */
 	compaction: boolean;
+	/** Observe and render agy's subagent sessions. */
+	subagents?: boolean;
 }
 
 type AcpHandler = (method: string, params: unknown) => Promise<unknown> | unknown;
@@ -187,6 +242,7 @@ export class AntigravityAcp {
 					terminal: features.workspace,
 					...(features.questions ? { elicitation: { form: {} } } : {}),
 					...(features.compaction ? { session: { compaction: {} } } : {}),
+					...(features.subagents ? { subagents: {} } : {}),
 				},
 			},
 			signal,
@@ -253,12 +309,94 @@ export function acpChoices(option: AcpConfigOption | undefined): AcpChoice[] {
 }
 
 const THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const COMMANDS_SETTLE_MS = 150;
+const DEFAULT_SESSION_LIST_LIMIT = 50;
+const MAX_ATTACH_REPLAY_TURNS = 200;
+const MAX_ATTACH_REPLAY_CHARS = 128 * 1024;
 
-export async function readAntigravityModels(
+/** Parse and validate ACP `availableCommands` payload at the wire boundary. */
+export function parseAcpAvailableCommands(raw: unknown): AcpAvailableCommand[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const commands: AcpAvailableCommand[] = [];
+	for (const item of raw) {
+		if (typeof item !== "object" || item === null) continue;
+		const entry = item as { name?: unknown; description?: unknown; input?: unknown };
+		if (typeof entry.name !== "string" || !entry.name.trim()) continue;
+		const hint =
+			typeof entry.input === "object" && entry.input !== null ? (entry.input as { hint?: unknown }).hint : undefined;
+		commands.push({
+			name: entry.name.trim(),
+			description: typeof entry.description === "string" ? entry.description : "",
+			...(typeof hint === "string" && hint ? { input: { hint } } : {}),
+		});
+	}
+	return commands;
+}
+
+/** Parse and validate `_meta.antigravity.tier` at the ACP wire boundary. */
+export function parseAcpTier(meta: unknown): AcpAntigravityTier | undefined {
+	if (typeof meta !== "object" || meta === null) return undefined;
+	const antigravity = (meta as { antigravity?: unknown }).antigravity;
+	if (typeof antigravity !== "object" || antigravity === null) return undefined;
+	const tier = (antigravity as { tier?: unknown }).tier;
+	if (typeof tier !== "object" || tier === null) return undefined;
+	const record = tier as { id?: unknown; name?: unknown; upgradeUri?: unknown };
+	if (typeof record.name !== "string" || !record.name.trim()) return undefined;
+	return {
+		...(typeof record.id === "string" && record.id ? { id: record.id } : {}),
+		name: record.name.trim(),
+		...(typeof record.upgradeUri === "string" && record.upgradeUri ? { upgradeUri: record.upgradeUri } : {}),
+	};
+}
+
+/** Parse and validate ACP `usage_update` payload at the wire boundary. */
+export function parseAcpUsageUpdate(update: unknown): AcpUsageUpdate | undefined {
+	if (typeof update !== "object" || update === null) return undefined;
+	const record = update as { used?: unknown; size?: unknown };
+	if (typeof record.used !== "number" || !Number.isFinite(record.used) || record.used < 0) return undefined;
+	if (typeof record.size !== "number" || !Number.isFinite(record.size) || record.size <= 0) return undefined;
+	return { used: record.used, size: record.size };
+}
+
+/** Parse and validate ACP `session/list` response at the wire boundary. */
+export function parseAcpListedSessions(raw: unknown): AcpListedSession[] {
+	if (typeof raw !== "object" || raw === null) return [];
+	const list = (raw as { sessions?: unknown }).sessions;
+	if (!Array.isArray(list)) return [];
+	const sessions: AcpListedSession[] = [];
+	for (const item of list) {
+		if (typeof item !== "object" || item === null) continue;
+		const entry = item as { sessionId?: unknown; cwd?: unknown; title?: unknown; updatedAt?: unknown };
+		if (typeof entry.sessionId !== "string" || !entry.sessionId) continue;
+		sessions.push({
+			sessionId: entry.sessionId,
+			...(typeof entry.cwd === "string" && entry.cwd ? { cwd: entry.cwd } : {}),
+			...(typeof entry.title === "string" && entry.title ? { title: entry.title } : {}),
+			...(typeof entry.updatedAt === "string" && entry.updatedAt ? { updatedAt: entry.updatedAt } : {}),
+		});
+	}
+	return sessions;
+}
+
+/** Discover Antigravity models, subscription tier, and slash commands in one ACP handshake. */
+export async function readAntigravityCatalog(
 	cwd: string,
 	signal?: AbortSignal,
-): Promise<Model<"google-antigravity">[] | undefined> {
-	const acp = new AntigravityAcp(cwd, []);
+): Promise<AntigravityCatalogInfo | undefined> {
+	const commandsBySession = new Map<string, AcpAvailableCommand[]>();
+	let expectedSessionId: string | undefined;
+	const commandsReady = Promise.withResolvers<void>();
+	const acp = new AntigravityAcp(cwd, [], (method, params) => {
+		if (method !== "session/update" || typeof params !== "object" || params === null) return;
+		const { sessionId, update } = params as { sessionId?: unknown; update?: unknown };
+		if (typeof sessionId !== "string" || typeof update !== "object" || update === null) return;
+		const entry = update as { sessionUpdate?: unknown; availableCommands?: unknown };
+		if (entry.sessionUpdate !== "available_commands_update") return;
+		const parsed = parseAcpAvailableCommands(entry.availableCommands);
+		if (!parsed) return;
+		commandsBySession.set(sessionId, parsed);
+		if (sessionId === expectedSessionId) commandsReady.resolve();
+	});
 	let sessionId: string | undefined;
 	let canCloseSession = false;
 	try {
@@ -266,13 +404,14 @@ export async function readAntigravityModels(
 		canCloseSession = Boolean(agentCapabilities?.sessionCapabilities?.close);
 		const session = await acp.request<AcpSession>("session/new", { cwd, mcpServers: [] }, signal);
 		sessionId = session.sessionId;
+		expectedSessionId = session.sessionId;
 		const configOptions = session.configOptions ?? [];
 		const model = configOptions.find((option) => option.id === "model" && option.type === "select");
 		if (!model) throw new Error("Antigravity CLI did not report an ACP model selector. Update agy.");
 		const availableModels = session.models?.availableModels;
 		if (!availableModels) throw new Error("Antigravity CLI did not report ACP available models. Update agy.");
 		const availableIds = new Set(availableModels.map((entry) => entry.modelId));
-		return acpChoices(model).map(({ value, name }) => {
+		const models = acpChoices(model).map(({ value, name }) => {
 			const efforts = new Set(THINKING_LEVELS.filter((level) => availableIds.has(`${value}-${level}`)));
 			return {
 				id: value,
@@ -280,7 +419,9 @@ export async function readAntigravityModels(
 				provider: ANTIGRAVITY_PROVIDER,
 				api: ANTIGRAVITY_PROVIDER,
 				baseUrl: "",
-				input: agentCapabilities?.promptCapabilities?.image ? ["text", "image"] : ["text"],
+				input: agentCapabilities?.promptCapabilities?.image
+					? (["text", "image"] as ("text" | "image")[])
+					: (["text"] as ("text" | "image")[]),
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: 0,
 				maxTokens: 0,
@@ -290,7 +431,21 @@ export async function readAntigravityModels(
 				),
 			};
 		});
+		if (!commandsBySession.has(session.sessionId)) {
+			const settleSignals = signal
+				? [signal, AbortSignal.timeout(COMMANDS_SETTLE_MS)]
+				: [AbortSignal.timeout(COMMANDS_SETTLE_MS)];
+			await raceWithAbortSignal(commandsReady.promise, AbortSignal.any(settleSignals)).catch(() => {});
+		}
+		const tier = parseAcpTier(session._meta);
+		const commands = commandsBySession.get(session.sessionId);
+		return {
+			models,
+			...(tier ? { tier } : {}),
+			...(commands ? { commands } : {}),
+		};
 	} catch (error) {
+		commandsReady.resolve();
 		if (isAntigravityAuthRequired(error)) return undefined;
 		if ((error as NodeJS.ErrnoException).code === "ENOENT" && !process.env.PI_ANTIGRAVITY_CLI) return undefined;
 		throw error;
@@ -298,6 +453,141 @@ export async function readAntigravityModels(
 		if (sessionId && canCloseSession && !signal?.aborted) {
 			await acp.request("session/close", { sessionId }, AbortSignal.timeout(5_000)).catch(() => {});
 		}
+		await acp.close();
+	}
+}
+
+export async function readAntigravityModels(
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<Model<"google-antigravity">[] | undefined> {
+	return (await readAntigravityCatalog(cwd, signal))?.models;
+}
+
+/** List persisted native Antigravity sessions via ACP `session/list`. */
+export async function listAntigravitySessions(
+	cwd: string,
+	options?: { filterCwd?: string; limit?: number; signal?: AbortSignal },
+): Promise<AcpListedSession[]> {
+	const acp = new AntigravityAcp(cwd, []);
+	try {
+		const { agentCapabilities } = await acp.initialize(options?.signal);
+		if (!agentCapabilities?.sessionCapabilities?.list) {
+			throw new Error("Antigravity CLI does not support ACP session/list. Update agy.");
+		}
+		const raw = await acp.request<unknown>(
+			"session/list",
+			options?.filterCwd ? { cwd: options.filterCwd } : {},
+			options?.signal,
+		);
+		const sessions = parseAcpListedSessions(raw);
+		sessions.sort((left, right) => {
+			const leftTime = left.updatedAt ? Date.parse(left.updatedAt) : 0;
+			const rightTime = right.updatedAt ? Date.parse(right.updatedAt) : 0;
+			return (Number.isFinite(rightTime) ? rightTime : 0) - (Number.isFinite(leftTime) ? leftTime : 0);
+		});
+		const limit = options?.limit ?? DEFAULT_SESSION_LIST_LIMIT;
+		return limit > 0 ? sessions.slice(0, limit) : sessions;
+	} finally {
+		await acp.close();
+	}
+}
+
+/** Validate and optionally replay a native Antigravity session for attachment to Pi. */
+export async function attachAntigravitySession(
+	cwd: string,
+	targetSessionId: string,
+	options?: { targetCwd?: string; signal?: AbortSignal },
+): Promise<AntigravityAttachResult> {
+	const replayed: AntigravityReplayedTurn[] = [];
+	let totalChars = 0;
+	let usage: AcpUsageUpdate | undefined;
+	let title: string | undefined;
+	const appendChunk = (role: "user" | "assistant", field: "text" | "thinking", delta: string) => {
+		if (!delta || totalChars >= MAX_ATTACH_REPLAY_CHARS) return;
+		const remaining = MAX_ATTACH_REPLAY_CHARS - totalChars;
+		const clipped = delta.length > remaining ? delta.slice(0, remaining) : delta;
+		totalChars += clipped.length;
+		const last = replayed.at(-1);
+		if (last && last.role === role) {
+			if (field === "thinking") last.thinking = `${last.thinking ?? ""}${clipped}`;
+			else last.text += clipped;
+			return;
+		}
+		if (replayed.length >= MAX_ATTACH_REPLAY_TURNS) return;
+		replayed.push({
+			role,
+			text: field === "text" ? clipped : "",
+			...(field === "thinking" ? { thinking: clipped } : {}),
+		});
+	};
+
+	const acp = new AntigravityAcp(cwd, [], (method, params) => {
+		if (method !== "session/update" || typeof params !== "object" || params === null) return;
+		const { sessionId, update } = params as { sessionId?: unknown; update?: unknown };
+		if (sessionId !== targetSessionId || typeof update !== "object" || update === null) return;
+		const entry = update as {
+			sessionUpdate?: unknown;
+			content?: { type?: unknown; text?: unknown };
+			title?: unknown;
+		};
+		if (entry.sessionUpdate === "usage_update") {
+			const parsedUsage = parseAcpUsageUpdate(entry);
+			if (parsedUsage) usage = parsedUsage;
+		} else if (entry.sessionUpdate === "session_info_update" && typeof entry.title === "string" && entry.title) {
+			title = entry.title;
+		} else if (entry.content?.type === "text" && typeof entry.content.text === "string") {
+			if (entry.sessionUpdate === "user_message_chunk") appendChunk("user", "text", entry.content.text);
+			else if (entry.sessionUpdate === "agent_message_chunk") appendChunk("assistant", "text", entry.content.text);
+			else if (entry.sessionUpdate === "agent_thought_chunk")
+				appendChunk("assistant", "thinking", entry.content.text);
+		}
+	});
+
+	const sessionCwd = options?.targetCwd ?? cwd;
+	const signal = options?.signal;
+	try {
+		const { agentCapabilities } = await acp.initialize(signal);
+		let loaded: AcpSession | undefined;
+		let tier: AcpAntigravityTier | undefined;
+		if (agentCapabilities?.loadSession) {
+			try {
+				const response = await acp.request<Omit<AcpSession, "sessionId">>(
+					"session/load",
+					{ cwd: sessionCwd, mcpServers: [], sessionId: targetSessionId },
+					signal,
+				);
+				loaded = { sessionId: targetSessionId, ...response };
+				tier = parseAcpTier(response._meta);
+			} catch (error) {
+				// agy 1.5.18 can return -32002 on session/load while session/resume succeeds.
+				const shouldFallback =
+					error instanceof McpError && (error.code === -32002 || error.code === -32601) && !signal?.aborted;
+				if (!shouldFallback) throw error;
+				replayed.length = 0;
+				totalChars = 0;
+			}
+		}
+		if (!loaded) {
+			if (!agentCapabilities?.sessionCapabilities?.resume) {
+				throw new Error(`Antigravity session ${targetSessionId} could not be loaded or resumed.`);
+			}
+			const response = await acp.request<Omit<AcpSession, "sessionId">>(
+				"session/resume",
+				{ cwd: sessionCwd, mcpServers: [], sessionId: targetSessionId },
+				signal,
+			);
+			tier = parseAcpTier(response._meta);
+		}
+		return {
+			sessionId: targetSessionId,
+			...(title ? { title } : {}),
+			cwd: sessionCwd,
+			...(tier ? { tier } : {}),
+			...(usage ? { usage } : {}),
+			replayed,
+		};
+	} finally {
 		await acp.close();
 	}
 }
@@ -312,4 +602,13 @@ export async function logoutAntigravity(cwd: string, signal: AbortSignal): Promi
 	} finally {
 		await acp.close();
 	}
+}
+
+const ANTIGRAVITY_SLASH_PATTERN = /^\/agy[-:]([a-zA-Z0-9._-]+)(?:\s+([\s\S]*))?$/;
+
+/** Parse a `/agy-<cmd>` or `/agy:<cmd>` invocation into command name and trailing arguments. */
+export function parseAntigravitySlashCommand(text: string): { command: string; args: string } | undefined {
+	const match = ANTIGRAVITY_SLASH_PATTERN.exec(text.trim());
+	if (!match) return undefined;
+	return { command: match[1], args: (match[2] ?? "").trim() };
 }

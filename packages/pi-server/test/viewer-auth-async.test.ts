@@ -23,8 +23,11 @@ describe("asynchronous viewer authentication", () => {
 	beforeEach(() => {
 		directory = mkdtempSync(join(tmpdir(), "pi-auth-async-"));
 	});
-	afterEach(() => {
-		for (const auth of auths.splice(0)) auth.close();
+	afterEach(async () => {
+		for (const auth of auths.splice(0)) {
+			auth.close();
+			await auth.flush();
+		}
 		vi.restoreAllMocks();
 		for (const message of requests.splice(0)) message.destroy();
 		rmSync(directory, { recursive: true, force: true });
@@ -33,7 +36,7 @@ describe("asynchronous viewer authentication", () => {
 	it("preserves all concurrent failures, lockout, external unlock and cookie invalidation", async () => {
 		const auth = new ViewerAuth(directory, "fixture");
 		auths.push(auth);
-		const cookie = auth.createCookie(request()).split(";")[0];
+		const cookie = (await auth.createCookie(request())).split(";")[0];
 		const failures = await Promise.all(Array.from({ length: 10 }, () => auth.authenticate(request("wrong"))));
 		expect(failures.filter((status) => status === 401)).toHaveLength(9);
 		expect(failures.filter((status) => status === 423)).toHaveLength(1);
@@ -42,7 +45,7 @@ describe("asynchronous viewer authentication", () => {
 		expect(auth.hasCookie(request(undefined, cookie))).toBe(false);
 		await unlockViewer(directory);
 		expect(await auth.authenticate(request("fixture"))).toBe(200);
-		const nextCookie = auth.createCookie(request()).split(";")[0];
+		const nextCookie = (await auth.createCookie(request())).split(";")[0];
 		expect(auth.hasCookie(request(undefined, nextCookie))).toBe(true);
 		await unlockViewer(directory);
 		expect(await auth.authenticate(request("fixture"))).toBe(200);

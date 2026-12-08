@@ -85,7 +85,7 @@ function Login({ onLogin, locked }: { onLogin: () => void; locked: boolean }) {
 				</form>
 				<p className="login-note">
 					<Icon name="lock" size={13} />
-					对话查看器 · Token 仅用于本次验证
+					对话查看器 · 当前浏览器 7 天内免重复输入 Token
 				</p>
 				<p className="login-lock-note">连续 10 次失败后锁定，需在服务器解锁。</p>
 				<p className="server-version login-version">v{version}</p>

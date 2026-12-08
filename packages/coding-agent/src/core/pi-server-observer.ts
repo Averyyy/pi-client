@@ -223,6 +223,13 @@ export class PiServerObserver {
 				break;
 			case "session_info_changed":
 				break;
+			case "antigravity_subagent_changed":
+				if (!this.subagents.setAntigravitySubagents(event.subagents)) return;
+				if (!this.watching && this.session.isWorking) {
+					this.dirty = true;
+					return;
+				}
+				break;
 			case "tool_execution_start":
 				this.tools.set(event.toolCallId, {
 					id: event.toolCallId,

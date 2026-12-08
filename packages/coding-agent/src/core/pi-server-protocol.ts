@@ -1,7 +1,18 @@
 import { createHash, type Hash } from "node:crypto";
 import type { SessionTreeEntry } from "@earendil-works/pi-agent-core";
 import type { AnyModel, Message, ProviderResponse, Tool } from "@earendil-works/pi-ai";
-import type { AntigravityCallback } from "../antigravity.ts";
+import type { AntigravityCallback, AntigravityInstructions, AntigravityMcpToolDefinition } from "../antigravity.ts";
+
+/** Static per-session Antigravity settings cached on PiServer by SHA-256 hash to save upload KB. */
+export interface AntigravityStaticConfig {
+	cwd?: string;
+	tools?: string[];
+	toolDefinitions?: AntigravityMcpToolDefinition[];
+	instructions?: AntigravityInstructions;
+	promptExtension?: string;
+	additionalDirectories?: string[];
+	autoApproveTools?: string[];
+}
 
 export type PiServerProviderCallbackRequest =
 	| { callbackId: string; kind: "payload"; model: AnyModel; payload: unknown }
@@ -146,4 +157,11 @@ export function hashPiServerContextJson(json: string): string {
 /** Hash of the context prefix that ends with `messageHash`. */
 export function appendPiServerContextHash(prefixHash: string, messageHash: string): string {
 	return createHash("sha256").update(`${prefixHash}:${messageHash}`).digest("hex");
+}
+
+/** Canonical SHA-256 hash of static per-session Antigravity config. */
+export function hashAntigravityStaticConfig(config: AntigravityStaticConfig): string {
+	const hash = createHash("sha256");
+	writeCanonicalJson(hash, config);
+	return hash.digest("hex");
 }

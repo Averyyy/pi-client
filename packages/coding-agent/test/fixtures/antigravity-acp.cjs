@@ -13,7 +13,7 @@ appendFileSync(join(dir, "argv.jsonl"), `${JSON.stringify(extraArgs)}\n`);
 startAcp();
 
 function startAcp() {
-	const sessionId = "mock-agy-session";
+	let sessionId = process.env.PI_ACP_FIXTURE_SESSION_ID ?? "mock-agy-session";
 	const models = [
 		{ value: "gemini-test", name: "Gemini Test" },
 		{ options: [{ value: "orchestrator-test", name: "Orchestrator (Argon)" }] },
@@ -28,6 +28,7 @@ function startAcp() {
 	let effort = "medium";
 	let mode = "default";
 	let mcp;
+	let mcpSubscribeAbort;
 	let cancelId;
 	let permission;
 	let elicitation;
@@ -40,6 +41,34 @@ function startAcp() {
 	const clientRequests = new Map();
 	const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
 	const trace = (message) => appendFileSync(join(dir, "trace.jsonl"), `${JSON.stringify(message)}\n`);
+	const sessionsPath = join(dir, "sessions.json");
+	const readSessions = () => {
+		if (!existsSync(sessionsPath)) return [];
+		try {
+			return JSON.parse(readFileSync(sessionsPath, "utf8"));
+		} catch {
+			return [];
+		}
+	};
+	const recordSession = (id, cwd) => {
+		const list = readSessions().filter((entry) => entry.sessionId !== id);
+		list.unshift({
+			sessionId: id,
+			cwd,
+			title: process.env.PI_ACP_FIXTURE_SESSION_TITLE ?? `Session ${id}`,
+			updatedAt: new Date().toISOString(),
+		});
+		writeFileSync(sessionsPath, JSON.stringify(list));
+	};
+	const nextSessionId = () => {
+		if (process.env.PI_ACP_FIXTURE_UNIQUE_SESSIONS !== "true") {
+			return process.env.PI_ACP_FIXTURE_SESSION_ID ?? "mock-agy-session";
+		}
+		const counterPath = join(dir, "session-counter.txt");
+		const next = existsSync(counterPath) ? Number(readFileSync(counterPath, "utf8")) + 1 : 1;
+		writeFileSync(counterPath, String(next));
+		return `mock-agy-session-${next}`;
+	};
 	const clientRequest = (method, params) =>
 		new Promise((resolve) => {
 			const id = `client-${++nextClientRequest}`;
@@ -48,7 +77,65 @@ function startAcp() {
 		});
 	const update = (sessionUpdate, text) =>
 		send({ method: "session/update", params: { sessionId, update: { sessionUpdate, content: { type: "text", text } } } });
-	const updateNative = (update) => send({ method: "session/update", params: { sessionId, update } });
+	const updateNative = (updatePayload, targetSessionId = sessionId) =>
+		send({ method: "session/update", params: { sessionId: targetSessionId, update: updatePayload } });
+	const emitInitUpdates = () => {
+		updateNative({
+			sessionUpdate: "available_commands_update",
+			availableCommands: [
+				{ name: "goal", description: "Run goal", input: { hint: "<objective>" } },
+				{ name: "compact", description: "Compact Antigravity conversation" },
+				{ name: "plan", description: "Plan mode workflow" },
+				{ name: "swarm", description: "Swarm orchestration" },
+			],
+		});
+		updateNative({ sessionUpdate: "usage_update", used: 0, size: 1048576 });
+	};
+	const stopMcpSubscription = () => {
+		mcpSubscribeAbort?.abort();
+		mcpSubscribeAbort = undefined;
+	};
+	const startMcpSubscription = async () => {
+		if (!mcp || process.env.PI_ACP_FIXTURE_MCP_SUBSCRIBE !== "true" || mcpSubscribeAbort) return;
+		const controller = new AbortController();
+		mcpSubscribeAbort = controller;
+		const response = await fetch(mcp.url, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: "sub-tools",
+				method: "subscriptions/listen",
+				params: { notifications: { toolsListChanged: true } },
+			}),
+			signal: controller.signal,
+		});
+		if (!response.ok || !response.body) return;
+		const reader = response.body.getReader();
+		const decoder = new TextDecoder();
+		let buffer = "";
+		void (async () => {
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) break;
+					buffer += decoder.decode(value, { stream: true });
+					const linesChunk = buffer.split(/\r?\n/);
+					buffer = linesChunk.pop() ?? "";
+					for (const lineChunk of linesChunk) {
+						if (!lineChunk.startsWith("data: ")) continue;
+						try {
+							const payload = JSON.parse(lineChunk.slice(6));
+							if (payload.method === "notifications/tools/list_changed") {
+								await callMcp("tools/list");
+							}
+						} catch {}
+					}
+				}
+			} catch {}
+		})();
+	};
+	lines.on("close", stopMcpSubscription);
 	const configs = () => [
 		{ id: "model", type: "select", currentValue: model, options: models },
 		{ id: "mode", category: "mode", type: "select", currentValue: mode,
@@ -82,15 +169,22 @@ function startAcp() {
 				clientCapabilities = params.clientCapabilities;
 				supportsForm = clientCapabilities.elicitation?.form;
 				const mcpHttp = process.env.PI_ACP_FIXTURE_MCP_HTTP;
+				const allowResume = process.env.PI_ACP_FIXTURE_RESUME === "true";
+				const allowEmbeddedContext = process.env.PI_ACP_FIXTURE_EMBEDDED_CONTEXT === "true";
 				reply({
 					protocolVersion: 1, agentInfo: { name: "antigravity-acp", version: "1.5.18" },
 					agentCapabilities: {
 						auth: { logout: {} },
 						loadSession: true,
 						...(mcpHttp !== undefined ? { mcpCapabilities: { http: mcpHttp === "true" } } : {}),
-						promptCapabilities: { image: true },
-						sessionCapabilities: { close: {} },
-						_meta: { antigravity: { systemPrompt: { append: true } } },
+						promptCapabilities: { image: true, ...(allowEmbeddedContext ? { embeddedContext: true } : {}) },
+						sessionCapabilities: {
+							close: {},
+							list: {},
+							additionalDirectories: {},
+							...(allowResume ? { resume: {} } : {}),
+						},
+						_meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
 					},
 				});
 				break;
@@ -99,6 +193,7 @@ function startAcp() {
 					send({ id, error: { code: -32000, message: "Authentication required" } });
 					break;
 				}
+				sessionId = nextSessionId();
 				[mcp] = params.mcpServers;
 				assert.ok(
 					extraArgs.length === 0 ||
@@ -107,26 +202,67 @@ function startAcp() {
 				sessionCwd = params.cwd;
 				appendedSystemPrompt = params._meta?.antigravity?.systemPrompt?.append;
 				writeFileSync(join(dir, `session-${sessionId}`), "");
-				reply({ sessionId, configOptions: configs(), models: { availableModels, currentModelId: "gemini-test-medium" } });
+				recordSession(sessionId, sessionCwd);
+				emitInitUpdates();
+				await startMcpSubscription();
+				reply({
+					sessionId,
+					configOptions: configs(),
+					models: { availableModels, currentModelId: "gemini-test-medium" },
+					_meta: { antigravity: { tier: { id: "g1-pro-tier", name: "Google AI Pro" } } },
+				});
 				break;
 			case "session/close":
 				assert.equal(params.sessionId, sessionId);
+				stopMcpSubscription();
 				reply({});
 				break;
+			case "session/list": {
+				const all = readSessions();
+				const filtered = params?.cwd ? all.filter((entry) => entry.cwd === params.cwd) : all;
+				reply({ sessions: filtered.slice(0, params?.limit ?? 50) });
+				break;
+			}
 			case "session/load":
-				if (params.sessionId !== sessionId || !existsSync(join(dir, `session-${sessionId}`))) {
+				if (
+					process.env.PI_ACP_FIXTURE_LOAD_NOT_FOUND === "true" ||
+					!existsSync(join(dir, `session-${params.sessionId}`))
+				) {
 					send({ id, error: { code: -32002, message: "Session not found" } });
 					break;
 				}
+				sessionId = params.sessionId;
 				[mcp] = params.mcpServers;
 				assert.ok(
 					extraArgs.length === 0 ||
 					(extraArgs.length === 1 && extraArgs[0] === "--dangerously-skip-permissions"),
 				);
 				sessionCwd = params.cwd;
+				emitInitUpdates();
+				await startMcpSubscription();
 				send({ method: "session/update", params: { sessionId, update: {
 					sessionUpdate: "user_message_chunk", content: { type: "text", text: "replayed" } } } });
-				reply({ configOptions: configs(), modes: null });
+				reply({
+					configOptions: configs(),
+					modes: null,
+					_meta: { antigravity: { tier: { id: "g1-pro-tier", name: "Google AI Pro" } } },
+				});
+				break;
+			case "session/resume":
+				if (!existsSync(join(dir, `session-${params.sessionId}`))) {
+					send({ id, error: { code: -32002, message: "Session not found" } });
+					break;
+				}
+				sessionId = params.sessionId;
+				[mcp] = params.mcpServers;
+				sessionCwd = params.cwd;
+				emitInitUpdates();
+				await startMcpSubscription();
+				reply({
+					configOptions: configs(),
+					modes: null,
+					_meta: { antigravity: { tier: { id: "g1-pro-tier", name: "Google AI Pro" } } },
+				});
 				break;
 			case "session/set_config_option":
 				assert.equal(params.sessionId, sessionId);
@@ -348,6 +484,91 @@ function startAcp() {
 						sessionId, toolCall: { title: "Run native tool" }, options: [{ optionId: "allow", name: "Allow once" }],
 					} });
 					update("agent_message_chunk", (await outcome).outcome);
+				} else if (text === "subagents") {
+					assert.ok(clientCapabilities.subagents);
+					updateNative({
+						sessionUpdate: "tool_call",
+						toolCallId: "spawn-1",
+						title: "Explore repo",
+						kind: "other",
+						status: "in_progress",
+						content: [{ type: "session", sessionId: "child-1" }],
+					});
+					updateNative({
+						sessionUpdate: "subagent_update",
+						subagentSessionId: "child-1",
+						title: "Explore repo",
+						status: "running",
+					});
+					updateNative({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking files" } }, "child-1");
+					updateNative({
+						sessionUpdate: "tool_call",
+						toolCallId: "child-tool-1",
+						title: "Read main.ts",
+						kind: "read",
+						status: "in_progress",
+					}, "child-1");
+					updateNative({
+						sessionUpdate: "tool_call_update",
+						toolCallId: "child-tool-1",
+						status: "completed",
+						rawOutput: "ok",
+					}, "child-1");
+					const childPerm = new Promise((resolve) => { permission = resolve; });
+					send({
+						id: "permission",
+						method: "session/request_permission",
+						params: {
+							sessionId: "child-1",
+							toolCall: { toolCallId: "child-perm-1", title: "Inspect config" },
+							options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+						},
+					});
+					const outcome = await childPerm;
+					updateNative({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Subagent perm: ${outcome.outcome}` } }, "child-1");
+					updateNative({
+						sessionUpdate: "subagent_update",
+						subagentSessionId: "child-1",
+						status: "completed",
+						finalText: `Subagent perm: ${outcome.outcome}`,
+					});
+					updateNative({ sessionUpdate: "tool_call_update", toolCallId: "spawn-1", status: "completed" });
+					updateNative({ sessionUpdate: "usage_update", used: 4096, size: 1048576 });
+					update("agent_message_chunk", `subagents-done:${outcome.outcome}`);
+				} else if (text === "usage-turn") {
+					updateNative({ sessionUpdate: "usage_update", used: 52428, size: 1048576 });
+					update("agent_message_chunk", "usage-updated");
+				} else if (text === "deferred-call") {
+					await callMcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agy", version: "1.5.18" } });
+					await callMcp("tools/list");
+					const tool = await callMcp("tools/call", { name: "deferred_tool", arguments: { key: "alpha" } });
+					update("agent_message_chunk", tool.content[0].text);
+				} else if (text === "auto-approve-check") {
+					const readOutcome = new Promise((resolve) => { permission = resolve; });
+					send({
+						id: "permission",
+						method: "session/request_permission",
+						params: {
+							sessionId,
+							toolCall: { toolCallId: "mcp-read-1", name: "mcp_avery-ui_read", kind: "other", title: "Run mcp_avery-ui_read" },
+							options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+						},
+					});
+					const readDecision = await readOutcome;
+					const bashOutcome = new Promise((resolve) => { permission = resolve; });
+					send({
+						id: "permission",
+						method: "session/request_permission",
+						params: {
+							sessionId,
+							toolCall: { toolCallId: "mcp-bash-1", name: "mcp_avery-ui_bash", kind: "other", title: "Run mcp_avery-ui_bash" },
+							options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+						},
+					});
+					const bashDecision = await bashOutcome;
+					update("agent_message_chunk", JSON.stringify({ read: readDecision, bash: bashDecision }));
+				} else if (text?.startsWith("/goal ")) {
+					update("agent_message_chunk", `agy-cmd:${text}`);
 				} else if (text === "server-gate") {
 					const hostOutcome = new Promise((resolve) => { permission = resolve; });
 					send({ id: "permission", method: "session/request_permission", params: {

@@ -74,9 +74,15 @@ import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import {
+	type AcpAntigravityTier,
+	type AcpAvailableCommand,
+	type AcpListedSession,
+	type AcpUsageUpdate,
 	ANTIGRAVITY_COMPACTION_CUSTOM_TYPE,
 	ANTIGRAVITY_PROVIDER,
+	type AntigravityAttachResult,
 	type AntigravityCompactionRecord,
+	parseAntigravitySlashCommand,
 } from "./antigravity-acp.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
 import {
@@ -85,6 +91,12 @@ import {
 	type AntigravityCompactResult,
 	latestAntigravityReplyDigest,
 } from "./antigravity-runtime.ts";
+import {
+	type AntigravitySubagentEvent,
+	type AntigravitySubagentSnapshot,
+	applyAntigravitySubagentEvent,
+} from "./antigravity-subagents.ts";
+import type { AntigravityToolCallContext } from "./antigravity-tools.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
@@ -320,7 +332,10 @@ export type AgentSessionEvent =
 			model?: string;
 	  }
 	| { type: "summarization_retry_finished" }
-	| { type: "bash_execution_update"; id?: string; delta: string };
+	| { type: "bash_execution_update"; id?: string; delta: string }
+	| { type: "antigravity_commands_changed"; commands: readonly AcpAvailableCommand[] }
+	| { type: "antigravity_usage_changed"; usage: AcpUsageUpdate | undefined }
+	| { type: "antigravity_subagent_changed"; subagents: readonly AntigravitySubagentSnapshot[] };
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -397,6 +412,17 @@ export interface AgentSessionConfig {
 	) => Promise<AntigravityCompactResult>;
 	/** Inject a mid-turn steering prompt into the active Antigravity conversation. */
 	steerAntigravity?: (prompt: readonly (TextContent | ImageContent)[]) => Promise<{ steered: boolean }>;
+	/** List persisted native Antigravity sessions. */
+	listAntigravitySessions?: (options?: {
+		filterCwd?: string;
+		limit?: number;
+		signal?: AbortSignal;
+	}) => Promise<AcpListedSession[]>;
+	/** Attach an existing native Antigravity session to resume on the next turn. */
+	attachAntigravitySession?: (
+		targetSessionId: string,
+		options?: { targetCwd?: string; signal?: AbortSignal },
+	) => Promise<AntigravityAttachResult>;
 }
 
 export interface ExtensionBindings {
@@ -733,6 +759,11 @@ export class AgentSession {
 	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
 	private _compactAntigravity?: AgentSessionConfig["compactAntigravity"];
 	private _steerAntigravity?: AgentSessionConfig["steerAntigravity"];
+	private _listAntigravitySessions?: AgentSessionConfig["listAntigravitySessions"];
+	private _attachAntigravitySession?: AgentSessionConfig["attachAntigravitySession"];
+	private _antigravityCommands: readonly AcpAvailableCommand[] | undefined;
+	private _antigravityUsage: AcpUsageUpdate | undefined;
+	private readonly _antigravitySubagents = new Map<string, AntigravitySubagentSnapshot>();
 	/** The agent's current stream function, for Pi's own one-off requests. */
 	private readonly _streamOneOff: StreamFn = (model, context, options) => {
 		const marked: SessionStreamOptions = { ...options, [oneOffRequest]: true };
@@ -787,6 +818,8 @@ export class AgentSession {
 		this._autoSessionNameEnabled = config.autoSessionName ?? true;
 		this._compactAntigravity = config.compactAntigravity;
 		this._steerAntigravity = config.steerAntigravity;
+		this._listAntigravitySessions = config.listAntigravitySessions;
+		this._attachAntigravitySession = config.attachAntigravitySession;
 
 		if (isPiServerMode()) {
 			this._detachPiServerTerminalAssistantFailure();
@@ -1092,6 +1125,7 @@ export class AgentSession {
 		toolCall: AgentToolCall,
 		assistantMessage: AssistantMessage,
 		signal: AbortSignal,
+		callContext?: AntigravityToolCallContext,
 	): Promise<AgentToolCallOutcome> {
 		const ids = { toolCallId: toolCall.id, toolName: toolCall.name };
 		const call = { ...ids, args: toolCall.arguments };
@@ -1102,16 +1136,29 @@ export class AgentSession {
 		const started = performance.now();
 		await emit({ type: "tool_execution_start", ...call });
 		this._antigravityToolAssistants.set(toolCall.id, assistantMessage);
+		let progressStep = 0;
 		let outcome: AgentToolCallOutcome;
 		try {
+			const callableTools = [...this._getCallableTools()];
+			const seenNames = new Set(callableTools.map((tool) => tool.name));
+			for (const tool of this.agent.state.tools) {
+				if (!seenNames.has(tool.name)) callableTools.push(tool);
+			}
 			outcome = await runToolCall(toolCall, {
-				tools: this.agent.state.tools,
+				tools: callableTools,
 				assistantMessage,
-				context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
+				context: { messages: this.agent.state.messages, tools: callableTools },
 				beforeToolCall: this.agent.beforeToolCall,
 				afterToolCall: this.agent.afterToolCall,
 				signal,
-				onUpdate: (partialResult) => emit({ type: "tool_execution_update", ...call, partialResult }),
+				onUpdate: async (partialResult) => {
+					if (callContext?.onProgress) {
+						progressStep++;
+						const message = contentText(partialResult.content).trim() || undefined;
+						callContext.onProgress(progressStep, undefined, message);
+					}
+					await emit({ type: "tool_execution_update", ...call, partialResult });
+				},
 			});
 		} finally {
 			this._antigravityToolAssistants.delete(toolCall.id);
@@ -1125,6 +1172,130 @@ export class AgentSession {
 			durationMs,
 		});
 		return { ...outcome, durationMs };
+	}
+
+	/** Current slash commands advertised by Antigravity (live session updates override discovery cache). */
+	getAntigravityCommands(): readonly AcpAvailableCommand[] {
+		return this._antigravityCommands ?? this._modelRuntime.getAntigravityCommands() ?? [];
+	}
+
+	/** Latest context token usage reported by Antigravity `usage_update`. */
+	getAntigravityUsage(): AcpUsageUpdate | undefined {
+		return this._antigravityUsage;
+	}
+
+	/** Subscription tier reported during Antigravity discovery, if any. */
+	getAntigravityTier(): AcpAntigravityTier | undefined {
+		return this._modelRuntime.getAntigravityTier();
+	}
+
+	/** Active and completed Antigravity subagent snapshots for the current session. */
+	getAntigravitySubagents(): readonly AntigravitySubagentSnapshot[] {
+		return [...this._antigravitySubagents.values()];
+	}
+
+	/** Record updated ACP slash commands from Antigravity. */
+	updateAntigravityCommands(commands: readonly AcpAvailableCommand[]): void {
+		if (
+			this._antigravityCommands &&
+			this._antigravityCommands.length === commands.length &&
+			this._antigravityCommands.every(
+				(cmd, index) =>
+					cmd.name === commands[index].name &&
+					cmd.description === commands[index].description &&
+					cmd.input?.hint === commands[index].input?.hint,
+			)
+		) {
+			return;
+		}
+		this._antigravityCommands = [...commands];
+		this._emit({ type: "antigravity_commands_changed", commands: this._antigravityCommands });
+	}
+
+	/** Record live ACP context usage from Antigravity. */
+	updateAntigravityUsage(usage: AcpUsageUpdate | undefined): void {
+		if (this._antigravityUsage?.used === usage?.used && this._antigravityUsage?.size === usage?.size) return;
+		this._antigravityUsage = usage;
+		this._emit({ type: "antigravity_usage_changed", usage });
+	}
+
+	/** Apply one incremental Antigravity subagent event and notify UI/observers. */
+	showAntigravitySubagent(event: AntigravitySubagentEvent): void {
+		applyAntigravitySubagentEvent(this._antigravitySubagents, event);
+		this._emit({ type: "antigravity_subagent_changed", subagents: this.getAntigravitySubagents() });
+	}
+
+	/** List persisted native Antigravity sessions via the session host. */
+	async listAntigravitySessions(options?: {
+		filterCwd?: string;
+		limit?: number;
+		signal?: AbortSignal;
+	}): Promise<AcpListedSession[]> {
+		if (!this._listAntigravitySessions) {
+			throw new Error("Antigravity session listing is unavailable in this session");
+		}
+		return this._listAntigravitySessions(options);
+	}
+
+	/** Attach an existing native Antigravity session so the next turn resumes it. */
+	async attachAntigravitySession(
+		targetSessionId: string,
+		options?: { targetCwd?: string; signal?: AbortSignal },
+	): Promise<AntigravityAttachResult> {
+		if (!this._attachAntigravitySession) {
+			throw new Error("Antigravity session attach is unavailable in this session");
+		}
+		const result = await this._attachAntigravitySession(targetSessionId, options);
+		if (this._antigravitySubagents.size > 0) {
+			this._antigravitySubagents.clear();
+			this._emit({ type: "antigravity_subagent_changed", subagents: [] });
+		}
+		if (result.usage) this.updateAntigravityUsage(result.usage);
+		return result;
+	}
+
+	/** Summarize overflow handoff turns using Pi's configured non-Antigravity `compaction.model`. */
+	async summarizeAntigravityHandoff(messages: readonly Message[], signal?: AbortSignal): Promise<string | undefined> {
+		const selection = this.settingsManager.getCompactionModel();
+		if (selection === "none") return undefined;
+		const summaryModel = this._modelRuntime
+			.getAvailableSnapshot()
+			.find((candidate) => `${candidate.provider}/${candidate.id}` === selection);
+		if (!summaryModel || summaryModel.provider === ANTIGRAVITY_PROVIDER || isVirtualModel(summaryModel)) {
+			return undefined;
+		}
+		const transcript = messages
+			.map((message) => {
+				if (message.role === "user") return `User: ${contentText(message.content)}`;
+				if (message.role === "assistant") {
+					const text = message.content
+						.filter((block): block is TextContent => block.type === "text")
+						.map((block) => block.text)
+						.join("\n");
+					return text ? `Assistant: ${text}` : "";
+				}
+				if (message.role === "toolResult") {
+					return `Tool (${message.toolName}): ${contentText(message.content).slice(0, 600)}`;
+				}
+				return "";
+			})
+			.filter(Boolean)
+			.join("\n\n");
+		if (!transcript) return undefined;
+		const ctx = normalizeContext({
+			systemPrompt:
+				"Summarize this earlier conversation concisely for handoff to another coding agent. Preserve exact file paths, edits, errors, decisions, and open goals.",
+			messages: [{ role: "user", content: [{ type: "text", text: transcript }], timestamp: Date.now() }],
+		});
+		const stream = await this._streamOneOff(summaryModel, ctx, { signal, maxTokens: 1500 });
+		const reply = await stream.result();
+		if (reply.stopReason === "error" || reply.stopReason === "aborted") return undefined;
+		const summary = reply.content
+			.filter((block): block is TextContent => block.type === "text")
+			.map((block) => block.text)
+			.join("\n")
+			.trim();
+		return summary || undefined;
 	}
 
 	/**
@@ -2914,12 +3085,29 @@ export class AgentSession {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
 		}
-		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
-		const preflightResult = options?.preflightResult;
+		let promptText = text;
+		let promptOptions = options;
+		if ((options?.expandPromptTemplates ?? true) && text.startsWith("/")) {
+			const agySlash = parseAntigravitySlashCommand(text);
+			if (
+				agySlash &&
+				agySlash.command !== "compact" &&
+				agySlash.command !== "agents" &&
+				agySlash.command !== "sessions"
+			) {
+				if (this.model?.provider !== ANTIGRAVITY_PROVIDER) {
+					throw new Error("Antigravity slash commands require an Antigravity model.");
+				}
+				promptText = agySlash.args ? `/${agySlash.command} ${agySlash.args}` : `/${agySlash.command}`;
+				promptOptions = { ...options, expandPromptTemplates: false };
+			}
+		}
+		const expandPromptTemplates = promptOptions?.expandPromptTemplates ?? true;
+		const preflightResult = promptOptions?.preflightResult;
 		// Handle extension commands first (execute immediately, even during streaming)
 		// Extension commands manage their own LLM interaction via pi.sendMessage()
-		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this._tryExecuteExtensionCommand(text);
+		if (expandPromptTemplates && promptText.startsWith("/")) {
+			const handled = await this._tryExecuteExtensionCommand(promptText);
 			if (handled) {
 				// Extension command executed, no prompt to send
 				preflightResult?.("handled");
@@ -2941,11 +3129,11 @@ export class AgentSession {
 		this._promptPreflightCount++;
 		let prepared: { text: string; images: ImageContent[] | undefined } | undefined;
 		try {
-			prepared = await this._preparePrompt(text, options);
+			prepared = await this._preparePrompt(promptText, promptOptions);
 			if (!prepared) return;
 			// A prompt sent while a run streams is queued into it, without requiring a model and auth.
 			if (this.isStreaming || this._isAborting) {
-				await this._queuePrompt(prepared.text, prepared.images, options);
+				await this._queuePrompt(prepared.text, prepared.images, promptOptions);
 				return;
 			}
 			await this._validateModelAndAuth();
@@ -2957,7 +3145,7 @@ export class AgentSession {
 		// agent.prompt() after before_agent_start ran and nextTurn messages were consumed. No await
 		// separates this check from _startRun marking the run active, so only one prompt can start.
 		if (this.isStreaming || this._isAborting) {
-			await this._queuePrompt(prepared.text, prepared.images, options);
+			await this._queuePrompt(prepared.text, prepared.images, promptOptions);
 			return;
 		}
 		await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
@@ -3912,6 +4100,75 @@ export class AgentSession {
 		return this.sessionManager.getEntry(entryId);
 	}
 
+	/** Compact ONLY the active or resumable Antigravity conversation without touching Pi's transcript or compaction.model. */
+	async compactAntigravityOnly(customInstructions?: string): Promise<void> {
+		await this.abort();
+		this._compactionAbortController = new AbortController();
+		let resolveCompactionCompletion: (() => void) | undefined;
+		const compactionCompletion = new Promise<void>((resolve) => {
+			resolveCompactionCompletion = resolve;
+		});
+		this._compactionCompletionPromise = compactionCompletion;
+		this._emitWorkingStateChanged();
+
+		try {
+			const model = this.model;
+			if (!model) {
+				throw new Error(formatNoModelSelectedMessage());
+			}
+			if (model.provider !== ANTIGRAVITY_PROVIDER) {
+				throw new Error("Antigravity-only compaction requires an Antigravity model.");
+			}
+			this._emit({ type: "compaction_start", reason: "manual" });
+			const reply = latestAntigravityReplyDigest(convertToLlm(this.agent.state.messages));
+			let agyCompacted = false;
+			if (reply && this._compactAntigravity) {
+				const agyResult = await this._compactAntigravity(model, reply, {
+					customInstructions,
+					reasoning: toProviderReasoning(this.thinkingLevel),
+					signal: this._compactionAbortController.signal,
+				});
+				agyCompacted = agyResult.compacted;
+				if (agyResult.usage) this.updateAntigravityUsage(agyResult.usage);
+				if (this._compactionAbortController.signal.aborted) {
+					throw new Error("Compaction cancelled");
+				}
+			}
+			if (!agyCompacted) {
+				throw new Error(
+					"No active or resumable Antigravity conversation to compact. Send a message with Antigravity first.",
+				);
+			}
+			this._recordAntigravityCompaction("manual");
+			this._clearManualCompactionState();
+			this._emit({
+				type: "compaction_end",
+				reason: "manual",
+				result: undefined,
+				aborted: false,
+				willRetry: false,
+			});
+		} catch (error) {
+			const aborted = this._compactionAbortController?.signal.aborted === true;
+			this._clearManualCompactionState();
+			this._emit({
+				type: "compaction_end",
+				reason: "manual",
+				result: undefined,
+				aborted,
+				willRetry: false,
+				errorMessage: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		} finally {
+			resolveCompactionCompletion?.();
+			if (this._compactionCompletionPromise === compactionCompletion) {
+				this._compactionCompletionPromise = undefined;
+			}
+			this._emitWorkingStateChanged();
+		}
+	}
+
 	/**
 	 * Manually compact the session context.
 	 * Aborts current agent operation first.
@@ -3950,6 +4207,7 @@ export class AgentSession {
 						signal: this._compactionAbortController.signal,
 					});
 					agyCompacted = agyResult.compacted;
+					if (agyResult.usage) this.updateAntigravityUsage(agyResult.usage);
 					if (this._compactionAbortController.signal.aborted) {
 						throw new Error("Compaction cancelled");
 					}
@@ -5681,6 +5939,11 @@ export class AgentSession {
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
 			this._restoreToolsFromTranscript();
+			if (this._antigravitySubagents.size > 0) {
+				this._antigravitySubagents.clear();
+				this._emit({ type: "antigravity_subagent_changed", subagents: [] });
+			}
+			this.updateAntigravityUsage(undefined);
 			this._emit({ type: "session_tree_changed" });
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.
@@ -5792,6 +6055,14 @@ export class AgentSession {
 	getContextUsage(): ContextUsage | undefined {
 		const model = this._limitsModel();
 		if (!model) return undefined;
+
+		if (model.provider === ANTIGRAVITY_PROVIDER && this._antigravityUsage && this._antigravityUsage.size > 0) {
+			return {
+				tokens: this._antigravityUsage.used,
+				contextWindow: this._antigravityUsage.size,
+				percent: (this._antigravityUsage.used / this._antigravityUsage.size) * 100,
+			};
+		}
 
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;

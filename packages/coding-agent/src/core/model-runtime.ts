@@ -74,10 +74,12 @@ import {
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import {
+	type AcpAntigravityTier,
+	type AcpAvailableCommand,
 	ANTIGRAVITY_PROVIDER,
 	getAntigravityOsUser,
 	logoutAntigravity,
-	readAntigravityModels,
+	readAntigravityCatalog,
 } from "./antigravity-acp.ts";
 import { AntigravityRuntime } from "./antigravity-runtime.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
@@ -219,6 +221,8 @@ export class ModelRuntime implements Models {
 	private readonly piServerMode = process.env.PI_SERVER_MODE === "true";
 	private readonly serverAccounts = new Map<PiServerAccountProviderId, PiServerAccount>();
 	private antigravityModels: readonly Model<Api>[] | undefined;
+	private antigravityTier: AcpAntigravityTier | undefined;
+	private antigravityCommands: readonly AcpAvailableCommand[] | undefined;
 	private antigravityRefreshSeq = 0;
 	private antigravityError: string | undefined;
 	private antigravityUser: string | undefined;
@@ -244,6 +248,16 @@ export class ModelRuntime implements Models {
 
 	private get antigravityAuthSource(): string {
 		return this.piServerMode ? "PiServer Antigravity CLI" : "local Antigravity CLI";
+	}
+
+	/** Subscription tier metadata returned by Antigravity discovery, if any. */
+	getAntigravityTier(): AcpAntigravityTier | undefined {
+		return this.antigravityTier;
+	}
+
+	/** Slash commands advertised during Antigravity catalog discovery, if any. */
+	getAntigravityCommands(): readonly AcpAvailableCommand[] | undefined {
+		return this.antigravityCommands;
 	}
 
 	private constructor(
@@ -1263,6 +1277,8 @@ export class ModelRuntime implements Models {
 				else await logoutAntigravity(process.cwd(), signal);
 				++this.antigravityRefreshSeq;
 				this.antigravityModels = undefined;
+				this.antigravityTier = undefined;
+				this.antigravityCommands = undefined;
 				this.antigravityError = undefined;
 				this.updateModelSnapshot();
 				await this.refreshProviderAvailability(providerId, signal);
@@ -1313,9 +1329,11 @@ export class ModelRuntime implements Models {
 			try {
 				const timeout = AbortSignal.timeout(15_000);
 				const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-				const models = await readAntigravityModels(process.cwd(), signal);
+				const catalog = await readAntigravityCatalog(process.cwd(), signal);
 				if (antigravitySeq === this.antigravityRefreshSeq) {
-					this.antigravityModels = models;
+					this.antigravityModels = catalog?.models;
+					this.antigravityTier = catalog?.tier;
+					this.antigravityCommands = catalog?.commands;
 					this.antigravityError = undefined;
 				}
 			} catch (error) {
@@ -1356,6 +1374,8 @@ export class ModelRuntime implements Models {
 				}
 				if (serverAntigravity && antigravitySeq === this.antigravityRefreshSeq) {
 					this.antigravityModels = snapshot.antigravity?.models ?? undefined;
+					this.antigravityTier = snapshot.antigravity?.tier;
+					this.antigravityCommands = snapshot.antigravity?.commands;
 					this.antigravityError = snapshot.antigravity?.error;
 					this.antigravityUser = snapshot.antigravity?.user;
 					this.antigravityLoaded = true;

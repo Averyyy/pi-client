@@ -43,14 +43,23 @@ import {
 	ToolCallArgumentsStream,
 	type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import type { AntigravityCallback } from "../antigravity.ts";
+import type {
+	AcpAvailableCommand,
+	AcpListedSession,
+	AcpUsageUpdate,
+	AntigravityAttachResult,
+	AntigravityCallback,
+	AntigravitySubagentEvent,
+} from "../antigravity.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
 import type { AcpCompactionUpdate, AntigravityClient, AntigravityCompactResult } from "./antigravity-runtime.ts";
 import { notifyPiServerObserverWatching } from "./pi-server-observer.ts";
 import {
+	type AntigravityStaticConfig,
 	appendPiServerContextHash,
 	buildPiServerTreePrefixHashes,
+	hashAntigravityStaticConfig,
 	hashPiServerContextJson,
 	hashPiServerContextMessage,
 	hashPiServerSessionEntries,
@@ -95,6 +104,8 @@ const sessionTreeLeafIds = new Map<string, string | null>();
 const sessionHasTemporaryTree = new Set<string>();
 /** Context prefixes and message hashes PiServer has acknowledged for each session in this process. */
 const contextKnowledge = new Map<string, { prefixes: Set<string>; messages: Set<string> }>();
+/** Hashes of static Antigravity configs already accepted by PiServer per session. */
+const sentAntigravityConfigs = new Map<string, string>();
 /** Sessions whose agy conversation PiServer may still hold. */
 const antigravitySessions = new Set<string>();
 interface ActivePiServerOperation {
@@ -153,6 +164,7 @@ export function resetSessionTracking(sessionId: string): void {
 	sessionTreeLeafIds.delete(sessionId);
 	sessionHasTemporaryTree.delete(sessionId);
 	contextKnowledge.delete(sessionId);
+	sentAntigravityConfigs.delete(sessionId);
 }
 
 registerSessionResourceCleanup((sessionId) => {
@@ -166,6 +178,7 @@ export function resetAllSessionTracking(): void {
 	sessionTreeLeafIds.clear();
 	sessionHasTemporaryTree.clear();
 	contextKnowledge.clear();
+	sentAntigravityConfigs.clear();
 	antigravitySessions.clear();
 	activePiServerOperations.clear();
 }
@@ -1107,6 +1120,42 @@ export async function steerPiServerAntigravity(
 	return readPiServerJson<{ steered: boolean }>(response, "PiServer Antigravity steer failed");
 }
 
+/** List native Antigravity sessions persisted on the PiServer host. */
+export async function listPiServerAntigravitySessions(options?: {
+	filterCwd?: string;
+	limit?: number;
+	signal?: AbortSignal;
+}): Promise<AcpListedSession[]> {
+	const response = await createPiServerRequest(options?.signal).postJson("/api/antigravity/sessions/list", {
+		...(options?.filterCwd ? { filterCwd: options.filterCwd } : {}),
+		...(options?.limit !== undefined ? { limit: options.limit } : {}),
+	});
+	const body = await readPiServerJson<{ sessions: AcpListedSession[] }>(
+		response,
+		"PiServer Antigravity session listing failed",
+	);
+	return body.sessions ?? [];
+}
+
+/** Attach an existing native Antigravity session on PiServer to a Pi session. */
+export async function attachPiServerAntigravitySession(
+	sessionId: string,
+	targetSessionId: string,
+	options?: { targetCwd?: string; signal?: AbortSignal },
+): Promise<AntigravityAttachResult> {
+	const response = await createPiServerRequest(options?.signal).postJson("/api/antigravity/sessions/attach", {
+		sessionId,
+		targetSessionId,
+		...(options?.targetCwd ? { targetCwd: options.targetCwd } : {}),
+	});
+	const result = await readPiServerJson<AntigravityAttachResult>(
+		response,
+		"PiServer Antigravity session attach failed",
+	);
+	antigravitySessions.add(sessionId);
+	return result;
+}
+
 function buildPiServerContextPrefixes(hashes: readonly string[]): string[] {
 	const prefixes = [PI_SERVER_EMPTY_CONTEXT_HASH];
 	for (const hash of hashes) prefixes.push(appendPiServerContextHash(prefixes[prefixes.length - 1], hash));
@@ -1329,6 +1378,21 @@ export async function streamPiServer(
 			const request = createPiServerRequest(options?.signal);
 			const needsStaticContext = !agy && !ephemeral && !isStaticContextCurrent(sessionId, context);
 			let forceStaticContext = false;
+			const agyConfig: AntigravityStaticConfig | undefined = agy
+				? {
+						...(options?.antigravityCwd !== undefined ? { cwd: options.antigravityCwd } : {}),
+						...(agy.toolNames ? { tools: [...agy.toolNames] } : {}),
+						...(agy.tools ? { toolDefinitions: [...agy.tools] } : {}),
+						...(agy.instructions ? { instructions: agy.instructions } : {}),
+						...(agy.promptExtension ? { promptExtension: agy.promptExtension } : {}),
+						...(agy.additionalDirectories?.length
+							? { additionalDirectories: [...agy.additionalDirectories] }
+							: {}),
+						...(agy.autoApproveTools !== undefined ? { autoApproveTools: [...agy.autoApproveTools] } : {}),
+					}
+				: undefined;
+			const agyConfigHash = agyConfig ? hashAntigravityStaticConfig(agyConfig) : undefined;
+			let forceAntigravityConfig = false;
 			if (observeTiming) sessionInitMs = Math.round(performance.now() - startedAt);
 
 			const makeBody = () => ({
@@ -1346,15 +1410,16 @@ export async function streamPiServer(
 				deferredHandle: options?.deferredHandle,
 				observeProviderStreamEvents: options?.onProviderStreamEvent !== undefined,
 				callbacks: { onPayload: options?.onPayload !== undefined, onResponse: options?.onResponse !== undefined },
-				antigravity: agy
-					? {
-							questions: !!agy.answerQuestion,
-							cwd: options?.antigravityCwd,
-							tools: agy.toolNames,
-							instructions: agy.instructions,
-							...(agy.promptExtension ? { promptExtension: agy.promptExtension } : {}),
-						}
-					: undefined,
+				antigravity:
+					agy && agyConfig && agyConfigHash
+						? {
+								questions: !!agy.answerQuestion,
+								configHash: agyConfigHash,
+								...(forceAntigravityConfig || sentAntigravityConfigs.get(sessionId) !== agyConfigHash
+									? { config: agyConfig }
+									: {}),
+							}
+						: undefined,
 				...(contextHashes && contextPrefixes
 					? {
 							context: {
@@ -1382,6 +1447,16 @@ export async function streamPiServer(
 					// PiServer lost the referenced messages; upload this context whole once.
 					contextKnowledge.delete(sessionId);
 					fullContext = true;
+					if (agy) {
+						sentAntigravityConfigs.delete(sessionId);
+						forceAntigravityConfig = true;
+					}
+					response = await request.postJson("/api/stream", makeBody());
+					failure = response.ok ? { details: "", code: undefined } : await readPiServerFailure(response);
+				}
+				if (agy && failure.code === "ANTIGRAVITY_CONFIG_NOT_FOUND" && !options?.signal?.aborted) {
+					sentAntigravityConfigs.delete(sessionId);
+					forceAntigravityConfig = true;
 					response = await request.postJson("/api/stream", makeBody());
 					failure = response.ok ? { details: "", code: undefined } : await readPiServerFailure(response);
 				}
@@ -1410,6 +1485,7 @@ export async function streamPiServer(
 
 			await ensurePiServerEventStream(response);
 			streamOpened = true;
+			if (agy && agyConfigHash) sentAntigravityConfigs.set(sessionId, agyConfigHash);
 			if (!agy && !ephemeral && (needsStaticContext || forceStaticContext)) {
 				markStaticContextSent(sessionId, context);
 			}
@@ -1446,6 +1522,22 @@ export async function streamPiServer(
 						agy?.showToolCall?.(
 							parseServerSentEventData(serverEvent, "Antigravity tool call") as AntigravityToolDisplay,
 						);
+						continue;
+					}
+					if (serverEvent.event === "antigravity_subagent") {
+						agy?.showSubagent?.(
+							parseServerSentEventData(serverEvent, "Antigravity subagent") as AntigravitySubagentEvent,
+						);
+						continue;
+					}
+					if (serverEvent.event === "antigravity_commands") {
+						agy?.updateCommands?.(
+							parseServerSentEventData(serverEvent, "Antigravity commands") as AcpAvailableCommand[],
+						);
+						continue;
+					}
+					if (serverEvent.event === "antigravity_usage") {
+						agy?.updateUsage?.(parseServerSentEventData(serverEvent, "Antigravity usage") as AcpUsageUpdate);
 						continue;
 					}
 					if (serverEvent.event === "timing") {

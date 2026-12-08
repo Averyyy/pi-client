@@ -1,4 +1,5 @@
 import type { AgentSession } from "./agent-session.ts";
+import type { AntigravitySubagentSnapshot } from "./antigravity-subagents.ts";
 
 export interface ObserverSubagent {
 	agentId: string;
@@ -32,6 +33,7 @@ export class PiServerSubagents {
 	private readonly onChange: () => void;
 	private readonly pending = new Set<string>();
 	private readonly tasks = new Map<string, ObserverSubagent>();
+	private readonly antigravityTasks = new Map<string, ObserverSubagent>();
 	private subscriptions: (() => void)[] = [];
 	private sessionId?: string;
 	version = 0;
@@ -123,8 +125,43 @@ export class PiServerSubagents {
 		this.onChange();
 	}
 
+	/** Sync Antigravity subagent snapshots into the observer's subagent list. Returns whether anything changed. */
+	setAntigravitySubagents(subagents: readonly AntigravitySubagentSnapshot[]): boolean {
+		const next = new Map<string, ObserverSubagent>();
+		for (const subagent of subagents) {
+			next.set(subagent.sessionId, {
+				agentId: subagent.sessionId,
+				sessionId: subagent.sessionId,
+				title: subagent.title,
+				taskStatus:
+					subagent.status === "completed"
+						? "completed"
+						: subagent.status === "failed"
+							? "error"
+							: subagent.status === "cancelled"
+								? "aborted"
+								: "running",
+			});
+		}
+		if (next.size === this.antigravityTasks.size) {
+			let equal = true;
+			for (const [id, task] of next) {
+				const prev = this.antigravityTasks.get(id);
+				if (!prev || prev.title !== task.title || prev.taskStatus !== task.taskStatus) {
+					equal = false;
+					break;
+				}
+			}
+			if (equal) return false;
+		}
+		this.antigravityTasks.clear();
+		for (const [id, task] of next) this.antigravityTasks.set(id, task);
+		this.version++;
+		return true;
+	}
+
 	snapshot(): ObserverSubagent[] {
-		return [...this.tasks.values()];
+		return [...this.tasks.values(), ...this.antigravityTasks.values()];
 	}
 
 	dispose(): void {

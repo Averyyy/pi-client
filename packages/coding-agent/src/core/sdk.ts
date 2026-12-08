@@ -6,7 +6,7 @@ import { clampThinkingLevel, type Message, type Model, streamSimple } from "@ear
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, markRuntimeStreamFunction, oneOffRequest, type SessionStreamOptions } from "./agent-session.ts";
-import { ANTIGRAVITY_PROVIDER } from "./antigravity-acp.ts";
+import { ANTIGRAVITY_PROVIDER, attachAntigravitySession, listAntigravitySessions } from "./antigravity-acp.ts";
 import { readAntigravityInstructions } from "./antigravity-instructions.ts";
 import { answerAntigravityQuestion } from "./antigravity-interactions.ts";
 import { type AntigravityClient, AntigravityRuntime } from "./antigravity-runtime.ts";
@@ -21,7 +21,9 @@ import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import {
+	attachPiServerAntigravitySession,
 	compactPiServerAntigravity,
+	listPiServerAntigravitySessions,
 	type PiServerHistorySnapshot,
 	type PiServerStreamOptions,
 	releasePiServerAntigravity,
@@ -470,23 +472,52 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const antigravityTools = settingsManager.getAntigravityTools();
 				const allowAntigravityTool =
 					antigravityTools !== undefined ? createToolNameMatcher(antigravityTools) : undefined;
+				const exposeDeferred = settingsManager.getAntigravityExposeDeferredTools();
+				const activeToolNames = new Set(session.getActiveToolNames());
 				const remoteAntigravity = !antigravity;
 				// Standalone agy runs on the same host, so its native file/shell tools access the workspace directly.
 				// PiServer agy runs on the server host without delegating ACP fs/terminal, so expose client workspace
 				// tools alongside extension/SDK tools over MCP (filtered by antigravity.tools when configured).
-				const toolNames = session
+				const antigravityToolDefs = session
 					.getAllTools()
-					.filter(
-						(tool) =>
-							(remoteAntigravity || tool.sourceInfo.source !== "builtin") &&
-							(allowAntigravityTool === undefined || allowAntigravityTool(tool.name)),
-					)
-					.map((tool) => tool.name);
+					.filter((tool) => {
+						if (!remoteAntigravity && tool.sourceInfo.source === "builtin") return false;
+						if (tool.name === "todo" || tool.name === "ask_user_question") return false;
+						if (allowAntigravityTool !== undefined && !allowAntigravityTool(tool.name)) return false;
+						if (tool.exposure === "hidden") return false;
+						if (tool.exposure === "direct" || tool.exposure === "model-only") {
+							return activeToolNames.has(tool.name);
+						}
+						return allowAntigravityTool !== undefined || exposeDeferred;
+					})
+					.map((tool) => ({
+						name: tool.name,
+						description: tool.description,
+						parameters: tool.parameters,
+						...(tool.annotations ? { annotations: tool.annotations } : {}),
+					}));
+				const toolNames = antigravityToolDefs.map((tool) => tool.name);
+				const additionalDirectories = settingsManager
+					.getAntigravityAdditionalDirectories()
+					?.map((dir) => resolvePath(dir, cwd));
+				antigravityWorkspace.setAdditionalDirectories(additionalDirectories ?? []);
+				const autoApproveTools = settingsManager.getAntigravityAutoApproveTools();
+				const compactionModel = settingsManager.getCompactionModel();
 				const client: AntigravityClient = {
-					executeTool: (call, assistant, signal) => session.executeAntigravityTool(call, assistant, signal),
+					executeTool: (call, assistant, signal, callContext) =>
+						session.executeAntigravityTool(call, assistant, signal, callContext),
 					showToolCall: (display) => session.showAntigravityToolCall(display),
 					showCompaction: (update) => session.showAntigravityCompaction(update),
+					showSubagent: (event) => session.showAntigravitySubagent(event),
+					updateCommands: (commands) => session.updateAntigravityCommands(commands),
+					updateUsage: (usage) => session.updateAntigravityUsage(usage),
+					...(compactionModel !== "none"
+						? { summarizeHandoff: (messages, signal) => session.summarizeAntigravityHandoff(messages, signal) }
+						: {}),
 					toolNames,
+					tools: antigravityToolDefs,
+					...(additionalDirectories?.length ? { additionalDirectories } : {}),
+					...(autoApproveTools !== undefined ? { autoApproveTools } : {}),
 					cwd,
 					answerQuestion: ui
 						? (request, signal) =>
@@ -670,6 +701,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			antigravity
 				? Promise.resolve(antigravity.steer(prompt))
 				: steerPiServerAntigravity(sessionManager.getSessionId(), prompt),
+		listAntigravitySessions: (listOptions) =>
+			antigravity ? listAntigravitySessions(cwd, listOptions) : listPiServerAntigravitySessions(listOptions),
+		attachAntigravitySession: async (targetSessionId, attachOptions) => {
+			if (antigravity) {
+				const result = await attachAntigravitySession(cwd, targetSessionId, attachOptions);
+				antigravity.attachSession(result.sessionId);
+				return result;
+			}
+			return attachPiServerAntigravitySession(sessionManager.getSessionId(), targetSessionId, attachOptions);
+		},
 	});
 	agentSession = session;
 	session.subscribe((event) => {

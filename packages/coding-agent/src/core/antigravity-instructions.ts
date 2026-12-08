@@ -24,6 +24,8 @@ export interface FormatAntigravityInstructionsOptions {
 	remoteWorkspace?: boolean;
 	/** Tool names exposed to agy over Pi's MCP server (`mcp_${ANTIGRAVITY_CLIENT_NAME}_<name>`). */
 	exposedTools?: ReadonlySet<string>;
+	/** Additional client directories configured for Antigravity access. */
+	additionalDirectories?: readonly string[];
 }
 
 /** Read the session's context files and model-invocable skills for Antigravity. */
@@ -52,10 +54,36 @@ export function readAntigravityInstructions(
 
 const CLIENT_WORKSPACE_TOOLS = ["read", "edit", "write", "bash", "ls", "find", "grep"] as const;
 
+const formattedInstructionsCache = new WeakMap<AntigravityInstructions, Map<string, string | undefined>>();
+
+function formatCacheKey(options: FormatAntigravityInstructionsOptions): string {
+	const exposed = options.exposedTools ? [...options.exposedTools].sort().join(",") : "";
+	const dirs = options.additionalDirectories ? options.additionalDirectories.join("|") : "";
+	return `${options.remoteWorkspace ? "1" : "0"}|${options.clientCwd ?? ""}|${exposed}|${dirs}`;
+}
+
 /** Translate Pi instructions and skills into ACP `systemPrompt.append` text. */
 export function formatAntigravityInstructions(
 	instructions: AntigravityInstructions | undefined,
 	options: FormatAntigravityInstructionsOptions = {},
+): string | undefined {
+	if (instructions) {
+		const cache = formattedInstructionsCache.get(instructions);
+		const key = formatCacheKey(options);
+		if (cache?.has(key)) return cache.get(key);
+		const rendered = renderAntigravityInstructions(instructions, options);
+		const bucket = cache ?? new Map<string, string | undefined>();
+		if (bucket.size >= 8) bucket.clear();
+		bucket.set(key, rendered);
+		if (!cache) formattedInstructionsCache.set(instructions, bucket);
+		return rendered;
+	}
+	return renderAntigravityInstructions(undefined, options);
+}
+
+function renderAntigravityInstructions(
+	instructions: AntigravityInstructions | undefined,
+	options: FormatAntigravityInstructionsOptions,
 ): string | undefined {
 	const parts: string[] = [];
 	const exposedTools = options.exposedTools ?? new Set<string>();
@@ -70,6 +98,17 @@ export function formatAntigravityInstructions(
 			const cwdNote = options.clientCwd ? ` (working directory: \`${options.clientCwd}\`)` : "";
 			parts.push(
 				`The user's workspace and skill files live on the client machine${cwdNote}, not on the server host running agy. In ${ANTIGRAVITY_CLIENT_NAME} remote mode, NEVER call local host file, directory, search, or shell tools (such as \`read_file\`, \`write_to_file\`, \`edit_file\`, \`list_dir\`, \`find_by_name\`, \`grep_search\`, or \`run_command\`). ALWAYS use the client MCP tools (${workspaceTools.join(", ")}) for reading skills, inspecting or editing files, and running commands in the client workspace.`,
+			);
+		}
+		if (options.additionalDirectories && options.additionalDirectories.length > 0) {
+			const dirLines = options.additionalDirectories.map((dir) => `  <directory>${escapeXml(dir)}</directory>`);
+			parts.push(
+				[
+					"Additional client directories are also accessible through the client MCP workspace tools:",
+					"<additional_directories>",
+					...dirLines,
+					"</additional_directories>",
+				].join("\n"),
 			);
 		}
 	}

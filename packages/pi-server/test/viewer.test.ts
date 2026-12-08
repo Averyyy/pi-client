@@ -44,8 +44,8 @@ describe("server thread viewer", () => {
 	let controllers: AbortController[];
 	const bearer = { Authorization: "Bearer viewer-secret" };
 
-	async function start(): Promise<void> {
-		server = createPiServer({ sessionStoreDir: directory, authToken: "viewer-secret" }, createModels());
+	async function start(authToken = "viewer-secret"): Promise<void> {
+		server = createPiServer({ sessionStoreDir: directory, authToken }, createModels());
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 		const address = server.address();
 		if (!address || typeof address === "string") throw new Error("Missing test address");
@@ -109,7 +109,7 @@ describe("server thread viewer", () => {
 	it("scopes viewer cookies to viewer routes and rejects foreign browser mutations", async () => {
 		const response = await login();
 		const setCookie = response.headers.get("set-cookie") ?? "";
-		expect(setCookie).toContain("Path=/viewer; HttpOnly; SameSite=Strict; Max-Age=43200");
+		expect(setCookie).toContain("Path=/viewer; HttpOnly; SameSite=Strict; Max-Age=604800");
 		expect(setCookie).not.toContain("viewer-secret");
 		const authCookie = setCookie.split(";")[0];
 		const projects = await viewer("projects", authCookie);
@@ -167,6 +167,25 @@ describe("server thread viewer", () => {
 		).toBe(200);
 		expect(await events.next()).toBeNull();
 		expect((await viewer("projects", authCookie)).status).toBe(401);
+	});
+
+	it("keeps a browser cookie valid across server restarts and revokes on logout or token change", async () => {
+		const authCookie = await cookie();
+		expect((await viewer("projects", authCookie)).status).toBe(200);
+		await stop();
+		await start();
+		expect((await viewer("projects", authCookie)).status).toBe(200);
+		expect(
+			(await fetch(`${base}/viewer/logout`, { method: "POST", headers: { Cookie: authCookie, Origin: base } }))
+				.status,
+		).toBe(200);
+		await stop();
+		await start();
+		expect((await viewer("projects", authCookie)).status).toBe(401);
+		const freshCookie = await cookie();
+		await stop();
+		await start("rotated-secret");
+		expect((await viewer("projects", freshCookie)).status).toBe(401);
 	});
 
 	it("shares a durable ten-failure budget across login and old APIs and hot unlocks locally", async () => {

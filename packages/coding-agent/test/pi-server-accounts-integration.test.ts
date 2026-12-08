@@ -68,7 +68,11 @@ describe("pi-server account ownership over HTTP", () => {
 	let originalFetch: typeof fetch;
 
 	beforeEach(async () => {
-		vi.spyOn(AntigravityCatalog.prototype, "refresh").mockResolvedValue({ models: null });
+		vi.spyOn(AntigravityCatalog.prototype, "refresh").mockResolvedValue({
+			models: null,
+			tier: { id: "g1-pro-tier", name: "Google AI Pro" },
+			commands: [{ name: "compact", description: "Compact Antigravity conversation" }],
+		});
 		clearAllSessions();
 		resetAllSessionTracking();
 		catalog = [accountModel];
@@ -213,6 +217,16 @@ describe("pi-server account ownership over HTTP", () => {
 		expect(await localCredentials.read("devin")).toEqual(oldCredential);
 		expect(readFileSync(join(directory, "accounts", "devin.json"), "utf8")).toContain(credential.access);
 		expect(JSON.stringify(await readPiServerAccounts())).not.toContain(credential.access);
+		const accountsSnapshot = await readPiServerAccounts();
+		expect(accountsSnapshot.antigravity).toMatchObject({
+			models: null,
+			tier: { id: "g1-pro-tier", name: "Google AI Pro" },
+			commands: [{ name: "compact", description: "Compact Antigravity conversation" }],
+		});
+		expect(client.getAntigravityTier()).toEqual({ id: "g1-pro-tier", name: "Google AI Pro" });
+		expect(client.getAntigravityCommands()).toEqual([
+			{ name: "compact", description: "Compact Antigravity conversation" },
+		]);
 		const restartedClient = await runtime();
 		expect(restartedClient.getAvailableSnapshot()).toEqual([accountModel]);
 		expect(requests.some((request) => new URL(request).pathname === "/api/models")).toBe(false);

@@ -19,7 +19,19 @@ type AcpToolCallContent =
 	| { type: "content"; content: { type: string; text?: string; data?: string; mimeType?: string } }
 	| { type: "diff"; path: string; oldText?: string | null; newText: string }
 	| { type: "terminal"; terminalId: string }
-	| { type: "session" };
+	| { type: "session"; sessionId?: string; title?: string };
+
+/** Return any child subagent session IDs referenced by an ACP `tool_call` content list. */
+export function extractSessionIds(content?: readonly AcpToolCallContent[] | null): string[] {
+	if (!content) return [];
+	const ids: string[] = [];
+	for (const item of content) {
+		if (item.type === "session" && typeof item.sessionId === "string" && item.sessionId) {
+			ids.push(item.sessionId);
+		}
+	}
+	return ids;
+}
 
 interface AcpToolCallLocation {
 	path: string;
@@ -62,13 +74,15 @@ interface PiTerminal {
  */
 export class AntigravityNativeTools {
 	private readonly root: string;
+	private readonly getSessionSummary: ((sessionId: string) => string | undefined) | undefined;
 	private readonly calls = new Map<string, NativeCall>();
 	private readonly terminals = new Map<string, PiTerminal>();
 	private idleWaiters: Array<() => void> = [];
 
 	/** `root` is the agy session's working directory; paths under it are recorded relative to the workspace. */
-	constructor(root: string) {
+	constructor(root: string, getSessionSummary?: (sessionId: string) => string | undefined) {
 		this.root = root;
+		this.getSessionSummary = getSessionSummary;
 	}
 
 	/** Whether any native tool call is still in flight. */
@@ -228,6 +242,11 @@ export class AntigravityNativeTools {
 						return [{ type: "image", data: block.data, mimeType: block.mimeType }];
 					}
 					return [];
+				}
+				case "session": {
+					if (!item.sessionId || !this.getSessionSummary) return [];
+					const summary = this.getSessionSummary(item.sessionId);
+					return summary ? [{ type: "text", text: summary }] : [];
 				}
 				default:
 					return [];
