@@ -292,6 +292,12 @@ function startAcp() {
 					break;
 				}
 				if (text === "/compact") {
+					if (process.env.PI_ACP_FIXTURE_COMPACT_USED !== undefined) {
+						const used = Number(process.env.PI_ACP_FIXTURE_COMPACT_USED);
+						if (Number.isFinite(used) && used >= 0) {
+							updateNative({ sessionUpdate: "usage_update", used, size: 1048576 });
+						}
+					}
 					// Real agy 1.5.18 compacts with no agent_message_chunk output.
 					reply({ stopReason: "end_turn" });
 					break;
@@ -432,8 +438,11 @@ function startAcp() {
 						options: [{ optionId: "repo", name: "Repo" }, { optionId: "file", name: "File" }],
 					} });
 					update("agent_message_chunk", (await outcome).optionId);
-				} else if (text === "compact") {
+				} else if (text === "compact" || text === "compact-with-usage") {
 					assert.ok(clientCapabilities.session?.compaction);
+					if (text === "compact-with-usage") {
+						updateNative({ sessionUpdate: "usage_update", used: 52428, size: 1048576 });
+					}
 					updateNative({ sessionUpdate: "compaction_update", compactionId: "compaction-1", status: "in_progress" });
 					updateNative({ sessionUpdate: "compaction_summary_chunk", compactionId: "compaction-1",
 						content: { type: "text", text: "agy summary" } });
@@ -535,8 +544,10 @@ function startAcp() {
 					updateNative({ sessionUpdate: "tool_call_update", toolCallId: "spawn-1", status: "completed" });
 					updateNative({ sessionUpdate: "usage_update", used: 4096, size: 1048576 });
 					update("agent_message_chunk", `subagents-done:${outcome.outcome}`);
-				} else if (text === "usage-turn") {
-					updateNative({ sessionUpdate: "usage_update", used: 52428, size: 1048576 });
+				} else if (text === "usage-turn" || text?.startsWith("usage-turn:")) {
+					const rawUsed = text === "usage-turn" ? 52428 : Number(text.slice("usage-turn:".length));
+					const used = Number.isFinite(rawUsed) && rawUsed >= 0 ? rawUsed : 52428;
+					updateNative({ sessionUpdate: "usage_update", used, size: 1048576 });
 					update("agent_message_chunk", "usage-updated");
 				} else if (text === "deferred-call") {
 					await callMcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agy", version: "1.5.18" } });

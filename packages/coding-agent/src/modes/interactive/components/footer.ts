@@ -203,8 +203,10 @@ export class FooterComponent implements Component {
 
 		// Colorize context percentage based on usage
 		let contextPercentStr: string;
-		const isAntigravity = state.model?.provider === ANTIGRAVITY_PROVIDER;
-		const autoIndicator = this.autoCompactEnabled && !isAntigravity ? " (auto)" : "";
+		const effectiveModel = this.session.routedModel?.model ?? state.model;
+		const isAntigravity = effectiveModel?.provider === ANTIGRAVITY_PROVIDER;
+		const autoIndicator =
+			this.autoCompactEnabled && (!isAntigravity || (effectiveModel?.contextWindow ?? 0) > 0) ? " (auto)" : "";
 		const contextPercentDisplay =
 			contextPercent === "?"
 				? `?/${formatTokens(contextWindow)}${autoIndicator}`

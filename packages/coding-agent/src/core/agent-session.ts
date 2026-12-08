@@ -106,6 +106,7 @@ import {
 	type CompactionPreparation,
 	type CompactionPreparationOptions,
 	type CompactionResult,
+	type CompactionSettings,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
@@ -763,6 +764,7 @@ export class AgentSession {
 	private _attachAntigravitySession?: AgentSessionConfig["attachAntigravitySession"];
 	private _antigravityCommands: readonly AcpAvailableCommand[] | undefined;
 	private _antigravityUsage: AcpUsageUpdate | undefined;
+	private _antigravityAutoCompactFloor: number | undefined = undefined;
 	private readonly _antigravitySubagents = new Map<string, AntigravitySubagentSnapshot>();
 	/** The agent's current stream function, for Pi's own one-off requests. */
 	private readonly _streamOneOff: StreamFn = (model, context, options) => {
@@ -1214,6 +1216,11 @@ export class AgentSession {
 
 	/** Record live ACP context usage from Antigravity. */
 	updateAntigravityUsage(usage: AcpUsageUpdate | undefined): void {
+		if (usage === undefined) {
+			this._antigravityAutoCompactFloor = undefined;
+		} else if (this._antigravityAutoCompactFloor !== undefined && usage.used < this._antigravityAutoCompactFloor) {
+			this._antigravityAutoCompactFloor = usage.used;
+		}
 		if (this._antigravityUsage?.used === usage?.used && this._antigravityUsage?.size === usage?.size) return;
 		this._antigravityUsage = usage;
 		this._emit({ type: "antigravity_usage_changed", usage });
@@ -1250,6 +1257,7 @@ export class AgentSession {
 			this._antigravitySubagents.clear();
 			this._emit({ type: "antigravity_subagent_changed", subagents: [] });
 		}
+		this._antigravityAutoCompactFloor = undefined;
 		if (result.usage) this.updateAntigravityUsage(result.usage);
 		return result;
 	}
@@ -1351,11 +1359,12 @@ export class AgentSession {
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
 		if (model.contextWindow <= 0) return false;
-		return shouldCompact(
-			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
-			model.contextWindow,
-			this.settingsManager.getCompactionSettings(this.model),
-		);
+		const branch = this.sessionManager.getBranch();
+		const settings = this.settingsManager.getCompactionSettings(model);
+		if (model.provider === ANTIGRAVITY_PROVIDER) {
+			return this._shouldAutoCompactAntigravity(model, projection, branch, settings);
+		}
+		return shouldCompact(estimateProjectedContextTokens(projection, branch).tokens, model.contextWindow, settings);
 	}
 
 	private async _compactBeforeNextAssistantResponse(
@@ -4091,10 +4100,98 @@ export class AgentSession {
 		this._resolveIdleWaitIfIdle();
 	}
 
-	private _recordAntigravityCompaction(reason: "manual" | "threshold"): SessionEntry | undefined {
+	private _isAntigravityCompactionBoundary(entry: SessionEntry): boolean {
+		return (
+			entry.type === "compaction" ||
+			(entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE)
+		);
+	}
+
+	private _antigravityTokensBefore(): number {
+		return this._antigravityUsage && this._antigravityUsage.used > 0
+			? this._antigravityUsage.used
+			: estimateContextTokens(this.agent.state.messages).tokens;
+	}
+
+	private _recordAntigravityAutoCompactFloor(model: Model<any>, settings: CompactionSettings): void {
+		this._antigravityAutoCompactFloor =
+			this._antigravityUsage !== undefined &&
+			shouldCompact(this._antigravityUsage.used, model.contextWindow, settings)
+				? this._antigravityUsage.used
+				: undefined;
+	}
+
+	private async _runAntigravityCompact(
+		model: Model<string>,
+		signal: AbortSignal,
+		customInstructions?: string,
+	): Promise<boolean> {
+		const reply = latestAntigravityReplyDigest(convertToLlm(this.agent.state.messages));
+		if (!reply || !this._compactAntigravity) return false;
+		const agyResult = await this._compactAntigravity(model, reply, {
+			customInstructions,
+			reasoning: toProviderReasoning(this.thinkingLevel),
+			signal,
+		});
+		if (agyResult.usage) this.updateAntigravityUsage(agyResult.usage);
+		if (signal.aborted) {
+			throw new Error("Compaction cancelled");
+		}
+		return agyResult.compacted;
+	}
+
+	private _shouldAutoCompactAntigravity(
+		model: Model<any>,
+		projection: SessionProjection,
+		branch: SessionEntry[],
+		settings: CompactionSettings,
+	): boolean {
+		if (!settings.enabled || model.contextWindow <= 0) return false;
+		const boundaryIndex = branch.findLastIndex((entry) => this._isAntigravityCompactionBoundary(entry));
+		if (
+			boundaryIndex >= 0 &&
+			!branch
+				.slice(boundaryIndex + 1)
+				.some((entry) => entry.type === "message" && entry.message.role === "assistant")
+		) {
+			return false;
+		}
+		if (this._antigravityUsage !== undefined) {
+			const used = this._antigravityUsage.used;
+			if (!shouldCompact(used, model.contextWindow, settings)) {
+				this._antigravityAutoCompactFloor = undefined;
+				return false;
+			}
+			if (this._antigravityAutoCompactFloor !== undefined) {
+				if (used < this._antigravityAutoCompactFloor) {
+					this._antigravityAutoCompactFloor = used;
+					return false;
+				}
+				return used >= this._antigravityAutoCompactFloor + Math.max(settings.keepRecentTokens, 1);
+			}
+			return true;
+		}
+		if (boundaryIndex >= 0 && branch[boundaryIndex].type === "custom") {
+			const postBoundaryIds = new Set(branch.slice(boundaryIndex + 1).map((entry) => entry.id));
+			let tokens = 0;
+			for (const entry of projection.entries) {
+				if (!postBoundaryIds.has(entry.sourceEntry.id)) continue;
+				for (const message of entry.messages) {
+					if (message.role !== "system") tokens += estimateTokens(message);
+				}
+			}
+			return shouldCompact(tokens, model.contextWindow, settings);
+		}
+		return shouldCompact(estimateProjectedContextTokens(projection, branch).tokens, model.contextWindow, settings);
+	}
+
+	private _recordAntigravityCompaction(
+		reason: "manual" | "threshold",
+		tokensBefore?: number,
+	): SessionEntry | undefined {
 		const data: AntigravityCompactionRecord = {
 			reason,
-			tokensBefore: estimateContextTokens(this.agent.state.messages).tokens,
+			tokensBefore: tokensBefore ?? this._antigravityTokensBefore(),
 		};
 		const entryId = this.sessionManager.appendCustomEntry(ANTIGRAVITY_COMPACTION_CUSTOM_TYPE, data);
 		return this.sessionManager.getEntry(entryId);
@@ -4119,27 +4216,21 @@ export class AgentSession {
 			if (model.provider !== ANTIGRAVITY_PROVIDER) {
 				throw new Error("Antigravity-only compaction requires an Antigravity model.");
 			}
+			const settings = this.settingsManager.getCompactionSettings(model);
+			const tokensBefore = this._antigravityTokensBefore();
 			this._emit({ type: "compaction_start", reason: "manual" });
-			const reply = latestAntigravityReplyDigest(convertToLlm(this.agent.state.messages));
-			let agyCompacted = false;
-			if (reply && this._compactAntigravity) {
-				const agyResult = await this._compactAntigravity(model, reply, {
-					customInstructions,
-					reasoning: toProviderReasoning(this.thinkingLevel),
-					signal: this._compactionAbortController.signal,
-				});
-				agyCompacted = agyResult.compacted;
-				if (agyResult.usage) this.updateAntigravityUsage(agyResult.usage);
-				if (this._compactionAbortController.signal.aborted) {
-					throw new Error("Compaction cancelled");
-				}
-			}
+			const agyCompacted = await this._runAntigravityCompact(
+				model,
+				this._compactionAbortController.signal,
+				customInstructions,
+			);
 			if (!agyCompacted) {
 				throw new Error(
 					"No active or resumable Antigravity conversation to compact. Send a message with Antigravity first.",
 				);
 			}
-			this._recordAntigravityCompaction("manual");
+			this._recordAntigravityAutoCompactFloor(model, settings);
+			this._recordAntigravityCompaction("manual", tokensBefore);
 			this._clearManualCompactionState();
 			this._emit({
 				type: "compaction_end",
@@ -4198,19 +4289,14 @@ export class AgentSession {
 			this._emit({ type: "compaction_start", reason: "manual", model: summaryModelLabel });
 
 			if (model.provider === ANTIGRAVITY_PROVIDER) {
-				const reply = latestAntigravityReplyDigest(convertToLlm(this.agent.state.messages));
-				let agyCompacted = false;
-				if (reply && this._compactAntigravity) {
-					const agyResult = await this._compactAntigravity(model, reply, {
-						customInstructions,
-						reasoning: toProviderReasoning(this.thinkingLevel),
-						signal: this._compactionAbortController.signal,
-					});
-					agyCompacted = agyResult.compacted;
-					if (agyResult.usage) this.updateAntigravityUsage(agyResult.usage);
-					if (this._compactionAbortController.signal.aborted) {
-						throw new Error("Compaction cancelled");
-					}
+				const tokensBefore = this._antigravityTokensBefore();
+				const agyCompacted = await this._runAntigravityCompact(
+					model,
+					this._compactionAbortController.signal,
+					customInstructions,
+				);
+				if (agyCompacted) {
+					this._recordAntigravityAutoCompactFloor(model, settings);
 				}
 				if (summaryModel.provider === ANTIGRAVITY_PROVIDER) {
 					if (!agyCompacted) {
@@ -4218,7 +4304,7 @@ export class AgentSession {
 							"No active or resumable Antigravity conversation to compact. Send a message with Antigravity first, or configure compaction.model to compact Pi's transcript with another model.",
 						);
 					}
-					this._recordAntigravityCompaction("manual");
+					this._recordAntigravityCompaction("manual", tokensBefore);
 					this._clearManualCompactionState();
 					this._emit({
 						type: "compaction_end",
@@ -4230,7 +4316,7 @@ export class AgentSession {
 					return undefined;
 				}
 				if (agyCompacted && !prepareCompaction(this.sessionManager.getBranch(), settings)) {
-					this._recordAntigravityCompaction("manual");
+					this._recordAntigravityCompaction("manual", tokensBefore);
 					this._clearManualCompactionState();
 					this._emit({
 						type: "compaction_end",
@@ -4509,13 +4595,23 @@ export class AgentSession {
 					undefined,
 					undefined,
 					externalSignal,
+					{ skipAntigravity: true },
 				);
+				if (this.model?.provider === ANTIGRAVITY_PROVIDER) {
+					this._recordAntigravityAutoCompactFloor(this.model, settings);
+				}
 				if (getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== previousCompactionId) {
 					return shouldContinue;
 				}
 			}
-			const entry = this._recordAntigravityCompaction("threshold");
+			const tokensBefore =
+				this.model?.provider === ANTIGRAVITY_PROVIDER ? this._antigravityTokensBefore() : undefined;
+			const entry = this._recordAntigravityCompaction("threshold", tokensBefore);
+			if (this.model?.provider === ANTIGRAVITY_PROVIDER) {
+				this._recordAntigravityAutoCompactFloor(this.model, settings);
+			}
 			if (entry) this._emit({ type: "entry_appended", entry });
+			return false;
 		}
 		if (!settings.enabled) return false;
 
@@ -4529,12 +4625,30 @@ export class AgentSession {
 		// physical model that produced the message supplies the limits.
 		const messageModel = this._modelForMessage(assistantMessage);
 		const sameModel = messageModel !== undefined;
-		const contextWindow = (messageModel ?? this.model)?.contextWindow ?? 0;
+		const activeModel = messageModel ?? this.model;
+		const contextWindow = activeModel?.contextWindow ?? 0;
+
+		const branch = this.sessionManager.getBranch();
+		const assistantEntryId = this._findPersistedMessageEntryId(assistantMessage);
+		const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
+		const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
+
+		if (activeModel?.provider === ANTIGRAVITY_PROVIDER) {
+			if (entriesAfterAssistant.some((entry) => this._isAntigravityCompactionBoundary(entry))) {
+				return false;
+			}
+			if (assistantIndex < 0) {
+				const latestBoundary = branch.findLast((entry) => this._isAntigravityCompactionBoundary(entry));
+				if (latestBoundary && assistantMessage.timestamp <= new Date(latestBoundary.timestamp).getTime()) {
+					return false;
+				}
+			}
+		}
 
 		// Skip compaction checks if this assistant message is older than the latest
 		// compaction boundary. This prevents a stale pre-compaction usage/error
 		// from retriggering compaction on the first prompt after compaction.
-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const compactionEntry = getLatestCompactionEntry(branch);
 		const localCompactionTimestamp = compactionEntry ? new Date(compactionEntry.timestamp).getTime() : 0;
 		const compactionTimestamp = Math.max(localCompactionTimestamp, this._lastServerCompactionTimestamp ?? 0);
 		const assistantIsFromBeforeCompaction =
@@ -4547,7 +4661,6 @@ export class AgentSession {
 		// A length stop is recoverable when output ended below the model's original desired limit,
 		// independent of the configured context size or any context-clamped provider request limit.
 		const currentProjection = this.sessionManager.buildSessionProjection();
-		const assistantEntryId = this._findPersistedMessageEntryId(assistantMessage);
 		const assistantIsProjected =
 			assistantEntryId === undefined ||
 			currentProjection.entries.some(
@@ -4555,9 +4668,6 @@ export class AgentSession {
 					entry.sourceEntry.id === assistantEntryId &&
 					entry.messages.some((message) => message.role === "assistant"),
 			);
-		const branch = this.sessionManager.getBranch();
-		const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
-		const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
 		const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
 		const latestAssistantEdit = entriesAfterAssistant
 			.filter(
@@ -4608,6 +4718,12 @@ export class AgentSession {
 		}
 
 		// Case 2: Threshold - context is getting large
+		if (activeModel?.provider === ANTIGRAVITY_PROVIDER) {
+			if (this._shouldAutoCompactAntigravity(activeModel, currentProjection, branch, settings)) {
+				return await this._runAutoCompaction("threshold", false, undefined, undefined, externalSignal);
+			}
+			return false;
+		}
 		// For error messages or all-zero usage messages, estimate from the last valid response.
 		// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
 		// responses can still compact and do not reset context accounting.
@@ -4654,6 +4770,7 @@ export class AgentSession {
 		preparationOverride?: CompactionPreparation,
 		preparationOptions?: CompactionPreparationOptions,
 		externalSignal?: AbortSignal,
+		options?: { skipAntigravity?: boolean },
 	): Promise<boolean> {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
@@ -4662,6 +4779,9 @@ export class AgentSession {
 		let fromExtension = false;
 		let cancelledByExtension = false;
 		let warmCancellationPending = false;
+		let agyCompacted = false;
+		let agyAttempted = false;
+		let agyTokensBefore: number | undefined;
 		if (externalSignal?.aborted) return false;
 		const abortExternal = () => abortController?.abort();
 		externalSignal?.addEventListener("abort", abortExternal, { once: true });
@@ -4674,11 +4794,60 @@ export class AgentSession {
 			const summaryModelLabel = this._compactionModelLabel(summaryModel);
 			this._cacheWarmer?.cancel();
 
+			if (model.provider === ANTIGRAVITY_PROVIDER && !options?.skipAntigravity) {
+				const hasAgyReply = Boolean(
+					this._compactAntigravity && latestAntigravityReplyDigest(convertToLlm(this.agent.state.messages)),
+				);
+				if (!hasAgyReply) {
+					if (summaryModel.provider === ANTIGRAVITY_PROVIDER) return false;
+				} else {
+					abortController = new AbortController();
+					this._autoCompactionAbortController = abortController;
+					this._emitWorkingStateChanged();
+					this._emit({ type: "compaction_start", reason, model: summaryModelLabel });
+					abortController.signal.throwIfAborted();
+					agyTokensBefore = this._antigravityTokensBefore();
+					agyAttempted = true;
+					agyCompacted = await this._runAntigravityCompact(model, abortController.signal);
+					if (externalSignal?.aborted || abortController.signal.aborted) {
+						this._emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
+						await this._emitSessionCompactFailed({
+							reason,
+							aborted: true,
+							willRetry: false,
+							fromExtension,
+						});
+						return false;
+					}
+					this._recordAntigravityAutoCompactFloor(model, settings);
+					if (summaryModel.provider === ANTIGRAVITY_PROVIDER) {
+						if (agyCompacted) {
+							const entry = this._recordAntigravityCompaction("threshold", agyTokensBefore);
+							if (entry) this._emit({ type: "entry_appended", entry });
+						}
+						this._emit({ type: "compaction_end", reason, result: undefined, aborted: false, willRetry: false });
+						return agyCompacted ? this.agent.hasQueuedMessages() : false;
+					}
+					if (!preparationOverride && !prepareCompaction(this.sessionManager.getBranch(), settings)) {
+						if (agyCompacted) {
+							const entry = this._recordAntigravityCompaction("threshold", agyTokensBefore);
+							if (entry) this._emit({ type: "entry_appended", entry });
+						}
+						this._emit({ type: "compaction_end", reason, result: undefined, aborted: false, willRetry: false });
+						return agyCompacted ? this.agent.hasQueuedMessages() : false;
+					}
+				}
+			} else if (summaryModel.provider === ANTIGRAVITY_PROVIDER) {
+				return false;
+			}
+
 			if (isPiServerMode() && (isVirtualModel(summaryModel) || summaryModel.provider !== ANTIGRAVITY_PROVIDER)) {
-				abortController = new AbortController();
-				this._autoCompactionAbortController = abortController;
-				this._emitWorkingStateChanged();
-				this._emit({ type: "compaction_start", reason, model: summaryModelLabel });
+				if (!abortController) {
+					abortController = new AbortController();
+					this._autoCompactionAbortController = abortController;
+					this._emitWorkingStateChanged();
+					this._emit({ type: "compaction_start", reason, model: summaryModelLabel });
+				}
 				abortController.signal.throwIfAborted();
 				if (this._cacheWarmer) {
 					// A warm replay can update static context. Confirm its remote cancellation
@@ -4744,6 +4913,14 @@ export class AgentSession {
 			const pathEntries = this.sessionManager.getBranch();
 			const preparation = preparationOverride ?? prepareCompaction(pathEntries, settings);
 			if (!preparation) {
+				if (abortController && agyAttempted) {
+					if (agyCompacted) {
+						const entry = this._recordAntigravityCompaction("threshold", agyTokensBefore);
+						if (entry) this._emit({ type: "entry_appended", entry });
+					}
+					this._emit({ type: "compaction_end", reason, result: undefined, aborted: false, willRetry: false });
+					return agyCompacted ? this.agent.hasQueuedMessages() : false;
+				}
 				if (abortController) throw new Error("Nothing to compact");
 				return false;
 			}
@@ -4876,6 +5053,9 @@ export class AgentSession {
 
 			return this.agent.hasQueuedMessages();
 		} catch (error) {
+			if (agyAttempted && model?.provider === ANTIGRAVITY_PROVIDER) {
+				this._recordAntigravityAutoCompactFloor(model, settings);
+			}
 			const message = error instanceof Error ? error.message : "compaction failed";
 			const aborted =
 				externalSignal?.aborted === true || abortController?.signal.aborted === true || cancelledByExtension;
@@ -4923,7 +5103,7 @@ export class AgentSession {
 
 	private _shouldCompactBeforeNextProviderRequest(turn: PrepareNextTurnContext): boolean {
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
-		if (!this.model || isVirtualModel(this.model)) return false;
+		if (!this.model || isVirtualModel(this.model) || this.model.provider === ANTIGRAVITY_PROVIDER) return false;
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled || turn.toolResults.length === 0) return false;
 
@@ -6056,12 +6236,15 @@ export class AgentSession {
 		const model = this._limitsModel();
 		if (!model) return undefined;
 
-		if (model.provider === ANTIGRAVITY_PROVIDER && this._antigravityUsage && this._antigravityUsage.size > 0) {
-			return {
-				tokens: this._antigravityUsage.used,
-				contextWindow: this._antigravityUsage.size,
-				percent: (this._antigravityUsage.used / this._antigravityUsage.size) * 100,
-			};
+		if (model.provider === ANTIGRAVITY_PROVIDER && this._antigravityUsage) {
+			const contextWindow = model.contextWindow > 0 ? model.contextWindow : this._antigravityUsage.size;
+			if (contextWindow > 0) {
+				return {
+					tokens: this._antigravityUsage.used,
+					contextWindow,
+					percent: (this._antigravityUsage.used / contextWindow) * 100,
+				};
+			}
 		}
 
 		const contextWindow = model.contextWindow ?? 0;

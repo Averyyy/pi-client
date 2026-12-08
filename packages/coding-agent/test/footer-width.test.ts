@@ -18,6 +18,7 @@ function createSession(options: {
 	sessionName: string;
 	modelId?: string;
 	provider?: string;
+	contextWindow?: number;
 	reasoning?: boolean;
 	thinkingLevel?: string;
 	usage?: AssistantUsage;
@@ -64,12 +65,13 @@ function createSession(options: {
 		});
 	}
 
+	const contextWindow = options.contextWindow ?? 200_000;
 	const session = {
 		state: {
 			model: {
 				id: options.modelId ?? "test-model",
 				provider: options.provider ?? "test",
-				contextWindow: 200_000,
+				contextWindow,
 				reasoning: options.reasoning ?? false,
 			},
 			thinkingLevel: options.thinkingLevel ?? "off",
@@ -82,7 +84,7 @@ function createSession(options: {
 			getSessionName: () => options.sessionName,
 			getCwd: () => "/tmp/project",
 		},
-		getContextUsage: () => ({ contextWindow: 200_000, percent: 12.3 }),
+		getContextUsage: () => ({ contextWindow, percent: 12.3 }),
 		getAntigravityUsage: () => undefined,
 		routedModel: options.routedModel,
 		modelRuntime: {
@@ -279,5 +281,19 @@ describe("FooterComponent width handling", () => {
 
 		expect(stats).toContain("$1.234");
 		expect(stats).not.toContain("(sub)");
+	});
+
+	it("shows (auto) for google-antigravity only when model.contextWindow > 0", () => {
+		const defaultAgy = new FooterComponent(
+			createSession({ sessionName: "", provider: "google-antigravity", contextWindow: 0 }),
+			createFooterData(1),
+		);
+		expect(stripAnsi(defaultAgy.render(120)[1])).not.toContain("(auto)");
+
+		const configuredAgy = new FooterComponent(
+			createSession({ sessionName: "", provider: "google-antigravity", contextWindow: 50_000 }),
+			createFooterData(1),
+		);
+		expect(stripAnsi(configuredAgy.render(120)[1])).toContain("12.3%/50k (auto)");
 	});
 });
