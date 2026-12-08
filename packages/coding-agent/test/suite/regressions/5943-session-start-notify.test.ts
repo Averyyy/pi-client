@@ -40,12 +40,14 @@ type LoadedResourcesContext = {
 
 type RebindContext = {
 	unsubscribe?: () => void;
+	session: { getAntigravitySubagents(): readonly unknown[] };
 	applyRuntimeSettings: () => void;
 	programStatus: { reset(): void };
 	renderCurrentSessionState: () => void;
 	bindCurrentSessionExtensions: () => Promise<void>;
 	subscribeToAgent: () => void;
 	updateAvailableProviderCount: () => Promise<void>;
+	syncAntigravitySubagentWidget: (subagents: readonly unknown[]) => void;
 	updateEditorBorderColor: () => void;
 	updateTerminalTitle: () => void;
 };
@@ -254,6 +256,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				session: harness.session,
 				applyRuntimeSettings: () => events.push("apply"),
 				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
@@ -266,6 +269,7 @@ describe("regression #5943: session_start transient UI", () => {
 				},
 				subscribeToAgent: () => events.push("subscribe"),
 				updateAvailableProviderCount: async () => {},
+				syncAntigravitySubagentWidget: () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
 			};
@@ -296,6 +300,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				session: harness.session,
 				applyRuntimeSettings: () => {},
 				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
@@ -316,6 +321,7 @@ describe("regression #5943: session_start transient UI", () => {
 					});
 				},
 				updateAvailableProviderCount: async () => {},
+				syncAntigravitySubagentWidget: () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
 			};
@@ -349,6 +355,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				session: harness.session,
 				applyRuntimeSettings: () => {},
 				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
@@ -369,6 +376,7 @@ describe("regression #5943: session_start transient UI", () => {
 					});
 				},
 				updateAvailableProviderCount: async () => {},
+				syncAntigravitySubagentWidget: () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
 			};
