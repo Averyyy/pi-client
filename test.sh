@@ -83,10 +83,7 @@ for name in CI GITHUB_ACTIONS; do
 	[[ -z "$value" ]] || test_env+=("$name=$value")
 done
 
+# Arguments replace the command run in the isolated environment (CI runs one suite: scripts/test-suite.sh <suite>).
+[[ $# -gt 0 ]] || set -- npm test
 echo "Running tests without API keys in isolated home: $test_root/home"
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [[ "$NODE_MAJOR" != "26" ]]; then
-    echo "test.sh requires Node 26; current node is $(node -v)"
-    exit 1
-fi
-env -i "${test_env[@]}" npm test
+env -i "${test_env[@]}" "$@"

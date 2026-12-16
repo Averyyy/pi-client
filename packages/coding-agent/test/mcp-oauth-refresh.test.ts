@@ -82,18 +82,18 @@ describe("MCP OAuth refresh", () => {
 	it("cancels a sign-in that waits for another process's refresh", async () => {
 		const { server, lockDir, process } = await signedIn();
 		let release = () => {};
-		let locked = () => {};
+		let acquired = () => {};
 		const lockTaken = new Promise<void>((resolve) => {
-			locked = resolve;
+			acquired = resolve;
 		});
 		const held = process().store.withRefreshLock(
 			() =>
 				new Promise<void>((resolve) => {
 					release = resolve;
-					locked();
+					acquired();
 				}),
 		);
-		// Taking the lock is asynchronous: under load the sign-in could otherwise take it first and refresh.
+		// Without this the sign-in could take the lock first and refresh.
 		await lockTaken;
 		// The sign-in's store, recording its wait for the lock.
 		const store = process().store;

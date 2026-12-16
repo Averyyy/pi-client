@@ -83,6 +83,7 @@ import {
 } from "./antigravity-acp.ts";
 import { AntigravityRuntime } from "./antigravity-runtime.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
+import { PI_GOOGLE_AI_ULTRA_CLIENT } from "./client-identity.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
@@ -289,8 +290,10 @@ export class ModelRuntime implements Models {
 				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
 				: new InMemoryCodingAgentModelsStore());
 		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
-		const builtinProviders = builtinProviderCatalog.builtinProviders();
-		const providers = builtinProviders.map((provider) => {
+		const providers = [
+			...builtinProviderCatalog.builtinProviders(),
+			builtinProviderCatalog.googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT),
+		].map((provider) => {
 			if (provider.refreshModels !== undefined) return provider;
 			// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
 			if (provider.id === "openrouter") {

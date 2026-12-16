@@ -34,15 +34,12 @@ export class PublicModelCatalog {
 	constructor(directory: string, upstreamBaseUrl = "https://pi.dev") {
 		this.directory = directory;
 		this.upstreamBaseUrl = upstreamBaseUrl;
-		const staticProviders = new Set<string>(getBuiltinProviders());
-		this.providers = new Set(
+		const nativeRefreshProviders = new Set(
 			builtinProviders()
-				.filter(
-					(provider) =>
-						staticProviders.has(provider.id) && (!provider.refreshModels || provider.id === "openrouter"),
-				)
+				.filter((provider) => provider.refreshModels !== undefined && provider.id !== "openrouter")
 				.map((provider) => provider.id),
 		);
+		this.providers = new Set(getBuiltinProviders().filter((id) => !nativeRefreshProviders.has(id)));
 	}
 
 	providerIds(): Iterable<string> {

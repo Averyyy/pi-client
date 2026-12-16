@@ -140,6 +140,11 @@ describe("public model catalog", () => {
 	});
 
 	it("rejects non-public providers and unsafe or missing versions without upstream requests", async () => {
+		const providerIds = new Set(catalog.providerIds());
+		expect(providerIds.has("google-ai-ultra")).toBe(true);
+		for (const provider of ["devin", "google-antigravity", "radius"]) {
+			expect(providerIds.has(provider)).toBe(false);
+		}
 		for (const provider of ["devin", "google-antigravity", "radius", "custom", "../openai"]) {
 			await expect(catalog.get(provider, "0.86.0")).rejects.toMatchObject({ status: 404 });
 		}
