@@ -160,13 +160,24 @@ export class AntigravityWorkspace {
 /** Map a path under the agy session root into the Pi workspace; other absolute paths stay as they are. */
 function toWorkspacePath(path: string, root: string, cwd: string): string {
 	const relative = rootRelativePath(path, root);
-	return relative === undefined ? path : join(cwd, ...relative.split("/").filter(Boolean));
+	return relative === undefined ? normalizeAcpPath(path) : join(cwd, ...relative.split("/").filter(Boolean));
+}
+
+/** Strip a leading `/` before a Windows drive letter (e.g. `/C:/foo` -> `C:/foo`) emitted by ACP URIs/paths. */
+export function normalizeAcpPath(rawPath: string): string {
+	return rawPath.replace(/^\/([A-Za-z]:[\\/])/, "$1");
 }
 
 /** `path` relative to `root` with `/` separators (empty for the root itself), or undefined outside `root`. */
 export function rootRelativePath(path: string, root: string): string | undefined {
-	const target = path.replace(/\\/g, "/");
-	const base = root.replace(/\\/g, "/").replace(/\/+$/, "");
+	const target = normalizeAcpPath(path).replace(/\\/g, "/");
+	const base = normalizeAcpPath(root).replace(/\\/g, "/").replace(/\/+$/, "");
+	if (process.platform === "win32") {
+		const targetLower = target.toLowerCase();
+		const baseLower = base.toLowerCase();
+		if (targetLower === baseLower) return "";
+		return targetLower.startsWith(`${baseLower}/`) ? target.slice(base.length + 1) : undefined;
+	}
 	if (target === base) return "";
 	return target.startsWith(`${base}/`) ? target.slice(base.length + 1) : undefined;
 }

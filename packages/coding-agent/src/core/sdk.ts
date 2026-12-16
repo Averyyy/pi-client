@@ -507,6 +507,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					executeTool: (call, assistant, signal, callContext) =>
 						session.executeAntigravityTool(call, assistant, signal, callContext),
 					showToolCall: (display) => session.showAntigravityToolCall(display),
+					showPlan: (plan) => session.showAntigravityPlan(plan),
 					showCompaction: (update) => session.showAntigravityCompaction(update),
 					showSubagent: (event) => session.showAntigravitySubagent(event),
 					updateCommands: (commands) => session.updateAntigravityCommands(commands),

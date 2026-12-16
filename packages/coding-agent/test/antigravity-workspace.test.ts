@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AntigravityWorkspace } from "../src/core/antigravity-workspace.ts";
+import { AntigravityWorkspace, normalizeAcpPath, rootRelativePath } from "../src/core/antigravity-workspace.ts";
 
 describe("AntigravityWorkspace", () => {
 	let cwd: string;
@@ -72,5 +72,11 @@ describe("AntigravityWorkspace", () => {
 		await expect.poll(async () => ((await request("terminal/output")) as { output: string }).output).toContain(cwd);
 		await request("terminal/kill");
 		expect(await request("terminal/wait_for_exit")).toEqual({ exitCode: null, signal: "SIGTERM" });
+	});
+
+	it("normalizes Windows URI-prefixed drive paths emitted by agy ACP", () => {
+		expect(normalizeAcpPath("/C:/Users/Avery/file.txt")).toBe("C:/Users/Avery/file.txt");
+		expect(normalizeAcpPath("/srv/agy/file.txt")).toBe("/srv/agy/file.txt");
+		expect(rootRelativePath("/C:/Users/Avery/repo/src/a.ts", "C:\\Users\\Avery\\repo")).toBe("src/a.ts");
 	});
 });

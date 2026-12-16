@@ -20,7 +20,20 @@ export {
 	readAntigravityCatalog,
 	readAntigravityModels,
 } from "./core/antigravity-acp.ts";
+export type {
+	AntigravityNormalizedCall,
+	AntigravityToolCategory,
+} from "./core/antigravity-acp-protocol.ts";
 export type { AntigravityInstructions } from "./core/antigravity-instructions.ts";
+export {
+	ANTIGRAVITY_NATIVE_TOOLS_CUSTOM_TYPE,
+	type AntigravityNativeToolsEntryData,
+	type AntigravityPlanSnapshot,
+	type AntigravityPlanStep,
+	type AntigravityPlanStepStatus,
+	type AntigravityToolDisplay,
+	isAntigravityNativeToolsEntryData,
+} from "./core/antigravity-native-tools.ts";
 export {
 	type AcpCompactionUpdate,
 	type AntigravityClient,
@@ -31,7 +44,12 @@ export {
 	latestAntigravityReplyDigest,
 	normalizeSavedState,
 } from "./core/antigravity-runtime.ts";
-export type { AntigravitySubagentEvent, AntigravitySubagentSnapshot } from "./core/antigravity-subagents.ts";
+export {
+	type AntigravitySubagentEvent,
+	type AntigravitySubagentSnapshot,
+	type AntigravitySubagentTreeNode,
+	buildAntigravitySubagentTree,
+} from "./core/antigravity-subagents.ts";
 export type { AntigravityMcpToolDefinition, AntigravityToolCallContext } from "./core/antigravity-tools.ts";
 
 export type AntigravityCallback =

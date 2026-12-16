@@ -1,12 +1,27 @@
-// Tracks agy's ACP subagent sessions, coalesces text deltas, and applies bounded snapshots.
+// Tracks agy's ACP subagent sessions as a multi-level tree, coalesces deltas, and preserves lossless inner tool state.
 import type { JsonObject } from "@earendil-works/pi-ai";
+import {
+	type AcpToolCallFrame,
+	type AntigravityNormalizedCall,
+	extractNormalizedSessionIds,
+	isJsonObject,
+	mergeToolCallFrame,
+	parseToolCallFrame,
+} from "./antigravity-acp-protocol.ts";
 
 export type AntigravitySubagentStatus = "running" | "completed" | "failed" | "cancelled";
 
 export type AntigravitySubagentEntry =
 	| { kind: "thought"; text: string }
 	| { kind: "text"; text: string }
-	| { kind: "tool"; id: string; title: string; status: "running" | "completed" | "failed"; summary?: string };
+	| {
+			kind: "tool";
+			id: string;
+			title: string;
+			status: "running" | "completed" | "failed";
+			summary?: string;
+			normalized?: AntigravityNormalizedCall;
+	  };
 
 export interface AntigravitySubagentSnapshot {
 	sessionId: string;
@@ -14,13 +29,19 @@ export interface AntigravitySubagentSnapshot {
 	parentToolCallId?: string;
 	title: string;
 	description?: string;
+	role?: string;
+	typeName?: string;
+	model?: string;
+	prompt?: string;
 	status: AntigravitySubagentStatus;
 	startedAt: number;
 	updatedAt: number;
 	finishedAt?: number;
+	durationMs?: number;
 	activeTool?: string;
 	toolCount: number;
 	entries: AntigravitySubagentEntry[];
+	toolCalls?: Record<string, AntigravityNormalizedCall>;
 	finalText?: string;
 	error?: string;
 }
@@ -29,10 +50,15 @@ export type AntigravitySubagentEvent =
 	| {
 			kind: "upsert";
 			sessionId: string;
+			replacesSessionId?: string;
 			parentSessionId: string;
 			parentToolCallId?: string;
 			title: string;
 			description?: string;
+			role?: string;
+			typeName?: string;
+			model?: string;
+			prompt?: string;
 			status: AntigravitySubagentStatus;
 			timestamp: number;
 			finalText?: string;
@@ -52,8 +78,15 @@ export type AntigravitySubagentEvent =
 			title?: string;
 			status: "running" | "completed" | "failed";
 			summary?: string;
+			normalized?: AntigravityNormalizedCall;
 			timestamp: number;
 	  };
+
+export interface AntigravitySubagentTreeNode {
+	snapshot: AntigravitySubagentSnapshot;
+	depth: number;
+	children: AntigravitySubagentTreeNode[];
+}
 
 const DEFAULT_COALESCE_MS = 50;
 const MAX_SUBAGENT_ENTRIES = 200;
@@ -67,6 +100,54 @@ interface PendingAppend {
 	timestamp: number;
 }
 
+/** Build a cycle-safe hierarchical tree from flat `AntigravitySubagentSnapshot` records. */
+export function buildAntigravitySubagentTree(
+	snapshots: readonly AntigravitySubagentSnapshot[],
+): AntigravitySubagentTreeNode[] {
+	const byId = new Map<string, AntigravitySubagentSnapshot>();
+	for (const snapshot of snapshots) byId.set(snapshot.sessionId, snapshot);
+
+	const childrenByParent = new Map<string, AntigravitySubagentSnapshot[]>();
+	const roots: AntigravitySubagentSnapshot[] = [];
+	for (const snapshot of snapshots) {
+		const hasKnownParent = snapshot.parentSessionId !== snapshot.sessionId && byId.has(snapshot.parentSessionId);
+		if (hasKnownParent) {
+			const list = childrenByParent.get(snapshot.parentSessionId);
+			if (list) list.push(snapshot);
+			else childrenByParent.set(snapshot.parentSessionId, [snapshot]);
+		} else {
+			roots.push(snapshot);
+		}
+	}
+
+	const visited = new Set<string>();
+	const buildNode = (snapshot: AntigravitySubagentSnapshot, depth: number): AntigravitySubagentTreeNode => {
+		visited.add(snapshot.sessionId);
+		const rawChildren = childrenByParent.get(snapshot.sessionId) ?? [];
+		const children: AntigravitySubagentTreeNode[] = [];
+		for (const child of rawChildren) {
+			if (!visited.has(child.sessionId)) {
+				children.push(buildNode(child, depth + 1));
+			}
+		}
+		return { snapshot, depth, children };
+	};
+
+	const tree: AntigravitySubagentTreeNode[] = [];
+	for (const root of roots) {
+		if (!visited.has(root.sessionId)) {
+			tree.push(buildNode(root, 0));
+		}
+	}
+	// Surface any disconnected cycle members deterministically instead of dropping them.
+	for (const snapshot of snapshots) {
+		if (!visited.has(snapshot.sessionId)) {
+			tree.push(buildNode(snapshot, 0));
+		}
+	}
+	return tree;
+}
+
 /** Apply one incremental subagent event into a snapshot map while keeping memory bounded. */
 export function applyAntigravitySubagentEvent(
 	map: Map<string, AntigravitySubagentSnapshot>,
@@ -74,19 +155,34 @@ export function applyAntigravitySubagentEvent(
 ): void {
 	switch (event.kind) {
 		case "upsert": {
-			const existing = map.get(event.sessionId);
+			let replaced: AntigravitySubagentSnapshot | undefined;
+			if (event.replacesSessionId && event.replacesSessionId !== event.sessionId) {
+				replaced = map.get(event.replacesSessionId);
+				if (replaced) map.delete(event.replacesSessionId);
+			}
+			const existing = map.get(event.sessionId) ?? replaced;
 			if (existing) {
+				if (replaced && !map.has(event.sessionId)) {
+					existing.sessionId = event.sessionId;
+					map.set(event.sessionId, existing);
+				}
 				if (event.parentSessionId) existing.parentSessionId = event.parentSessionId;
 				if (event.parentToolCallId) existing.parentToolCallId = event.parentToolCallId;
 				if (event.title) existing.title = event.title;
 				if (event.description !== undefined) existing.description = event.description;
+				if (event.role !== undefined) existing.role = event.role;
+				if (event.typeName !== undefined) existing.typeName = event.typeName;
+				if (event.model !== undefined) existing.model = event.model;
+				if (event.prompt !== undefined) existing.prompt = event.prompt;
 				existing.status = event.status;
 				existing.updatedAt = event.timestamp;
 				if (event.status !== "running") {
 					existing.finishedAt ??= event.timestamp;
+					existing.durationMs = Math.max(0, existing.finishedAt - existing.startedAt);
 					existing.activeTool = undefined;
 				} else {
 					existing.finishedAt = undefined;
+					existing.durationMs = undefined;
 				}
 				if (event.error !== undefined) existing.error = event.error;
 				if (event.finalText !== undefined) existing.finalText = event.finalText;
@@ -101,10 +197,14 @@ export function applyAntigravitySubagentEvent(
 				...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
 				title: event.title || "Subagent",
 				...(event.description !== undefined ? { description: event.description } : {}),
+				...(event.role !== undefined ? { role: event.role } : {}),
+				...(event.typeName !== undefined ? { typeName: event.typeName } : {}),
+				...(event.model !== undefined ? { model: event.model } : {}),
+				...(event.prompt !== undefined ? { prompt: event.prompt } : {}),
 				status: event.status,
 				startedAt: event.timestamp,
 				updatedAt: event.timestamp,
-				...(event.status !== "running" ? { finishedAt: event.timestamp } : {}),
+				...(event.status !== "running" ? { finishedAt: event.timestamp, durationMs: 0 } : {}),
 				toolCount: 0,
 				entries: [],
 				...(event.finalText !== undefined ? { finalText: event.finalText } : {}),
@@ -126,13 +226,17 @@ export function applyAntigravitySubagentEvent(
 				const lastText = snapshot.entries.at(-1);
 				if (lastText?.kind === "text") snapshot.finalText = lastText.text;
 			}
-			trimSubagentEntries(snapshot.entries);
+			trimSubagentEntries(snapshot);
 			return;
 		}
 		case "tool": {
 			const snapshot = map.get(event.sessionId);
 			if (!snapshot) return;
 			snapshot.updatedAt = event.timestamp;
+			if (event.normalized) {
+				snapshot.toolCalls ??= {};
+				snapshot.toolCalls[event.id] = event.normalized;
+			}
 			const existingTool = snapshot.entries.find(
 				(entry): entry is Extract<AntigravitySubagentEntry, { kind: "tool" }> =>
 					entry.kind === "tool" && entry.id === event.id,
@@ -141,6 +245,7 @@ export function applyAntigravitySubagentEvent(
 				if (event.title) existingTool.title = event.title;
 				existingTool.status = event.status;
 				if (event.summary !== undefined) existingTool.summary = event.summary;
+				if (event.normalized !== undefined) existingTool.normalized = event.normalized;
 			} else {
 				snapshot.toolCount++;
 				snapshot.entries.push({
@@ -149,8 +254,9 @@ export function applyAntigravitySubagentEvent(
 					title: event.title || "Tool",
 					status: event.status,
 					...(event.summary !== undefined ? { summary: event.summary } : {}),
+					...(event.normalized !== undefined ? { normalized: event.normalized } : {}),
 				});
-				trimSubagentEntries(snapshot.entries);
+				trimSubagentEntries(snapshot);
 			}
 			snapshot.activeTool = snapshot.entries.findLast(
 				(entry): entry is Extract<AntigravitySubagentEntry, { kind: "tool" }> =>
@@ -169,9 +275,13 @@ function lastTextEntry(entries: readonly AntigravitySubagentEntry[]): string | u
 	return undefined;
 }
 
-function trimSubagentEntries(entries: AntigravitySubagentEntry[]): void {
+function trimSubagentEntries(snapshot: AntigravitySubagentSnapshot): void {
+	const entries = snapshot.entries;
 	while (entries.length > MAX_SUBAGENT_ENTRIES) {
-		entries.shift();
+		const removed = entries.shift();
+		if (removed?.kind === "tool" && snapshot.toolCalls) {
+			delete snapshot.toolCalls[removed.id];
+		}
 	}
 	let totalChars = 0;
 	for (const entry of entries) {
@@ -180,8 +290,12 @@ function trimSubagentEntries(entries: AntigravitySubagentEntry[]): void {
 	}
 	while (totalChars > MAX_SUBAGENT_TEXT_CHARS && entries.length > 1) {
 		const removed = entries.shift()!;
-		if (removed.kind === "tool") totalChars -= removed.title.length + (removed.summary?.length ?? 0);
-		else totalChars -= removed.text.length;
+		if (removed.kind === "tool") {
+			totalChars -= removed.title.length + (removed.summary?.length ?? 0);
+			if (snapshot.toolCalls) delete snapshot.toolCalls[removed.id];
+		} else {
+			totalChars -= removed.text.length;
+		}
 	}
 	if (totalChars > MAX_SUBAGENT_TEXT_CHARS && entries.length === 1) {
 		const only = entries[0];
@@ -191,12 +305,13 @@ function trimSubagentEntries(entries: AntigravitySubagentEntry[]): void {
 	}
 }
 
-/** Collects `subagent_update` and child-session `session/update` notifications from agy. */
+/** Collects `subagent_update`, `invoke_subagent`, `<childId>:<callId>` tool frames, and child-session `session/update` notifications. */
 export class AntigravitySubagentTracker {
 	private readonly rootSessionId: string;
 	private readonly onEvent: (event: AntigravitySubagentEvent) => void;
 	private readonly coalesceMs: number;
 	private readonly snapshots = new Map<string, AntigravitySubagentSnapshot>();
+	private readonly provisionalIds = new Set<string>();
 	private pendingAppend: PendingAppend | undefined;
 	private coalesceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -212,6 +327,11 @@ export class AntigravitySubagentTracker {
 
 	hasSession(sessionId: string): boolean {
 		return sessionId !== this.rootSessionId && this.snapshots.has(sessionId);
+	}
+
+	/** Return all currently known child/grandchild session IDs for wire prefix splitting. */
+	getKnownSessionIds(): Set<string> {
+		return new Set(this.snapshots.keys());
 	}
 
 	get(sessionId: string): AntigravitySubagentSnapshot | undefined {
@@ -230,19 +350,176 @@ export class AntigravitySubagentTracker {
 		parentSessionId = this.rootSessionId,
 	): void {
 		if (!childSessionId || childSessionId === this.rootSessionId) return;
+		const provisional = this.provisionalIds.has(parentToolCallId) ? this.snapshots.get(parentToolCallId) : undefined;
 		const existing = this.snapshots.get(childSessionId);
-		if (existing?.parentToolCallId === parentToolCallId && (!fallbackTitle || existing.title !== "Subagent")) {
+		if (
+			existing?.parentToolCallId === parentToolCallId &&
+			!provisional &&
+			(!fallbackTitle || existing.title !== "Subagent")
+		) {
 			return;
 		}
+		if (provisional) this.provisionalIds.delete(parentToolCallId);
+		const title =
+			existing?.title && existing.title !== "Subagent"
+				? existing.title
+				: provisional?.title && provisional.title !== "Subagent"
+					? provisional.title
+					: fallbackTitle || "Subagent";
 		this.emitImmediate({
 			kind: "upsert",
 			sessionId: childSessionId,
-			parentSessionId: existing?.parentSessionId ?? parentSessionId,
+			...(provisional ? { replacesSessionId: parentToolCallId } : {}),
+			parentSessionId: existing?.parentSessionId ?? provisional?.parentSessionId ?? parentSessionId,
 			parentToolCallId,
-			title: existing?.title && existing.title !== "Subagent" ? existing.title : fallbackTitle || "Subagent",
-			...(existing?.description !== undefined ? { description: existing.description } : {}),
-			status: existing?.status ?? "running",
+			title,
+			...((existing?.description ?? provisional?.description)
+				? { description: existing?.description ?? provisional?.description }
+				: {}),
+			...((existing?.role ?? provisional?.role) ? { role: existing?.role ?? provisional?.role } : {}),
+			...((existing?.typeName ?? provisional?.typeName)
+				? { typeName: existing?.typeName ?? provisional?.typeName }
+				: {}),
+			...((existing?.model ?? provisional?.model) ? { model: existing?.model ?? provisional?.model } : {}),
+			...((existing?.prompt ?? provisional?.prompt) ? { prompt: existing?.prompt ?? provisional?.prompt } : {}),
+			status: existing?.status ?? provisional?.status ?? "running",
 			timestamp: Date.now(),
+		});
+	}
+
+	/** Register or enrich a subagent node from a normalized `invoke_subagent` tool call. */
+	registerInvokeToolCall(parentSessionId: string, call: AntigravityNormalizedCall): void {
+		const rawInput = isJsonObject(call.rawInput) ? call.rawInput : undefined;
+		const role = firstNonEmptyString(rawInput?.Role, rawInput?.role);
+		const typeName = firstNonEmptyString(rawInput?.TypeName, rawInput?.typeName, rawInput?.type);
+		const model = firstNonEmptyString(rawInput?.Model, rawInput?.model);
+		const prompt = firstNonEmptyString(rawInput?.Prompt, rawInput?.prompt);
+		const targetSessionId = call.subagentSessionId;
+
+		if (targetSessionId && targetSessionId !== this.rootSessionId) {
+			const provisional = this.provisionalIds.has(call.toolCallId) ? this.snapshots.get(call.toolCallId) : undefined;
+			if (provisional) this.provisionalIds.delete(call.toolCallId);
+			const existing = this.snapshots.get(targetSessionId);
+			const title =
+				firstNonEmptyString(
+					role,
+					existing?.title !== "Subagent" ? existing?.title : undefined,
+					call.title,
+					typeName,
+				) ?? "Subagent";
+			const nextStatus =
+				existing?.status && existing.status !== "running"
+					? existing.status
+					: call.status === "failed"
+						? "failed"
+						: "running";
+			this.emitImmediate({
+				kind: "upsert",
+				sessionId: targetSessionId,
+				...(provisional ? { replacesSessionId: call.toolCallId } : {}),
+				parentSessionId: existing?.parentSessionId ?? parentSessionId,
+				parentToolCallId: call.toolCallId,
+				title,
+				...(role !== undefined ? { role } : {}),
+				...(typeName !== undefined ? { typeName } : {}),
+				...(model !== undefined ? { model } : {}),
+				...(prompt !== undefined ? { prompt } : {}),
+				status: nextStatus,
+				timestamp: call.updatedAt,
+			});
+			return;
+		}
+
+		// Provisional entry keyed by toolCallId until agy emits a real child sessionId.
+		const existing = this.snapshots.get(call.toolCallId);
+		this.provisionalIds.add(call.toolCallId);
+		const title =
+			firstNonEmptyString(
+				role,
+				existing?.title !== "Subagent" ? existing?.title : undefined,
+				typeName,
+				call.title,
+			) ?? "Subagent";
+		const status: AntigravitySubagentStatus =
+			existing?.status && existing.status !== "running"
+				? existing.status
+				: call.status === "failed"
+					? "failed"
+					: "running";
+		this.emitImmediate({
+			kind: "upsert",
+			sessionId: call.toolCallId,
+			parentSessionId,
+			parentToolCallId: call.toolCallId,
+			title,
+			...(role !== undefined ? { role } : {}),
+			...(typeName !== undefined ? { typeName } : {}),
+			...(model !== undefined ? { model } : {}),
+			...(prompt !== undefined ? { prompt } : {}),
+			status,
+			timestamp: call.updatedAt,
+		});
+	}
+
+	/** Apply one `<childSessionId>:<innerToolCallId>` frame routed over the parent ACP stream by agy. */
+	applyChildToolFrame(childSessionId: string, frame: AcpToolCallFrame): void {
+		if (!childSessionId || childSessionId === this.rootSessionId) return;
+		if (!this.snapshots.has(childSessionId)) {
+			// If exactly one unlinked provisional invoke_subagent exists, adopt it cleanly.
+			const soleProvisional = this.provisionalIds.size === 1 ? [...this.provisionalIds][0] : undefined;
+			const provisional = soleProvisional ? this.snapshots.get(soleProvisional) : undefined;
+			if (provisional && soleProvisional) {
+				this.provisionalIds.delete(soleProvisional);
+				this.emitImmediate({
+					kind: "upsert",
+					sessionId: childSessionId,
+					replacesSessionId: soleProvisional,
+					parentSessionId: provisional.parentSessionId,
+					...(provisional.parentToolCallId ? { parentToolCallId: provisional.parentToolCallId } : {}),
+					title: provisional.title,
+					...(provisional.role ? { role: provisional.role } : {}),
+					...(provisional.typeName ? { typeName: provisional.typeName } : {}),
+					...(provisional.model ? { model: provisional.model } : {}),
+					...(provisional.prompt ? { prompt: provisional.prompt } : {}),
+					status: "running",
+					timestamp: Date.now(),
+				});
+			} else {
+				this.emitImmediate({
+					kind: "upsert",
+					sessionId: childSessionId,
+					parentSessionId: this.rootSessionId,
+					title: `Subagent ${childSessionId.slice(0, 8)}`,
+					status: "running",
+					timestamp: Date.now(),
+				});
+			}
+		}
+
+		const snapshot = this.snapshots.get(childSessionId);
+		const innerFrame: AcpToolCallFrame = {
+			...frame,
+			toolCallId: frame.innerToolCallId,
+			wireChildSessionId: childSessionId,
+		};
+		const prevCall = snapshot?.toolCalls?.[innerFrame.toolCallId];
+		const now = Date.now();
+		const merged = mergeToolCallFrame(prevCall, innerFrame, now);
+		for (const grandChildId of extractNormalizedSessionIds(merged.content)) {
+			this.linkToolCall(merged.toolCallId, grandChildId, merged.title ?? merged.toolName, childSessionId);
+		}
+		const toolStatus =
+			merged.status === "completed" ? "completed" : merged.status === "failed" ? "failed" : "running";
+		const summary = extractToolSummaryFromCall(merged);
+		this.emitImmediate({
+			kind: "tool",
+			sessionId: childSessionId,
+			id: merged.toolCallId,
+			title: merged.title ?? merged.toolName,
+			status: toolStatus,
+			...(summary !== undefined ? { summary } : {}),
+			normalized: merged,
+			timestamp: now,
 		});
 	}
 
@@ -253,18 +530,29 @@ export class AntigravitySubagentTracker {
 			const childId = firstNonEmptyString(update.subagentSessionId, update.sessionId);
 			if (!childId || childId === this.rootSessionId) return false;
 			const existing = this.snapshots.get(childId);
+			const parentSessionId = firstNonEmptyString(update.parentSessionId) ?? existing?.parentSessionId ?? sessionId;
+			const parentToolCallId = firstNonEmptyString(update.parentToolCallId) ?? existing?.parentToolCallId;
+			const role = firstNonEmptyString(update.role, existing?.role);
+			const typeName = firstNonEmptyString(update.typeName, existing?.typeName);
+			const model = firstNonEmptyString(update.model, existing?.model);
+			const prompt = firstNonEmptyString(update.prompt, existing?.prompt);
 			const title = firstNonEmptyString(update.title, update.role, update.name, existing?.title) ?? "Subagent";
 			const description = typeof update.description === "string" ? update.description : existing?.description;
 			const status = parseSubagentStatus(update.state ?? update.status, existing?.status ?? "running");
 			const error = typeof update.error === "string" ? update.error : undefined;
 			const finalText = firstNonEmptyString(update.finalText, update.summary);
+			this.provisionalIds.delete(childId);
 			this.emitImmediate({
 				kind: "upsert",
 				sessionId: childId,
-				parentSessionId: sessionId,
-				...(existing?.parentToolCallId ? { parentToolCallId: existing.parentToolCallId } : {}),
+				parentSessionId,
+				...(parentToolCallId ? { parentToolCallId } : {}),
 				title,
 				...(description !== undefined ? { description } : {}),
+				...(role !== undefined ? { role } : {}),
+				...(typeName !== undefined ? { typeName } : {}),
+				...(model !== undefined ? { model } : {}),
+				...(prompt !== undefined ? { prompt } : {}),
 				status,
 				timestamp: Date.now(),
 				...(finalText !== undefined ? { finalText } : {}),
@@ -284,19 +572,31 @@ export class AntigravitySubagentTracker {
 		}
 
 		if (updateType === "tool_call" || updateType === "tool_call_update") {
-			const toolCallId = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-			if (!toolCallId) return true;
-			const title = firstNonEmptyString(update.title, update.name, update.kind);
-			const status = update.status === "completed" ? "completed" : update.status === "failed" ? "failed" : "running";
-			const summary = extractToolSummary(update);
+			const frame = parseToolCallFrame(update, this.getKnownSessionIds());
+			if (!frame) return true;
+			if (frame.wireChildSessionId && frame.wireChildSessionId !== sessionId) {
+				this.linkToolCall(frame.innerToolCallId, frame.wireChildSessionId, frame.title ?? frame.name, sessionId);
+				this.applyChildToolFrame(frame.wireChildSessionId, frame);
+				return true;
+			}
+			const snapshot = this.snapshots.get(sessionId);
+			const prevCall = snapshot?.toolCalls?.[frame.innerToolCallId];
+			const now = Date.now();
+			const merged = mergeToolCallFrame(prevCall, frame, now);
+			for (const grandChildId of extractNormalizedSessionIds(merged.content)) {
+				this.linkToolCall(merged.toolCallId, grandChildId, merged.title ?? merged.toolName, sessionId);
+			}
+			const status = merged.status === "completed" ? "completed" : merged.status === "failed" ? "failed" : "running";
+			const summary = extractToolSummaryFromCall(merged);
 			this.emitImmediate({
 				kind: "tool",
 				sessionId,
-				id: toolCallId,
-				...(title ? { title } : {}),
+				id: merged.toolCallId,
+				title: merged.title ?? merged.toolName,
 				status,
 				...(summary !== undefined ? { summary } : {}),
-				timestamp: Date.now(),
+				normalized: merged,
+				timestamp: now,
 			});
 			return true;
 		}
@@ -335,6 +635,10 @@ export class AntigravitySubagentTracker {
 				...(snapshot.parentToolCallId ? { parentToolCallId: snapshot.parentToolCallId } : {}),
 				title: snapshot.title,
 				...(snapshot.description !== undefined ? { description: snapshot.description } : {}),
+				...(snapshot.role !== undefined ? { role: snapshot.role } : {}),
+				...(snapshot.typeName !== undefined ? { typeName: snapshot.typeName } : {}),
+				...(snapshot.model !== undefined ? { model: snapshot.model } : {}),
+				...(snapshot.prompt !== undefined ? { prompt: snapshot.prompt } : {}),
 				status,
 				timestamp: now,
 				...(error !== undefined ? { error } : {}),
@@ -400,23 +704,18 @@ function parseSubagentStatus(value: unknown, fallback: AntigravitySubagentStatus
 	}
 }
 
-function extractToolSummary(update: JsonObject): string | undefined {
-	const content = update.content;
-	if (Array.isArray(content)) {
-		for (const item of content) {
-			if (typeof item !== "object" || item === null) continue;
-			const block = item as { type?: unknown; path?: unknown; content?: { type?: unknown; text?: unknown } };
-			if (block.type === "diff" && typeof block.path === "string") {
-				return clipSummary(`Changed ${block.path}`);
-			}
-			if (block.type === "content" && block.content?.type === "text" && typeof block.content.text === "string") {
-				const trimmed = block.content.text.trim();
-				if (trimmed) return clipSummary(trimmed);
-			}
+function extractToolSummaryFromCall(call: AntigravityNormalizedCall): string | undefined {
+	for (const block of call.content) {
+		if (block.type === "diff") {
+			return clipSummary(`Changed ${block.path}`);
+		}
+		if (block.type === "content" && block.content.type === "text" && typeof block.content.text === "string") {
+			const trimmed = block.content.text.trim();
+			if (trimmed) return clipSummary(trimmed);
 		}
 	}
-	if (update.rawOutput !== undefined) {
-		const raw = typeof update.rawOutput === "string" ? update.rawOutput : JSON.stringify(update.rawOutput);
+	if (call.rawOutput !== undefined) {
+		const raw = typeof call.rawOutput === "string" ? call.rawOutput : JSON.stringify(call.rawOutput);
 		if (raw) return clipSummary(raw);
 	}
 	return undefined;

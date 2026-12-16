@@ -1271,7 +1271,7 @@ describe("Antigravity ACP", () => {
 				(event.type === "tool_execution_start" ||
 					event.type === "tool_execution_update" ||
 					event.type === "tool_execution_end") &&
-				(event.toolName === "read" || event.toolName.startsWith("agy_"))
+				(event.toolName === "read" || event.toolName === "search")
 			) {
 				nativeRows.push([event.type, event.toolName]);
 			}
@@ -1360,8 +1360,8 @@ describe("Antigravity ACP", () => {
 				["tool_execution_start", "read"],
 				["tool_execution_update", "read"],
 				["tool_execution_end", "read"],
-				["tool_execution_start", "agy_search"],
-				["tool_execution_end", "agy_search"],
+				["tool_execution_start", "search"],
+				["tool_execution_end", "search"],
 			]);
 			// The transcript records agy's read as Pi's read, and its search, which no Pi tool describes, as a note.
 			const replyContent = SessionManager.open(manager.getSessionFile()!, cwd)
@@ -1373,7 +1373,7 @@ describe("Antigravity ACP", () => {
 				expect.objectContaining({ type: "toolCall", name: "read", arguments: { path: "notes.txt", offset: 1 } }),
 			);
 			expect(replyContent).toContainEqual({ type: "text", text: '[Antigravity ran: Search for TODO]\n{"hits":1}' });
-			expect(replyContent).not.toContainEqual(expect.objectContaining({ name: "agy_search" }));
+			expect(replyContent).not.toContainEqual(expect.objectContaining({ name: "search" }));
 			select.mockImplementationOnce(async (_title, options) => options[1]).mockResolvedValueOnce("Submit answers");
 			await session.prompt("native-choice");
 			expect(trace()).toContainEqual(
@@ -1728,7 +1728,7 @@ describe("Antigravity ACP", () => {
 			const bash = { name: "bash", arguments: { command: expect.stringContaining(" -e 'process.stdout.write(") } };
 			expect(reply.content).toContainEqual(expect.objectContaining(bash));
 			expect(displays.map((display) => [display.type, display.toolCall.name])).toEqual([
-				["start", "agy_execute"],
+				["start", "execute"],
 				["update", "bash"],
 				["end", "bash"],
 			]);

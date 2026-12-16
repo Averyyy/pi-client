@@ -1,46 +1,59 @@
 import { describe, expect, it } from "vitest";
-import { AntigravityNativeTools } from "../src/core/antigravity-native-tools.ts";
+import { AntigravityNativeTools, AntigravityPlanReducer } from "../src/core/antigravity-native-tools.ts";
 
 describe("AntigravityNativeTools", () => {
 	it("records a read of one location as Pi's read, relative to the workspace", () => {
-		const tools = new AntigravityNativeTools("/w");
-		expect(
-			tools.apply({
-				sessionUpdate: "tool_call",
-				toolCallId: "call-1",
-				title: "Read notes",
-				kind: "read",
-				status: "pending",
-				locations: [{ path: "/w/docs/notes.txt", line: 5 }],
-			}),
-		).toEqual({
-			display: {
-				type: "start",
-				toolCall: {
-					type: "toolCall",
-					id: "call-1",
-					name: "read",
-					arguments: { path: "docs/notes.txt", offset: 5 },
-				},
+		let now = 100;
+		const tools = new AntigravityNativeTools("/w", undefined, () => {
+			now += 50;
+			return now;
+		});
+		const start = tools.apply({
+			sessionUpdate: "tool_call",
+			toolCallId: "call-1",
+			title: "Read notes",
+			kind: "read",
+			status: "pending",
+			locations: [{ path: "/w/docs/notes.txt", line: 5 }],
+		});
+		expect(start.display).toMatchObject({
+			type: "start",
+			toolCall: {
+				type: "toolCall",
+				id: "call-1",
+				name: "read",
+				arguments: { path: "docs/notes.txt", offset: 5 },
 			},
 		});
 		const toolCall = {
-			type: "toolCall",
+			type: "toolCall" as const,
 			id: "call-1",
 			name: "read",
 			arguments: { path: "docs/notes.txt", offset: 5 },
 		};
-		const result = { content: [{ type: "text", text: "line five" }], details: {} };
-		expect(
-			tools.apply({
-				sessionUpdate: "tool_call_update",
-				toolCallId: "call-1",
-				status: "completed",
-				content: [{ type: "content", content: { type: "text", text: "line five" } }],
-			}),
-		).toEqual({
-			display: { type: "end", toolCall, started: true, result, isError: false },
-			record: { type: "tool", outcome: { toolCall, result, isError: false } },
+		const end = tools.apply({
+			sessionUpdate: "tool_call_update",
+			toolCallId: "call-1",
+			status: "completed",
+			content: [{ type: "content", content: { type: "text", text: "line five" } }],
+		});
+		expect(end).toMatchObject({
+			display: {
+				type: "end",
+				toolCall,
+				started: true,
+				durationMs: 50,
+				result: { content: [{ type: "text", text: "line five" }] },
+				isError: false,
+			},
+			record: {
+				type: "tool",
+				outcome: {
+					toolCall,
+					result: { content: [{ type: "text", text: "line five" }] },
+					isError: false,
+				},
+			},
 		});
 	});
 
@@ -106,14 +119,22 @@ describe("AntigravityNativeTools", () => {
 		});
 	});
 
-	it("records calls ACP does not describe exactly as notes, so no model sees an agy tool", () => {
+	it("keeps canonical names and full rawInput for non-Pi calls instead of flattening to agy_other", () => {
 		const tools = new AntigravityNativeTools("/w");
 		expect(
-			tools.apply({ sessionUpdate: "tool_call", toolCallId: "s", title: "Search for foo", kind: "search" }),
-		).toEqual({
+			tools.apply({
+				sessionUpdate: "tool_call",
+				toolCallId: "s",
+				name: "search_web",
+				title: "Search for foo",
+				kind: "search",
+				rawInput: { query: "foo" },
+			}),
+		).toMatchObject({
 			display: {
 				type: "start",
-				toolCall: { type: "toolCall", id: "s", name: "agy_search", arguments: { title: "Search for foo" } },
+				toolCall: { type: "toolCall", id: "s", name: "search_web", arguments: { query: "foo" } },
+				normalized: { category: "search", toolName: "search_web", rawInput: { query: "foo" } },
 			},
 		});
 		expect(
@@ -124,10 +145,10 @@ describe("AntigravityNativeTools", () => {
 				rawOutput: { hits: 3 },
 			}),
 		).toMatchObject({
-			display: { type: "end", toolCall: { name: "agy_search" } },
+			display: { type: "end", toolCall: { name: "search_web" } },
 			record: { type: "note", text: '[Antigravity ran: Search for foo]\n{"hits":3}' },
 		});
-		// A command agy ran without Pi's terminal names no command Pi can record.
+		// A command without Pi's terminal and without CommandLine stays unmapped `execute` without inventing bash.
 		expect(
 			tools.apply({
 				sessionUpdate: "tool_call",
@@ -136,7 +157,10 @@ describe("AntigravityNativeTools", () => {
 				kind: "execute",
 				status: "failed",
 			}),
-		).toMatchObject({ record: { type: "note", text: "[Antigravity failed: Run build]" } });
+		).toMatchObject({
+			display: { toolCall: { name: "execute" } },
+			record: { type: "note", text: "[Antigravity failed: Run build]" },
+		});
 	});
 
 	it("gives every call agy left open a result when its turn ends", () => {
@@ -144,26 +168,39 @@ describe("AntigravityNativeTools", () => {
 		tools.apply({ sessionUpdate: "tool_call", toolCallId: "r", kind: "read", locations: [{ path: "/w/a" }] });
 		tools.apply({ sessionUpdate: "tool_call", toolCallId: "f", title: "Fetch docs", kind: "fetch" });
 		const reason = [{ type: "text", text: "Turn ended" }];
-		expect(tools.finish("Turn ended")).toEqual([
-			{
-				display: {
-					type: "end",
+		const finished = tools.finish("Turn ended");
+		expect(finished[0]).toMatchObject({
+			display: {
+				type: "end",
+				toolCall: { type: "toolCall", id: "r", name: "read", arguments: { path: "a" } },
+				started: true,
+				result: { content: reason },
+				isError: true,
+			},
+			record: {
+				type: "tool",
+				outcome: {
 					toolCall: { type: "toolCall", id: "r", name: "read", arguments: { path: "a" } },
-					started: true,
-					result: { content: reason, details: {} },
+					result: { content: reason },
 					isError: true,
 				},
-				record: {
-					type: "tool",
-					outcome: {
-						toolCall: { type: "toolCall", id: "r", name: "read", arguments: { path: "a" } },
-						result: { content: reason, details: {} },
-						isError: true,
-					},
-				},
 			},
-			expect.objectContaining({ record: { type: "note", text: "[Antigravity failed: Fetch docs]\nTurn ended" } }),
-		]);
+		});
+		expect(finished[1]).toMatchObject({
+			record: { type: "note", text: "[Antigravity failed: Fetch docs]\nTurn ended" },
+		});
 		expect(tools.finish("Turn ended")).toEqual([]);
+	});
+
+	it("deduplicates identical plan steps and clears dirty state on consumeTodoEntries()", () => {
+		const reducer = new AntigravityPlanReducer();
+		expect(reducer.applyPlan(null, [{ content: "Step 1", priority: "high", status: "in_progress" }]).changed).toBe(
+			true,
+		);
+		expect(reducer.applyPlan(null, [{ content: "Step 1", priority: "high", status: "in_progress" }]).changed).toBe(
+			false,
+		);
+		expect(reducer.consumeTodoEntries()).toEqual([{ content: "Step 1", priority: "high", status: "in_progress" }]);
+		expect(reducer.consumeTodoEntries()).toBeUndefined();
 	});
 });

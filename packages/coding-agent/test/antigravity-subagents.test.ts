@@ -4,6 +4,7 @@ import {
 	type AntigravitySubagentSnapshot,
 	AntigravitySubagentTracker,
 	applyAntigravitySubagentEvent,
+	buildAntigravitySubagentTree,
 } from "../src/core/antigravity-subagents.ts";
 
 describe("AntigravitySubagentTracker", () => {
@@ -118,5 +119,28 @@ describe("AntigravitySubagentTracker", () => {
 			0,
 		);
 		expect(totalSize).toBeLessThanOrEqual(64 * 1024);
+	});
+
+	it("builds cycle-safe multi-level subagent trees from flat snapshots", () => {
+		const map = new Map<string, AntigravitySubagentSnapshot>();
+		const tracker = new AntigravitySubagentTracker("root", (ev) => applyAntigravitySubagentEvent(map, ev), 0);
+		tracker.applyUpdate("root", {
+			sessionUpdate: "subagent_update",
+			subagentSessionId: "c1",
+			title: "Child 1",
+			status: "running",
+		});
+		tracker.applyUpdate("c1", {
+			sessionUpdate: "subagent_update",
+			subagentSessionId: "g1",
+			title: "Grandchild 1",
+			status: "running",
+		});
+		const tree = buildAntigravitySubagentTree([...map.values()]);
+		expect(tree).toHaveLength(1);
+		expect(tree[0]!.depth).toBe(0);
+		expect(tree[0]!.children).toHaveLength(1);
+		expect(tree[0]!.children[0]!.depth).toBe(1);
+		expect(tree[0]!.children[0]!.snapshot.sessionId).toBe("g1");
 	});
 });

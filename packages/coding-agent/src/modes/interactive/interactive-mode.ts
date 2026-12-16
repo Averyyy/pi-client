@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
+import type { AuthEvent, AuthPrompt, JsonObject } from "@earendil-works/pi-ai";
 import {
 	type AssistantMessage,
 	type ImageContent,
@@ -57,6 +57,13 @@ import {
 import chalk from "chalk";
 import { spawn } from "child_process";
 import {
+	ANTIGRAVITY_NATIVE_TOOLS_CUSTOM_TYPE,
+	type AntigravityNormalizedCall,
+	type AntigravityPlanSnapshot,
+	type AntigravitySubagentSnapshot,
+	isAntigravityNativeToolsEntryData,
+} from "../../antigravity.ts";
+import {
 	APP_NAME,
 	APP_TITLE,
 	CONFIG_DIR_NAME,
@@ -83,7 +90,7 @@ import {
 	isAntigravityCompactionRecord,
 	parseAntigravitySlashCommand,
 } from "../../core/antigravity-acp.ts";
-import type { AntigravitySubagentSnapshot } from "../../core/antigravity-subagents.ts";
+import { isJsonObject } from "../../core/antigravity-acp-protocol.ts";
 import {
 	CACHE_TTL_MS,
 	type CacheMiss,
@@ -166,8 +173,10 @@ import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
+import { AntigravityPlanWidget } from "./components/antigravity-plan.ts";
 import { AntigravitySessionSelector } from "./components/antigravity-session-selector.ts";
 import { AntigravitySubagentInspector, AntigravitySubagentWidget } from "./components/antigravity-subagents.ts";
+import { getAntigravityToolRenderers } from "./components/antigravity-tool-registry.ts";
 import { ArminComponent } from "./components/armin.ts";
 import { AssistantMessageComponent, type AssistantMessageRenderOptions } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
@@ -333,6 +342,47 @@ const TRANSCRIPT_VISIBLE_COMPACTIONS = 2;
 
 function isAntigravityCompactionEntry(entry: SessionEntry): boolean {
 	return entry.type === "custom" && entry.customType === ANTIGRAVITY_COMPACTION_CUSTOM_TYPE;
+}
+
+function isAntigravityNativeToolsEntry(entry: SessionEntry): boolean {
+	return entry.type === "custom" && entry.customType === ANTIGRAVITY_NATIVE_TOOLS_CUSTOM_TYPE;
+}
+
+function normalizedCallResultContent(
+	call: AntigravityNormalizedCall,
+	fallbackNoteText: string | undefined,
+): Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> {
+	const blocks: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> = [];
+	for (const item of call.content) {
+		if (item.type === "content") {
+			if (item.content.type === "text" && typeof item.content.text === "string") {
+				blocks.push({ type: "text", text: item.content.text });
+			} else if (
+				item.content.type === "image" &&
+				typeof item.content.data === "string" &&
+				typeof item.content.mimeType === "string"
+			) {
+				blocks.push({ type: "image", data: item.content.data, mimeType: item.content.mimeType });
+			}
+		} else if (item.type === "diff") {
+			blocks.push({ type: "text", text: `Changed ${item.path}` });
+		}
+	}
+	if (blocks.length > 0) return blocks;
+	if (call.rawOutput !== undefined) {
+		return [
+			{
+				type: "text",
+				text: typeof call.rawOutput === "string" ? call.rawOutput : JSON.stringify(call.rawOutput),
+			},
+		];
+	}
+	if (fallbackNoteText) {
+		const nl = fallbackNoteText.indexOf("\n");
+		const stripped = nl >= 0 ? fallbackNoteText.slice(nl + 1).trim() : "";
+		if (stripped) return [{ type: "text", text: stripped }];
+	}
+	return [{ type: "text", text: call.title ?? call.toolName }];
 }
 
 function isTranscriptCompactionEntry(entry: SessionEntry): boolean {
@@ -616,7 +666,8 @@ type AssistantToolCallBlock = Extract<AssistantContentBlock, { type: "toolCall" 
 
 type AssistantContentSegment =
 	| { kind: "blocks"; startIndex: number; blocks: AssistantNonToolBlock[] }
-	| { kind: "toolCall"; index: number; toolCall: AssistantToolCallBlock };
+	| { kind: "toolCall"; index: number; toolCall: AssistantToolCallBlock }
+	| { kind: "nativeTool"; index: number; call: AntigravityNormalizedCall };
 
 interface MidStreamTool {
 	id: string;
@@ -630,6 +681,7 @@ interface StreamingAssistantState {
 	midStreamTools: MidStreamTool[];
 	tools: Map<string, ToolExecutionComponent>;
 	finishedTools: Set<string>;
+	hiddenNoteIndices: Set<number>;
 }
 
 interface StreamingAssistantHost {
@@ -644,13 +696,28 @@ interface StreamingAssistantHost {
 	sessionManager: { getCwd(): string };
 	getMarkdownThemeWithSettings(): ReturnType<typeof getMarkdownTheme>;
 	getMarkdownTransformers(): MarkdownTransformer[];
-	getRegisteredToolDefinition(toolName: string): ConstructorParameters<typeof ToolExecutionComponent>[4];
+	getRegisteredToolDefinition(
+		toolName: string,
+		toolCallId?: string,
+	): ConstructorParameters<typeof ToolExecutionComponent>[4];
 }
 
-function partitionAssistantContent(content: AssistantMessage["content"]): AssistantContentSegment[] {
+function partitionAssistantContent(
+	content: AssistantMessage["content"],
+	nativeToolNotes?: ReadonlyMap<number, AntigravityNormalizedCall>,
+): AssistantContentSegment[] {
 	const segments: AssistantContentSegment[] = [];
 	let current: { kind: "blocks"; startIndex: number; blocks: AssistantNonToolBlock[] } | undefined;
 	for (let index = 0; index < content.length; index++) {
+		const nativeNote = nativeToolNotes?.get(index);
+		if (nativeNote) {
+			if (current) {
+				segments.push(current);
+				current = undefined;
+			}
+			segments.push({ kind: "nativeTool", index, call: nativeNote });
+			continue;
+		}
 		const block = content[index];
 		if (block.type === "toolCall") {
 			if (current) {
@@ -731,6 +798,9 @@ function syncStreamingAssistantMessage(
 
 	for (let index = 0; index < message.content.length; index++) {
 		emitAnchoredTools(index);
+		if (state.hiddenNoteIndices.has(index)) {
+			continue;
+		}
 		const block = message.content[index];
 		if (block.type === "toolCall") {
 			flushSegment();
@@ -747,7 +817,7 @@ function syncStreamingAssistantMessage(
 							imageWidthCells: host.settingsManager.getImageWidthCells(),
 							outputPad: host.outputPad,
 						},
-						host.getRegisteredToolDefinition(block.name),
+						host.getRegisteredToolDefinition(block.name, block.id),
 						host.ui,
 						host.sessionManager.getCwd(),
 					);
@@ -934,8 +1004,11 @@ export class InteractiveMode {
 
 	// Skill commands: command name -> skill file path
 	private skillCommands = new Map<string, string>();
+	private antigravityPlanWidget?: AntigravityPlanWidget;
 	private antigravitySubagentWidget?: AntigravitySubagentWidget;
 	private antigravitySubagentInspector?: AntigravitySubagentInspector;
+	private toolRendererKeys = new Map<string, string>();
+	private antigravitySubagentCards = new Map<string, ToolExecutionComponent>();
 
 	// Agent subscription unsubscribe function
 	private unsubscribe?: () => void;
@@ -2586,7 +2659,7 @@ export class InteractiveMode {
 						return { cancelled: true };
 					}
 
-					this.chatContainer.clear();
+					this.clearChatContainer();
 					this.renderInitialMessages();
 					if (result.editorText && !this.editor.getText().trim()) {
 						this.editor.setText(result.editorText);
@@ -2701,6 +2774,7 @@ export class InteractiveMode {
 		}
 
 		await this.updateAvailableProviderCount();
+		this.syncAntigravityPlanWidget(this.session.getAntigravityPlan());
 		this.syncAntigravitySubagentWidget(this.session.getAntigravitySubagents());
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
@@ -2800,30 +2874,63 @@ export class InteractiveMode {
 		return true;
 	}
 
+	private clearChatContainer(): void {
+		for (const child of this.chatContainer.children) {
+			if (child instanceof ToolExecutionComponent) {
+				child.dispose();
+			}
+		}
+		this.chatContainer.clear();
+		this.toolRendererKeys.clear();
+		this.antigravitySubagentCards.clear();
+	}
+
 	private renderCurrentSessionState(): void {
 		this.loadedResourcesContainer.clear();
-		this.chatContainer.clear();
+		this.clearChatContainer();
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
 		this.streamingComponent = undefined;
 		this.streamingAssistant = undefined;
 		this.streamingMessage = undefined;
+		for (const component of this.pendingTools.values()) {
+			component.dispose();
+		}
 		this.pendingTools.clear();
 		this.renderInitialMessages();
 	}
 
 	/**
-	 * Get a registered tool definition by name (for custom rendering).
+	 * Extension-registered definition, falling back to the built-in or Antigravity-native renderer.
 	 */
-	/**
-	 * Extension-registered definition, falling back to the built-in one. The renderer components take
-	 * whatever this returns, so they never reach into the tool registry themselves.
-	 */
-	private getRegisteredToolDefinition(toolName: string) {
-		return this.session.extensionRunner.resolveToolRenderers(toolName, () =>
-			withBuiltInRenderers(toolName, this.session.getToolDefinition(toolName)),
-		);
+	private resolveToolRenderer(
+		toolName: string,
+		toolCallId?: string,
+	): {
+		key: string;
+		definition: ConstructorParameters<typeof ToolExecutionComponent>[4];
+	} {
+		const nativeCall = toolCallId ? this.session.getAntigravityNativeTool(toolCallId) : undefined;
+		if (nativeCall && !nativeCall.translatedToPi) {
+			return {
+				key: `agy:${nativeCall.category}`,
+				definition: getAntigravityToolRenderers(nativeCall.category, {
+					getCall: () => this.session.getAntigravityNativeTool(toolCallId!),
+					getSubagents: () => this.session.getAntigravitySubagents(),
+				}),
+			};
+		}
+		return {
+			key: `pi:${toolName}`,
+			definition: this.session.extensionRunner.resolveToolRenderers(toolName, () =>
+				withBuiltInRenderers(toolName, this.session.getToolDefinition(toolName)),
+			),
+		};
+	}
+
+	private getRegisteredToolDefinition(toolName: string, toolCallId?: string) {
+		return this.resolveToolRenderer(toolName, toolCallId).definition;
 	}
 
 	private getMarkdownTransformers(): MarkdownTransformer[] {
@@ -3168,6 +3275,9 @@ export class InteractiveMode {
 	private renderWidgets(): void {
 		if (!this.widgetContainerAbove || !this.widgetContainerBelow) return;
 		const aboveComponents: Array<Component & { dispose?(): void }> = [];
+		if (this.antigravityPlanWidget?.hasEntries()) {
+			aboveComponents.push(this.antigravityPlanWidget);
+		}
 		if (this.antigravitySubagentWidget?.hasEntries()) {
 			aboveComponents.push(this.antigravitySubagentWidget);
 		}
@@ -3200,9 +3310,27 @@ export class InteractiveMode {
 		}
 	}
 
+	private syncAntigravityPlanWidget(plan: AntigravityPlanSnapshot | undefined): void {
+		if (!plan && !this.antigravityPlanWidget?.hasEntries()) return;
+		this.antigravityPlanWidget ??= new AntigravityPlanWidget();
+		const wasVisible = this.antigravityPlanWidget.hasEntries();
+		this.antigravityPlanWidget.update(plan);
+		if (wasVisible !== this.antigravityPlanWidget.hasEntries()) {
+			this.renderWidgets();
+		} else {
+			this.ui.requestRender();
+		}
+	}
+
 	private syncAntigravitySubagentWidget(subagents: readonly AntigravitySubagentSnapshot[]): void {
-		if (subagents.length === 0 && !this.antigravitySubagentWidget?.hasEntries()) return;
-		this.antigravitySubagentWidget ??= new AntigravitySubagentWidget();
+		for (const card of this.antigravitySubagentCards.values()) {
+			card.invalidate();
+		}
+		if (subagents.length === 0 && !this.antigravitySubagentWidget?.hasEntries()) {
+			if (this.antigravitySubagentCards.size > 0) this.ui.requestRender();
+			return;
+		}
+		this.antigravitySubagentWidget ??= new AntigravitySubagentWidget(() => this.ui.requestRender());
 		const wasVisible = this.antigravitySubagentWidget.hasEntries();
 		this.antigravitySubagentWidget.update(subagents);
 		if (wasVisible !== this.antigravitySubagentWidget.hasEntries()) {
@@ -4218,7 +4346,8 @@ export class InteractiveMode {
 					sessionManager: this.sessionManager,
 					getMarkdownThemeWithSettings: () => this.getMarkdownThemeWithSettings(),
 					getMarkdownTransformers: () => this.getMarkdownTransformers(),
-					getRegisteredToolDefinition: (toolName) => this.getRegisteredToolDefinition(toolName),
+					getRegisteredToolDefinition: (toolName, toolCallId) =>
+						this.getRegisteredToolDefinition(toolName, toolCallId),
 				},
 				state,
 				message,
@@ -4295,6 +4424,7 @@ export class InteractiveMode {
 			case "entry_appended":
 				if (this.entriesRenderedByBoundaryCompaction.delete(event.entry.id)) break;
 				if (event.entry.type === "custom") {
+					if (isAntigravityNativeToolsEntry(event.entry)) break;
 					if (isAntigravityCompactionEntry(event.entry) && !this.session.isStreaming) {
 						this.rebuildChatFromMessages();
 						this.footer.invalidate();
@@ -4357,6 +4487,7 @@ export class InteractiveMode {
 						midStreamTools: [],
 						tools: new Map(),
 						finishedTools: new Set(),
+						hiddenNoteIndices: new Set(),
 					};
 					this.streamingComponent = undefined;
 					this.streamingMessage = event.message;
@@ -4424,6 +4555,7 @@ export class InteractiveMode {
 				// Nested calls (from codemode scripts) are shown inside their parent's row.
 				if (event.parentToolCallId) break;
 				let component = this.pendingTools.get(event.toolCallId);
+				const resolved = this.resolveToolRenderer(event.toolName, event.toolCallId);
 				if (!component) {
 					component = new ToolExecutionComponent(
 						event.toolName,
@@ -4434,13 +4566,17 @@ export class InteractiveMode {
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 							outputPad: this.outputPad,
 						},
-						this.getRegisteredToolDefinition(event.toolName),
+						resolved.definition,
 						this.ui,
 						this.sessionManager.getCwd(),
 					);
 					component.setExpanded(this.toolOutputExpanded);
 					this.chatContainer.addChild(component);
 					this.pendingTools.set(event.toolCallId, component);
+					this.toolRendererKeys.set(event.toolCallId, resolved.key);
+					if (this.session.getAntigravityNativeTool(event.toolCallId)?.category === "subagent") {
+						this.antigravitySubagentCards.set(event.toolCallId, component);
+					}
 					if (this.streamingAssistant) {
 						this.streamingAssistant.tools.set(event.toolCallId, component);
 						this.streamingAssistant.midStreamTools.push({
@@ -4449,6 +4585,9 @@ export class InteractiveMode {
 							component,
 						});
 					}
+				} else if (this.toolRendererKeys.get(event.toolCallId) !== resolved.key) {
+					component.updateToolIdentity(event.toolName, resolved.definition);
+					this.toolRendererKeys.set(event.toolCallId, resolved.key);
 				}
 				component.markExecutionStarted();
 				this.ui.requestRender();
@@ -4456,8 +4595,17 @@ export class InteractiveMode {
 			}
 
 			case "tool_execution_update": {
-				const component = this.pendingTools.get(event.toolCallId);
+				const component =
+					this.pendingTools.get(event.toolCallId) ?? this.streamingAssistant?.tools.get(event.toolCallId);
 				if (component) {
+					const resolved = this.resolveToolRenderer(event.toolName, event.toolCallId);
+					if (this.toolRendererKeys.get(event.toolCallId) !== resolved.key) {
+						component.updateToolIdentity(event.toolName, resolved.definition);
+						this.toolRendererKeys.set(event.toolCallId, resolved.key);
+					}
+					if (event.args !== undefined) {
+						component.updateArgs(event.args);
+					}
 					component.updateResult({ ...event.partialResult, isError: false }, true);
 					this.ui.requestRender();
 				}
@@ -4466,8 +4614,20 @@ export class InteractiveMode {
 
 			case "tool_execution_end": {
 				if (event.isError) this.maybeShowInstallChangeWarning();
-				const component = this.pendingTools.get(event.toolCallId);
+				const component =
+					this.pendingTools.get(event.toolCallId) ?? this.streamingAssistant?.tools.get(event.toolCallId);
 				if (component) {
+					const resolved = this.resolveToolRenderer(event.toolName, event.toolCallId);
+					if (this.toolRendererKeys.get(event.toolCallId) !== resolved.key) {
+						component.updateToolIdentity(event.toolName, resolved.definition);
+						this.toolRendererKeys.set(event.toolCallId, resolved.key);
+					}
+					const nativeCall = this.session.getAntigravityNativeTool(event.toolCallId);
+					if (nativeCall && !nativeCall.translatedToPi && nativeCall.rawInput !== undefined) {
+						component.updateArgs(
+							isJsonObject(nativeCall.rawInput) ? nativeCall.rawInput : { input: nativeCall.rawInput },
+						);
+					}
 					component.updateResult({ ...event.result, isError: event.isError, durationMs: event.durationMs });
 					this.pendingTools.delete(event.toolCallId);
 					if (this.streamingAssistant) this.streamingAssistant.finishedTools.add(event.toolCallId);
@@ -4649,6 +4809,22 @@ export class InteractiveMode {
 				this.syncAntigravitySubagentWidget(event.subagents);
 				break;
 			}
+
+			case "antigravity_plan_changed": {
+				this.syncAntigravityPlanWidget(event.plan);
+				break;
+			}
+
+			case "antigravity_native_tool_note": {
+				if (this.streamingAssistant) {
+					this.streamingAssistant.hiddenNoteIndices.add(event.contentIndex);
+					if (this.streamingMessage && event.contentIndex < this.streamingMessage.content.length) {
+						syncStreaming(this.streamingAssistant, this.streamingMessage, this.session.isStreaming);
+						this.ui.requestRender();
+					}
+				}
+				break;
+			}
 		}
 	}
 
@@ -4733,6 +4909,9 @@ export class InteractiveMode {
 	}
 
 	private addCustomEntryToChat(entry: Extract<SessionEntry, { type: "custom" }>): void {
+		if (isAntigravityNativeToolsEntry(entry)) {
+			return;
+		}
 		if (isAntigravityCompactionEntry(entry)) {
 			this.addAntigravityCompactionToChat(entry);
 			return;
@@ -4918,9 +5097,15 @@ export class InteractiveMode {
 	private renderSessionItems(
 		items: readonly RenderSessionItem[],
 		messageMeta?: Map<AgentMessage, { id: string; timestamp: string }>,
-		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+		options: {
+			updateFooter?: boolean;
+			populateHistory?: boolean;
+			nativeToolNotesByMessage?: Map<string, Map<number, AntigravityNormalizedCall>>;
+		} = {},
 	): void {
 		this.pendingTools.clear();
+		this.toolRendererKeys.clear();
+		this.antigravitySubagentCards.clear();
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
 		const toolResultIds = new Set<string>();
 		for (const item of items) {
@@ -4957,10 +5142,13 @@ export class InteractiveMode {
 			// Assistant messages interleave thinking, text, and tool call components in chronological order.
 			if (message.role === "assistant") {
 				const meta = messageMeta?.get(message);
-				const segments = partitionAssistantContent(message.content);
+				const savedNotes = meta?.id ? options.nativeToolNotesByMessage?.get(meta.id) : undefined;
+				const segments = partitionAssistantContent(message.content, savedNotes);
 				let lastToolSegmentIndex = -1;
 				for (let index = 0; index < segments.length; index++) {
-					if (segments[index].kind === "toolCall") lastToolSegmentIndex = index;
+					if (segments[index].kind === "toolCall" || segments[index].kind === "nativeTool") {
+						lastToolSegmentIndex = index;
+					}
 				}
 				const hasUnresolvedErrorTool =
 					(message.stopReason === "aborted" || message.stopReason === "error") &&
@@ -4984,6 +5172,47 @@ export class InteractiveMode {
 								},
 							},
 						);
+						continue;
+					}
+					if (segment.kind === "nativeTool") {
+						const { call } = segment;
+						const args: JsonObject = isJsonObject(call.rawInput)
+							? call.rawInput
+							: call.rawInput !== undefined
+								? { input: call.rawInput }
+								: call.title
+									? { title: call.title }
+									: {};
+						const rendererDef = getAntigravityToolRenderers(call.category, {
+							getCall: () => call,
+							getSubagents: () => this.session.getAntigravitySubagents(),
+						});
+						const component = new ToolExecutionComponent(
+							call.toolName,
+							call.toolCallId,
+							args,
+							{
+								showImages: this.settingsManager.getShowImages(),
+								imageWidthCells: this.settingsManager.getImageWidthCells(),
+								outputPad: this.outputPad,
+							},
+							rendererDef,
+							this.ui,
+							this.sessionManager.getCwd(),
+						);
+						component.setExpanded(this.toolOutputExpanded);
+						this.chatContainer.addChild(component);
+						const rawBlock = message.content[segment.index];
+						const blockText = rawBlock?.type === "text" ? rawBlock.text : undefined;
+						component.updateResult({
+							content: normalizedCallResultContent(call, blockText),
+							details: {
+								antigravity: call,
+								...(call.rawOutput !== undefined ? { rawOutput: call.rawOutput } : {}),
+							},
+							isError: call.status === "failed",
+							...(call.durationMs !== undefined ? { durationMs: call.durationMs } : {}),
+						});
 						continue;
 					}
 					const content = segment.toolCall;
@@ -5075,8 +5304,36 @@ export class InteractiveMode {
 	): void {
 		// Selection coordinates point into the transcript being replaced (#9311).
 		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
+		const nativeToolNotesByMessage = new Map<string, Map<number, AntigravityNormalizedCall>>();
+		const collectNativeToolNotes = (entry: SessionEntry) => {
+			if (
+				entry.type !== "custom" ||
+				entry.customType !== ANTIGRAVITY_NATIVE_TOOLS_CUSTOM_TYPE ||
+				!isAntigravityNativeToolsEntryData(entry.data)
+			) {
+				return;
+			}
+			let byIndex = nativeToolNotesByMessage.get(entry.data.messageId);
+			if (!byIndex) {
+				byIndex = new Map();
+				nativeToolNotesByMessage.set(entry.data.messageId, byIndex);
+			}
+			for (const record of entry.data.calls) {
+				byIndex.set(record.contentIndex, record.call);
+			}
+		};
+		for (const entry of this.sessionManager.getBranch()) {
+			collectNativeToolNotes(entry);
+		}
+		for (const entry of entries) {
+			collectNativeToolNotes(entry);
+		}
+
 		const messageMeta = new Map<AgentMessage, { id: string; timestamp: string }>();
 		const items = entries.flatMap((entry): RenderSessionItem[] => {
+			if (isAntigravityNativeToolsEntry(entry)) {
+				return [];
+			}
 			if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
 				return [entry];
 			}
@@ -5089,7 +5346,7 @@ export class InteractiveMode {
 			}
 			return messages;
 		});
-		this.renderSessionItems(items, messageMeta, options);
+		this.renderSessionItems(items, messageMeta, { ...options, nativeToolNotesByMessage });
 	}
 
 	private addCacheWarmingUsage(entry: UsageEntry): void {
@@ -5372,7 +5629,7 @@ export class InteractiveMode {
 	}
 
 	private rebuildChatFromMessages(): void {
-		this.chatContainer.clear();
+		this.clearChatContainer();
 		this.renderTranscriptEntries(this.getTranscriptEntriesForRender());
 	}
 
@@ -6853,7 +7110,7 @@ export class InteractiveMode {
 						}
 
 						// Update UI
-						this.chatContainer.clear();
+						this.clearChatContainer();
 						this.renderInitialMessages();
 						if (result.editorText && !this.editor.getText().trim()) {
 							this.editor.setText(result.editorText);
@@ -8565,6 +8822,15 @@ export class InteractiveMode {
 		this.abortInputListenerCleanup?.();
 		this.abortInputListenerCleanup = undefined;
 		this.clearExtensionTerminalInputListeners();
+		this.antigravitySubagentWidget?.dispose();
+		for (const component of this.pendingTools.values()) {
+			component.dispose();
+		}
+		for (const child of this.chatContainer.children) {
+			if (child instanceof ToolExecutionComponent) {
+				child.dispose();
+			}
+		}
 		this.footer.dispose();
 		this.footerDataProvider.dispose();
 		if (this.unsubscribe) {

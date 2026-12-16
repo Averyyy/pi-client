@@ -240,12 +240,17 @@ export class PiServerObserver {
 				break;
 			case "tool_execution_update": {
 				const tool = this.tools.get(event.toolCallId);
-				if (tool) tool.result = { content: projectContent(event.partialResult.content) };
+				if (tool) {
+					tool.name = event.toolName;
+					if (event.args !== undefined) tool.arguments = event.args;
+					tool.result = { content: projectContent(event.partialResult.content) };
+				}
 				break;
 			}
 			case "tool_execution_end": {
 				const tool = this.tools.get(event.toolCallId);
 				if (tool) {
+					tool.name = event.toolName;
 					tool.result = { content: projectContent(event.result.content), isError: event.isError };
 					tool.status = event.isError ? "error" : "completed";
 				}

@@ -24,6 +24,8 @@ const addMessageToChat = (
 function fakeInteractiveMode() {
 	return {
 		pendingTools: new Map<string, ToolExecutionComponent>(),
+		toolRendererKeys: new Map<string, string>(),
+		antigravitySubagentCards: new Map<string, ToolExecutionComponent>(),
 		chatContainer: new Container(),
 		footer: { invalidate: vi.fn() },
 		programStatus: { handleEvent: vi.fn() },
@@ -34,7 +36,12 @@ function fakeInteractiveMode() {
 			getNotices: () => ({ cacheMisses: false, cacheWarming: false, compactionCosts: false, reasoningDrops: false }),
 		},
 		sessionManager: { getCwd: () => process.cwd(), getEntries: () => [] },
-		session: { retryAttempt: 0, modelRuntime: undefined },
+		session: {
+			retryAttempt: 0,
+			modelRuntime: undefined,
+			getAntigravityNativeTool: () => undefined,
+			getAntigravitySubagents: () => [],
+		},
 		toolOutputExpanded: false,
 		isInitialized: true,
 		hideThinkingBlock: false,
@@ -43,6 +50,7 @@ function fakeInteractiveMode() {
 		getMarkdownThemeWithSettings: () => getMarkdownTheme(),
 		getMarkdownTransformers: () => [],
 		getRegisteredToolDefinition: () => undefined,
+		resolveToolRenderer: () => ({ key: "default", definition: undefined }),
 		maybeShowInstallChangeWarning: vi.fn(),
 		maybeSuggestBugReport: vi.fn(),
 		maybeShowThinkingDropNotice: vi.fn(),

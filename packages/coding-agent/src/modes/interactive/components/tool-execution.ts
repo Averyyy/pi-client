@@ -171,6 +171,47 @@ export class ToolExecutionComponent extends Container {
 		});
 	}
 
+	/** Update tool name and renderer definition when delayed ACP frames upgrade an in-flight call's identity. */
+	updateToolIdentity(
+		toolName: string,
+		toolDefinition: ToolRenderers | ToolDefinition<any, any, any> | undefined,
+	): void {
+		this.toolName = toolName;
+		this.toolDefinition = toolDefinition;
+		this.callRendererComponent = undefined;
+		this.resultRendererComponent = undefined;
+		this.clearRendererTimers();
+		this.rendererState = {};
+		this.imageComponents = [];
+		this.imageSources = [];
+		this.imageSpacers = [];
+		this.clear();
+		this.addChild(new Spacer(1));
+		if (this.hasRendererDefinition()) {
+			this.addChild(this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox);
+		} else {
+			this.addChild(this.contentTextRegion);
+		}
+		this.updateDisplay();
+		this.ui.requestRender();
+	}
+
+	/** Release any active renderer intervals when the component is discarded or rebuilt. */
+	dispose(): void {
+		this.clearRendererTimers();
+	}
+
+	private clearRendererTimers(): void {
+		if (this.rendererState?.interval) {
+			clearInterval(this.rendererState.interval);
+			this.rendererState.interval = undefined;
+		}
+		if (this.rendererState?.countdownInterval) {
+			clearInterval(this.rendererState.countdownInterval);
+			this.rendererState.countdownInterval = undefined;
+		}
+	}
+
 	/**
 	 * Show new partial arguments. Applied at the next render, so a call streaming many argument deltas between two
 	 * frames runs its renderer once per frame, not once per delta (#9265).

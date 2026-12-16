@@ -1583,6 +1583,9 @@ async function handleStream(
 				showToolCall: (display) => {
 					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_tool_call", display);
 				},
+				showPlan: (plan) => {
+					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_plan", plan ?? null);
+				},
 				showCompaction: (update) => {
 					if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "antigravity_compaction", update);
 				},

@@ -1524,6 +1524,13 @@ export async function streamPiServer(
 						);
 						continue;
 					}
+					if (serverEvent.event === "antigravity_plan") {
+						const parsedPlan = parseServerSentEventData(serverEvent, "Antigravity plan") as
+							| Parameters<NonNullable<AntigravityClient["showPlan"]>>[0]
+							| null;
+						agy?.showPlan?.(parsedPlan ?? undefined);
+						continue;
+					}
 					if (serverEvent.event === "antigravity_subagent") {
 						agy?.showSubagent?.(
 							parseServerSentEventData(serverEvent, "Antigravity subagent") as AntigravitySubagentEvent,

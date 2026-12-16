@@ -84,7 +84,14 @@ import {
 	type AntigravityCompactionRecord,
 	parseAntigravitySlashCommand,
 } from "./antigravity-acp.ts";
-import type { AntigravityToolDisplay } from "./antigravity-native-tools.ts";
+import type { AntigravityNormalizedCall } from "./antigravity-acp-protocol.ts";
+import {
+	ANTIGRAVITY_NATIVE_TOOLS_CUSTOM_TYPE,
+	type AntigravityNativeToolsEntryData,
+	type AntigravityNativeToolsEntryRecord,
+	type AntigravityPlanSnapshot,
+	type AntigravityToolDisplay,
+} from "./antigravity-native-tools.ts";
 import {
 	type AcpCompactionUpdate,
 	ANTIGRAVITY_SESSION_ONLY,
@@ -337,7 +344,14 @@ export type AgentSessionEvent =
 	| { type: "bash_execution_update"; id?: string; delta: string }
 	| { type: "antigravity_commands_changed"; commands: readonly AcpAvailableCommand[] }
 	| { type: "antigravity_usage_changed"; usage: AcpUsageUpdate | undefined }
-	| { type: "antigravity_subagent_changed"; subagents: readonly AntigravitySubagentSnapshot[] };
+	| { type: "antigravity_subagent_changed"; subagents: readonly AntigravitySubagentSnapshot[] }
+	| { type: "antigravity_plan_changed"; plan: AntigravityPlanSnapshot | undefined }
+	| {
+			type: "antigravity_native_tool_note";
+			toolCallId: string;
+			contentIndex: number;
+			call: AntigravityNormalizedCall;
+	  };
 
 /** Listener function for agent session events */
 export type AgentSessionEventListener = (event: AgentSessionEvent) => void;
@@ -767,6 +781,9 @@ export class AgentSession {
 	private _antigravityUsage: AcpUsageUpdate | undefined;
 	private _antigravityAutoCompactFloor: number | undefined = undefined;
 	private readonly _antigravitySubagents = new Map<string, AntigravitySubagentSnapshot>();
+	private _antigravityPlan: AntigravityPlanSnapshot | undefined;
+	private readonly _antigravityNativeTools = new Map<string, AntigravityNormalizedCall>();
+	private _antigravityPendingNoteRecords: AntigravityNativeToolsEntryRecord[] = [];
 	/** The agent's current stream function, for Pi's own one-off requests. */
 	private readonly _streamOneOff: StreamFn = (model, context, options) => {
 		const marked: SessionStreamOptions = { ...options, [oneOffRequest]: true };
@@ -1197,6 +1214,22 @@ export class AgentSession {
 		return [...this._antigravitySubagents.values()];
 	}
 
+	/** Current Antigravity plan / steps snapshot for the current session. */
+	getAntigravityPlan(): AntigravityPlanSnapshot | undefined {
+		return this._antigravityPlan;
+	}
+
+	/** Lossless normalized metadata for an Antigravity native tool call by ID. */
+	getAntigravityNativeTool(toolCallId: string): AntigravityNormalizedCall | undefined {
+		return this._antigravityNativeTools.get(toolCallId);
+	}
+
+	/** Update the in-place Antigravity plan snapshot and notify UI listeners. */
+	showAntigravityPlan(plan: AntigravityPlanSnapshot | undefined): void {
+		this._antigravityPlan = plan;
+		this._emit({ type: "antigravity_plan_changed", plan });
+	}
+
 	/** Record updated ACP slash commands from Antigravity. */
 	updateAntigravityCommands(commands: readonly AcpAvailableCommand[]): void {
 		if (
@@ -1258,6 +1291,12 @@ export class AgentSession {
 			this._antigravitySubagents.clear();
 			this._emit({ type: "antigravity_subagent_changed", subagents: [] });
 		}
+		if (this._antigravityPlan !== undefined) {
+			this._antigravityPlan = undefined;
+			this._emit({ type: "antigravity_plan_changed", plan: undefined });
+		}
+		this._antigravityNativeTools.clear();
+		this._antigravityPendingNoteRecords = [];
 		this._antigravityAutoCompactFloor = undefined;
 		if (result.usage) this.updateAntigravityUsage(result.usage);
 		return result;
@@ -1333,7 +1372,8 @@ export class AgentSession {
 
 	/** Show one of agy's own tool calls as a Pi tool row; the turn's transcript keeps its call and result. */
 	showAntigravityToolCall(display: AntigravityToolDisplay): void {
-		const { toolCall } = display;
+		const { toolCall, normalized } = display;
+		this._antigravityNativeTools.set(toolCall.id, normalized);
 		const ids = { toolCallId: toolCall.id, toolName: toolCall.name };
 		const events: (ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent)[] = [];
 		if (display.type === "start" || (display.type === "end" && !display.started)) {
@@ -1344,11 +1384,29 @@ export class AgentSession {
 				type: "tool_execution_update",
 				...ids,
 				args: toolCall.arguments,
-				partialResult: { content: display.content, details: {} },
+				partialResult: { content: display.content, details: { antigravity: normalized } },
 			});
 		}
 		if (display.type === "end") {
-			events.push({ type: "tool_execution_end", ...ids, result: display.result, isError: display.isError });
+			events.push({
+				type: "tool_execution_end",
+				...ids,
+				result: display.result,
+				isError: display.isError,
+				...(display.durationMs === undefined ? {} : { durationMs: display.durationMs }),
+			});
+			if (display.noteContentIndex !== undefined) {
+				this._antigravityPendingNoteRecords.push({
+					contentIndex: display.noteContentIndex,
+					call: normalized,
+				});
+				this._emit({
+					type: "antigravity_native_tool_note",
+					toolCallId: toolCall.id,
+					contentIndex: display.noteContentIndex,
+					call: normalized,
+				});
+			}
 		}
 		for (const toolEvent of events) {
 			this._emit(toolEvent);
@@ -1815,8 +1873,17 @@ export class AgentSession {
 			}
 			if (entryId) {
 				this._entryIdsByMessage.set(event.message, entryId);
+				if (event.message.role === "assistant" && this._antigravityPendingNoteRecords.length > 0) {
+					const data: AntigravityNativeToolsEntryData = {
+						messageId: entryId,
+						calls: this._antigravityPendingNoteRecords.splice(0),
+					};
+					this.sessionManager.appendCustomEntry(ANTIGRAVITY_NATIVE_TOOLS_CUSTOM_TYPE, data);
+				}
 				const entry = this.sessionManager.getEntry(entryId);
 				if (entry) this._emit({ type: "message_committed", entry });
+			} else if (event.message.role === "assistant" && this._antigravityPendingNoteRecords.length > 0) {
+				this._antigravityPendingNoteRecords = [];
 			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
@@ -6147,6 +6214,12 @@ export class AgentSession {
 				this._antigravitySubagents.clear();
 				this._emit({ type: "antigravity_subagent_changed", subagents: [] });
 			}
+			if (this._antigravityPlan !== undefined) {
+				this._antigravityPlan = undefined;
+				this._emit({ type: "antigravity_plan_changed", plan: undefined });
+			}
+			this._antigravityNativeTools.clear();
+			this._antigravityPendingNoteRecords = [];
 			this.updateAntigravityUsage(undefined);
 			this._emit({ type: "session_tree_changed" });
 
