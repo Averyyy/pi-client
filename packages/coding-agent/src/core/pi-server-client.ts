@@ -1389,6 +1389,7 @@ export async function streamPiServer(
 							? { additionalDirectories: [...agy.additionalDirectories] }
 							: {}),
 						...(agy.autoApproveTools !== undefined ? { autoApproveTools: [...agy.autoApproveTools] } : {}),
+						...(agy.syncTodo !== undefined ? { syncTodo: agy.syncTodo } : {}),
 					}
 				: undefined;
 			const agyConfigHash = agyConfig ? hashAntigravityStaticConfig(agyConfig) : undefined;

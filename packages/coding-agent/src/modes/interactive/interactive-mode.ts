@@ -91,6 +91,7 @@ import {
 	parseAntigravitySlashCommand,
 } from "../../core/antigravity-acp.ts";
 import { isJsonObject } from "../../core/antigravity-acp-protocol.ts";
+import { isSyntheticAntigravityPlanToolCall } from "../../core/antigravity-interactions.ts";
 import {
 	CACHE_TTL_MS,
 	type CacheMiss,
@@ -702,10 +703,13 @@ interface StreamingAssistantHost {
 	): ConstructorParameters<typeof ToolExecutionComponent>[4];
 }
 
+const ANTIGRAVITY_SHADOWED_TODO_WIDGET_KEYS: ReadonlySet<string> = new Set(["rpiv-todos"]);
+
 function partitionAssistantContent(
-	content: AssistantMessage["content"],
+	message: AssistantMessage,
 	nativeToolNotes?: ReadonlyMap<number, AntigravityNormalizedCall>,
 ): AssistantContentSegment[] {
+	const { content } = message;
 	const segments: AssistantContentSegment[] = [];
 	let current: { kind: "blocks"; startIndex: number; blocks: AssistantNonToolBlock[] } | undefined;
 	for (let index = 0; index < content.length; index++) {
@@ -720,6 +724,7 @@ function partitionAssistantContent(
 		}
 		const block = content[index];
 		if (block.type === "toolCall") {
+			if (isSyntheticAntigravityPlanToolCall(message, block)) continue;
 			if (current) {
 				segments.push(current);
 				current = undefined;
@@ -744,7 +749,9 @@ function syncStreamingAssistantMessage(
 ): void {
 	const contentToolIds = new Set<string>();
 	for (const block of message.content) {
-		if (block.type === "toolCall") contentToolIds.add(block.id);
+		if (block.type === "toolCall" && !isSyntheticAntigravityPlanToolCall(message, block)) {
+			contentToolIds.add(block.id);
+		}
 	}
 	const ungraduatedByIndex = new Map<number, ToolExecutionComponent[]>();
 	for (const tool of state.midStreamTools) {
@@ -803,6 +810,7 @@ function syncStreamingAssistantMessage(
 		}
 		const block = message.content[index];
 		if (block.type === "toolCall") {
+			if (isSyntheticAntigravityPlanToolCall(message, block)) continue;
 			flushSegment();
 			let component = state.tools.get(block.id);
 			if (!component) {
@@ -3275,13 +3283,19 @@ export class InteractiveMode {
 	private renderWidgets(): void {
 		if (!this.widgetContainerAbove || !this.widgetContainerBelow) return;
 		const aboveComponents: Array<Component & { dispose?(): void }> = [];
-		if (this.antigravityPlanWidget?.hasEntries()) {
+		const showAntigravityPlan =
+			Boolean(this.antigravityPlanWidget?.hasEntries()) &&
+			(this.session.model === undefined || this.session.model.provider === ANTIGRAVITY_PROVIDER);
+		if (showAntigravityPlan && this.antigravityPlanWidget) {
 			aboveComponents.push(this.antigravityPlanWidget);
 		}
 		if (this.antigravitySubagentWidget?.hasEntries()) {
 			aboveComponents.push(this.antigravitySubagentWidget);
 		}
-		aboveComponents.push(...this.extensionWidgetsAbove.values());
+		for (const [key, component] of this.extensionWidgetsAbove) {
+			if (showAntigravityPlan && ANTIGRAVITY_SHADOWED_TODO_WIDGET_KEYS.has(key)) continue;
+			aboveComponents.push(component);
+		}
 		this.renderWidgetContainer(this.widgetContainerAbove, aboveComponents, true, true);
 		this.renderWidgetContainer(this.widgetContainerBelow, [...this.extensionWidgetsBelow.values()], false, false);
 		this.ui.requestRender();
@@ -4506,6 +4520,15 @@ export class InteractiveMode {
 
 			case "message_end":
 				if (event.message.role === "user") break;
+				if (event.message.role === "toolResult") {
+					const component = this.pendingTools.get(event.message.toolCallId);
+					if (component) {
+						component.updateResult(event.message);
+						this.pendingTools.delete(event.message.toolCallId);
+						this.ui.requestRender();
+					}
+					break;
+				}
 				if (this.streamingAssistant && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;
@@ -5143,7 +5166,7 @@ export class InteractiveMode {
 			if (message.role === "assistant") {
 				const meta = messageMeta?.get(message);
 				const savedNotes = meta?.id ? options.nativeToolNotesByMessage?.get(meta.id) : undefined;
-				const segments = partitionAssistantContent(message.content, savedNotes);
+				const segments = partitionAssistantContent(message, savedNotes);
 				let lastToolSegmentIndex = -1;
 				for (let index = 0; index < segments.length; index++) {
 					if (segments[index].kind === "toolCall" || segments[index].kind === "nativeTool") {
@@ -5152,7 +5175,12 @@ export class InteractiveMode {
 				}
 				const hasUnresolvedErrorTool =
 					(message.stopReason === "aborted" || message.stopReason === "error") &&
-					message.content.some((c) => c.type === "toolCall" && !toolResultIds.has(c.id));
+					message.content.some(
+						(c) =>
+							c.type === "toolCall" &&
+							!isSyntheticAntigravityPlanToolCall(message, c) &&
+							!toolResultIds.has(c.id),
+					);
 				const hasTrailingStopNotice =
 					message.stopReason === "length" ||
 					((message.stopReason === "aborted" || message.stopReason === "error") && !hasUnresolvedErrorTool);

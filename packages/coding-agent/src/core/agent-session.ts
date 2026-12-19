@@ -67,6 +67,7 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import { CODEMODE_TOOL_NAME, createCodemodeSection } from "../extensions/codemode/tool.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -103,7 +104,7 @@ import {
 	type AntigravitySubagentSnapshot,
 	applyAntigravitySubagentEvent,
 } from "./antigravity-subagents.ts";
-import type { AntigravityToolCallContext } from "./antigravity-tools.ts";
+import { type AntigravityToolCallContext, isAntigravityExcludedTool } from "./antigravity-tools.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
@@ -189,6 +190,7 @@ import {
 	type SessionProjection,
 	type UsageEntry,
 } from "./session-manager.ts";
+import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
@@ -1123,7 +1125,7 @@ export class AgentSession {
 					});
 				}
 				return runToolCall(toolCall, {
-					tools: this._getCallableTools(),
+					tools: this._getCallableToolsForToolCall(parentId),
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
 					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
@@ -1140,6 +1142,25 @@ export class AgentSession {
 		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
 	}
 
+	private _createAntigravityExcludePredicate(): (toolName: string) => boolean {
+		const excludeTools = this.settingsManager.getAntigravityExcludeTools();
+		const matcher = excludeTools !== undefined ? createToolNameMatcher(excludeTools) : undefined;
+		return (toolName) => isAntigravityExcludedTool(toolName, matcher);
+	}
+
+	private _isAntigravityToolCall(toolCallId: string | undefined): boolean {
+		if (!toolCallId) return false;
+		const rootId = this._nestedToolCalls?.rootToolCallId(toolCallId) ?? toolCallId;
+		return this._antigravityToolAssistants.has(rootId);
+	}
+
+	private _getCallableToolsForToolCall(toolCallId?: string): AgentTool[] {
+		const tools = this._getCallableTools();
+		if (!this._isAntigravityToolCall(toolCallId)) return tools;
+		const isExcluded = this._createAntigravityExcludePredicate();
+		return tools.filter((tool) => !isExcluded(tool.name));
+	}
+
 	/** Execute a tool requested by the Antigravity MCP server through the Pi tool pipeline. */
 	async executeAntigravityTool(
 		toolCall: AgentToolCall,
@@ -1154,7 +1175,27 @@ export class AgentSession {
 			this._emit(event);
 		};
 		const started = performance.now();
+		const isExcluded = this._createAntigravityExcludePredicate();
 		await emit({ type: "tool_execution_start", ...call });
+		if (isExcluded(toolCall.name)) {
+			const outcome: AgentToolCallOutcome = {
+				toolCall,
+				result: {
+					content: [{ type: "text", text: `Tool "${toolCall.name}" is excluded for Antigravity` }],
+					details: {},
+				},
+				isError: true,
+			};
+			const durationMs = Math.round(performance.now() - started);
+			await emit({
+				type: "tool_execution_end",
+				...ids,
+				result: outcome.result,
+				isError: true,
+				durationMs,
+			});
+			return { ...outcome, durationMs };
+		}
 		this._antigravityToolAssistants.set(toolCall.id, assistantMessage);
 		let progressStep = 0;
 		let outcome: AgentToolCallOutcome;
@@ -1164,10 +1205,11 @@ export class AgentSession {
 			for (const tool of this.agent.state.tools) {
 				if (!seenNames.has(tool.name)) callableTools.push(tool);
 			}
+			const allowedTools = callableTools.filter((tool) => !isExcluded(tool.name));
 			outcome = await runToolCall(toolCall, {
-				tools: callableTools,
+				tools: allowedTools,
 				assistantMessage,
-				context: { messages: this.agent.state.messages, tools: callableTools },
+				context: { messages: this.agent.state.messages, tools: allowedTools },
 				beforeToolCall: this.agent.beforeToolCall,
 				afterToolCall: this.agent.afterToolCall,
 				signal,
@@ -2405,7 +2447,32 @@ export class AgentSession {
 		if (guidelines.length > 0) {
 			parts.push(guidelines.map((rule) => `- ${rule}`).join("\n"));
 		}
+		const exposedSet = new Set(exposedToolNames);
 		for (const [name, content] of Object.entries(options.sections)) {
+			if (name === CODEMODE_TOOL_NAME) {
+				if (!exposedSet.has(CODEMODE_TOOL_NAME)) continue;
+				const codemodeSettings = this.settingsManager.getSettings().codemode;
+				const mode = codemodeSettings?.mode === "only" ? "only" : SETTINGS_DEFAULTS.codemode.mode;
+				const inlineBudget =
+					typeof codemodeSettings?.inlineBudget === "number" &&
+					Number.isFinite(codemodeSettings.inlineBudget) &&
+					codemodeSettings.inlineBudget >= 0
+						? codemodeSettings.inlineBudget
+						: SETTINGS_DEFAULTS.codemode.inlineBudget;
+				const isExcluded = this._createAntigravityExcludePredicate();
+				const filteredTools = this.getAllTools().filter((tool) => !isExcluded(tool.name));
+				const filteredActive = new Set(this.getActiveToolNames().filter((toolName) => !isExcluded(toolName)));
+				const rebuilt = createCodemodeSection(
+					filteredTools,
+					this._extensionRunner.getPendingNamespaces(),
+					filteredActive,
+					mode,
+					inlineBudget,
+				);
+				const trimmed = rebuilt?.trim();
+				if (trimmed) parts.push(`<${name}>\n${trimmed}\n</${name}>`);
+				continue;
+			}
 			const trimmed = content.trim();
 			if (trimmed) parts.push(`<${name}>\n${trimmed}\n</${name}>`);
 		}
@@ -3815,6 +3882,16 @@ export class AgentSession {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
+		if (previousModel?.provider === ANTIGRAVITY_PROVIDER && nextModel.provider !== ANTIGRAVITY_PROVIDER) {
+			if (this._antigravityPlan !== undefined) {
+				this._antigravityPlan = undefined;
+				this._emit({ type: "antigravity_plan_changed", plan: undefined });
+			}
+			if (this._antigravitySubagents.size > 0) {
+				this._antigravitySubagents.clear();
+				this._emit({ type: "antigravity_subagent_changed", subagents: [] });
+			}
+		}
 		await this._extensionRunner.emit({
 			type: "model_select",
 			model: nextModel,
@@ -5512,7 +5589,7 @@ export class AgentSession {
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
-				getCallableTools: () => this._getCallableTools(),
+				getCallableTools: (toolCallId) => this._getCallableToolsForToolCall(toolCallId),
 			},
 			{
 				registerProvider: (name, config) => {

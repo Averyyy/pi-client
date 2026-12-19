@@ -236,6 +236,7 @@ export class AntigravityPlanReducer {
 				status: step.status === "skipped" || step.status === "failed" ? "cancelled" : step.status,
 			}));
 		}
+		if (this.acpMarkdown.size > 0) return undefined;
 		return [];
 	}
 

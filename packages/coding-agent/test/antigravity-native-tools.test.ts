@@ -203,4 +203,11 @@ describe("AntigravityNativeTools", () => {
 		expect(reducer.consumeTodoEntries()).toEqual([{ content: "Step 1", priority: "high", status: "in_progress" }]);
 		expect(reducer.consumeTodoEntries()).toBeUndefined();
 	});
+
+	it("returns undefined from consumeTodoEntries() when only markdown plan content exists", () => {
+		const reducer = new AntigravityPlanReducer();
+		expect(reducer.applyPlanMarkdown("md-1", "## Notes\n\nInvestigate edge cases").changed).toBe(true);
+		expect(reducer.current()?.markdown).toContain("Investigate edge cases");
+		expect(reducer.consumeTodoEntries()).toBeUndefined();
+	});
 });

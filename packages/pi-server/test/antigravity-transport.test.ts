@@ -108,6 +108,7 @@ describe("pi-server Antigravity transport optimization & session endpoints", () 
 			toolNames: ["read", "edit"],
 			additionalDirectories: ["/extra/dir"],
 			autoApproveTools: ["read"],
+			syncTodo: true,
 			instructions: largeInstructions,
 			promptExtension: "Custom extension guidance",
 		});
@@ -123,6 +124,7 @@ describe("pi-server Antigravity transport optimization & session endpoints", () 
 		expect(r1.stopReason).toBe("stop");
 		const firstReqAgy = capturedBodies[0].body.antigravity as Record<string, unknown>;
 		expect(firstReqAgy.config).toBeDefined();
+		expect((firstReqAgy.config as Record<string, unknown>).syncTodo).toBe(true);
 		expect(typeof firstReqAgy.configHash).toBe("string");
 
 		// Turn 2 sends ONLY { questions, configHash } (< 1KB antigravity payload).

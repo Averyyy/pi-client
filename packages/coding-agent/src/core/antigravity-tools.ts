@@ -16,6 +16,13 @@ import {
 } from "@earendil-works/pi-mcp";
 import { ANTIGRAVITY_CLIENT_NAME } from "./antigravity-acp.ts";
 
+export const ANTIGRAVITY_SHADOWED_TOOLS: ReadonlySet<string> = new Set(["todo", "ask_user_question"]);
+
+/** Whether a Pi tool is hidden from Antigravity by native-equivalent exclusions or the configured denylist. */
+export function isAntigravityExcludedTool(toolName: string, excludeMatcher?: (name: string) => boolean): boolean {
+	return ANTIGRAVITY_SHADOWED_TOOLS.has(toolName) || (excludeMatcher?.(toolName) ?? false);
+}
+
 export interface AntigravityMcpToolDefinition {
 	name: string;
 	description: string;

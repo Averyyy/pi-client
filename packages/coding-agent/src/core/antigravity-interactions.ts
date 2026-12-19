@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AgentToolCallOutcome } from "@earendil-works/pi-agent-core";
-import type { JsonObject, JsonValue } from "@earendil-works/pi-ai";
+import type { AssistantMessage, JsonObject, JsonValue, ToolCall } from "@earendil-works/pi-ai";
 import { McpError } from "@earendil-works/pi-mcp";
+import { ANTIGRAVITY_PROVIDER } from "./antigravity-acp.ts";
 import type { EventBus } from "./event-bus.ts";
 import type { ExtensionUIContext } from "./extensions/types.ts";
+
+export const ANTIGRAVITY_PLAN_TOOL_CALL_ID_PREFIX = "agy-plan-";
 
 export interface AcpPlanEntry {
 	content: string;
@@ -18,13 +21,32 @@ export function antigravityPlanResult(entries: AcpPlanEntry[]): AgentToolCallOut
 		status: status === "cancelled" ? "deleted" : status,
 	}));
 	return {
-		toolCall: { type: "toolCall", id: randomUUID(), name: "todo", arguments: { action: "list" } },
+		toolCall: {
+			type: "toolCall",
+			id: `${ANTIGRAVITY_PLAN_TOOL_CALL_ID_PREFIX}${randomUUID()}`,
+			name: "todo",
+			arguments: { action: "list" },
+		},
 		result: {
 			content: [{ type: "text", text: entries.map(({ content, status }) => `[${status}] ${content}`).join("\n") }],
 			details: { action: "list", params: {}, tasks, nextId: tasks.length + 1 },
 		},
 		isError: false,
 	};
+}
+
+/** Whether a tool call is a synthetic Antigravity plan-sync `todo` record (current prefix or legacy `{ action: "list" }`). */
+export function isSyntheticAntigravityPlanToolCall(
+	message: Pick<AssistantMessage, "provider">,
+	toolCall: Pick<ToolCall, "id" | "name" | "arguments">,
+): boolean {
+	if (message.provider !== ANTIGRAVITY_PROVIDER || toolCall.name !== "todo") return false;
+	if (toolCall.id.startsWith(ANTIGRAVITY_PLAN_TOOL_CALL_ID_PREFIX)) return true;
+	// Persisted JSONL session trust boundary: match legacy pre-prefix synthetic `{ action: "list" }` records.
+	const args: unknown = toolCall.arguments;
+	if (typeof args !== "object" || args === null || Array.isArray(args)) return false;
+	const keys = Object.keys(args);
+	return keys.length === 1 && keys[0] === "action" && (args as { action?: unknown }).action === "list";
 }
 
 interface AcpChoice {

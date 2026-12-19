@@ -457,6 +457,7 @@ function startAcp() {
 				} else if (text?.startsWith("codemode ")) {
 					const code = text.slice("codemode ".length);
 					await callMcp("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agy", version: "1.5.18" } });
+					await callMcp("tools/list");
 					const tool = await callMcp("tools/call", { name: "codemode", arguments: { code } });
 					update("agent_message_chunk", tool.content.map((block) => block.text ?? "").join(""));
 				} else if (text?.startsWith("read-skill ")) {

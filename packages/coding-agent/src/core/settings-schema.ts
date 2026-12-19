@@ -203,6 +203,12 @@ const AntigravitySettingsSchema = Type.Object({
 				"Optional allowlist of extension or SDK tool names or wildcard patterns (using *) exposed to Antigravity over MCP. When omitted, all non-builtin tools except todo and ask_user_question are exposed; set [] to disable.",
 		}),
 	),
+	excludeTools: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Optional denylist of Pi tool names or wildcard patterns (using *) hidden from Antigravity over MCP and codemode. Applied in addition to built-in native-equivalent exclusions (todo, ask_user_question).",
+		}),
+	),
 	additionalDirectories: Type.Optional(
 		Type.Array(Type.String(), {
 			description:

@@ -10,6 +10,7 @@ import { ANTIGRAVITY_PROVIDER, attachAntigravitySession, listAntigravitySessions
 import { readAntigravityInstructions } from "./antigravity-instructions.ts";
 import { answerAntigravityQuestion } from "./antigravity-interactions.ts";
 import { type AntigravityClient, AntigravityRuntime } from "./antigravity-runtime.ts";
+import { isAntigravityExcludedTool } from "./antigravity-tools.ts";
 import { AntigravityWorkspace } from "./antigravity-workspace.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
@@ -472,6 +473,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const antigravityTools = settingsManager.getAntigravityTools();
 				const allowAntigravityTool =
 					antigravityTools !== undefined ? createToolNameMatcher(antigravityTools) : undefined;
+				const antigravityExcludeTools = settingsManager.getAntigravityExcludeTools();
+				const excludeAntigravityTool =
+					antigravityExcludeTools !== undefined ? createToolNameMatcher(antigravityExcludeTools) : undefined;
 				const exposeDeferred = settingsManager.getAntigravityExposeDeferredTools();
 				const activeToolNames = new Set(session.getActiveToolNames());
 				const remoteAntigravity = !antigravity;
@@ -482,7 +486,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					.getAllTools()
 					.filter((tool) => {
 						if (!remoteAntigravity && tool.sourceInfo.source === "builtin") return false;
-						if (tool.name === "todo" || tool.name === "ask_user_question") return false;
+						if (isAntigravityExcludedTool(tool.name, excludeAntigravityTool)) return false;
 						if (allowAntigravityTool !== undefined && !allowAntigravityTool(tool.name)) return false;
 						if (tool.exposure === "hidden") return false;
 						if (tool.exposure === "direct" || tool.exposure === "model-only") {
@@ -519,6 +523,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					tools: antigravityToolDefs,
 					...(additionalDirectories?.length ? { additionalDirectories } : {}),
 					...(autoApproveTools !== undefined ? { autoApproveTools } : {}),
+					syncTodo: activeToolNames.has("todo"),
 					cwd,
 					answerQuestion: ui
 						? (request, signal) =>

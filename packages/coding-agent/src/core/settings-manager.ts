@@ -1393,6 +1393,21 @@ export class SettingsManager {
 		this.save();
 	}
 
+	/** Optional denylist of Pi tool names or `*` patterns hidden from Antigravity over MCP and codemode. */
+	getAntigravityExcludeTools(): string[] | undefined {
+		const tools = this.settings.antigravity?.excludeTools;
+		return Array.isArray(tools) ? tools.filter((tool): tool is string => typeof tool === "string") : undefined;
+	}
+
+	setAntigravityExcludeTools(tools: string[] | undefined): void {
+		if (!this.globalSettings.antigravity) {
+			this.globalSettings.antigravity = {};
+		}
+		this.globalSettings.antigravity.excludeTools = tools ? [...tools] : undefined;
+		this.markModified("antigravity", "excludeTools");
+		this.save();
+	}
+
 	/** Optional extra workspace directories accessible to Antigravity. */
 	getAntigravityAdditionalDirectories(): string[] | undefined {
 		const dirs = this.settings.antigravity?.additionalDirectories;

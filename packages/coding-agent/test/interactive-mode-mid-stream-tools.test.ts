@@ -3,6 +3,7 @@ import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai"
 import { Container, type TUI } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../src/core/agent-session.ts";
+import { AntigravityPlanWidget } from "../src/modes/interactive/components/antigravity-plan.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
@@ -15,6 +16,10 @@ type RenderSessionItems = (this: object, items: readonly AgentMessage[]) => void
 const handleEvent = (InteractiveMode.prototype as unknown as { handleEvent: HandleEvent }).handleEvent;
 const renderSessionItems = (InteractiveMode.prototype as unknown as { renderSessionItems: RenderSessionItems })
 	.renderSessionItems;
+const renderWidgets = (InteractiveMode.prototype as unknown as { renderWidgets: (this: object) => void }).renderWidgets;
+const renderWidgetContainer = (
+	InteractiveMode.prototype as unknown as { renderWidgetContainer: (...args: unknown[]) => void }
+).renderWidgetContainer;
 const addMessageToChat = (
 	InteractiveMode.prototype as unknown as {
 		addMessageToChat: (this: object, message: AgentMessage, options?: object) => void;
@@ -61,13 +66,13 @@ function fakeInteractiveMode() {
 
 function reply(
 	content: AssistantMessage["content"],
-	overrides: Partial<Pick<AssistantMessage, "stopReason" | "errorMessage">> = {},
+	overrides: Partial<Pick<AssistantMessage, "stopReason" | "errorMessage" | "provider">> = {},
 ): AssistantMessage {
 	return {
 		role: "assistant",
 		content,
 		api: "test-api",
-		provider: "test-provider",
+		provider: overrides.provider ?? "test-provider",
 		model: "test-model",
 		usage: {
 			input: 0,
@@ -397,5 +402,135 @@ describe("InteractiveMode tool rows for tools that run mid-reply", () => {
 			"PERSISTED_TOOL_OUTPUT",
 			"Error: Turn failed later",
 		]);
+	});
+
+	it("hides synthetic Antigravity plan-sync todo cards during live streaming and session reload while preserving non-agy todo calls", async () => {
+		const liveMode = fakeInteractiveMode();
+		const syntheticPrefixed = {
+			type: "toolCall" as const,
+			id: "agy-plan-123",
+			name: "todo",
+			arguments: { action: "list" },
+		};
+		const syntheticLegacy = {
+			type: "toolCall" as const,
+			id: "legacy-uuid",
+			name: "todo",
+			arguments: { action: "list" },
+		};
+		const agyMessage = reply([syntheticPrefixed, syntheticLegacy, { type: "text", text: "PLAN_SYNCED_TEXT" }], {
+			provider: "google-antigravity",
+		});
+
+		await handleEvent.call(liveMode, {
+			type: "message_start",
+			message: reply([], { provider: "google-antigravity" }),
+		});
+		await handleEvent.call(liveMode, {
+			type: "message_update",
+			message: agyMessage,
+			assistantMessageEvent: { type: "text_delta" },
+		} as AgentSessionEvent);
+		await handleEvent.call(liveMode, { type: "message_end", message: agyMessage });
+		await handleEvent.call(liveMode, {
+			type: "message_end",
+			message: toolResult(syntheticPrefixed.id, "todo", "[completed] Step 1"),
+		});
+		expect(liveMode.chatContainer.children.filter((child) => child instanceof ToolExecutionComponent)).toHaveLength(
+			0,
+		);
+		expect(liveMode.pendingTools.size).toBe(0);
+		expect(renderedChat(liveMode.chatContainer)).toContain("PLAN_SYNCED_TEXT");
+
+		const reloadMode = fakeInteractiveMode();
+		renderSessionItems.call(reloadMode, [
+			agyMessage,
+			toolResult(syntheticPrefixed.id, "todo", "[completed] Step 1"),
+			toolResult(syntheticLegacy.id, "todo", "[pending] Step 2"),
+		]);
+		expect(reloadMode.chatContainer.children.filter((child) => child instanceof ToolExecutionComponent)).toHaveLength(
+			0,
+		);
+		expect(reloadMode.pendingTools.size).toBe(0);
+		expect(renderedChat(reloadMode.chatContainer)).toContain("PLAN_SYNCED_TEXT");
+
+		const nonAgyMode = fakeInteractiveMode();
+		const realTodoCall = {
+			type: "toolCall" as const,
+			id: "todo-1",
+			name: "todo",
+			arguments: { action: "list" },
+		};
+		const nonAgyMessage = reply([realTodoCall], { provider: "openai" });
+		renderSessionItems.call(nonAgyMode, [nonAgyMessage, toolResult(realTodoCall.id, "todo", "REAL_TODO_RESULT")]);
+		expect(nonAgyMode.chatContainer.children.filter((child) => child instanceof ToolExecutionComponent)).toHaveLength(
+			1,
+		);
+		expect(renderedChat(nonAgyMode.chatContainer)).toContain("REAL_TODO_RESULT");
+	});
+
+	it("settles live pending synthetic tool results like ask_user_question on message_end", async () => {
+		const mode = fakeInteractiveMode();
+		const askCall = {
+			type: "toolCall" as const,
+			id: "ask-1",
+			name: "ask_user_question",
+			arguments: { questions: [] },
+		};
+		const assistant = reply([askCall], { provider: "google-antigravity" });
+		await handleEvent.call(mode, { type: "message_start", message: reply([], { provider: "google-antigravity" }) });
+		await handleEvent.call(mode, { type: "message_end", message: assistant });
+		expect(mode.pendingTools.has(askCall.id)).toBe(true);
+		await handleEvent.call(mode, {
+			type: "message_end",
+			message: toolResult(askCall.id, "ask_user_question", "USER_ANSWERED"),
+		});
+		expect(mode.pendingTools.has(askCall.id)).toBe(false);
+		expect(renderedChat(mode.chatContainer)).toContain("USER_ANSWERED");
+	});
+
+	it("suppresses rpiv-todos while AntigravityPlanWidget is active under google-antigravity and restores it after switching models", () => {
+		const planWidget = new AntigravityPlanWidget();
+		planWidget.update({
+			source: "steps",
+			updatedAt: 1000,
+			steps: [{ title: "Native step", status: "in_progress" }],
+		});
+		const rpivTodosWidget = { render: () => ["RPIV_TODOS_WIDGET"], invalidate: () => {} };
+		const otherWidget = { render: () => ["OTHER_WIDGET"], invalidate: () => {} };
+		const mode = {
+			...fakeInteractiveMode(),
+			widgetContainerAbove: new Container(),
+			widgetContainerBelow: new Container(),
+			extensionWidgetsAbove: new Map([
+				["rpiv-todos", rpivTodosWidget],
+				["other", otherWidget],
+			]),
+			extensionWidgetsBelow: new Map(),
+			antigravityPlanWidget: planWidget,
+			renderWidgetContainer,
+			session: {
+				model: { provider: "google-antigravity", id: "gemini-test" },
+				retryAttempt: 0,
+				modelRuntime: undefined,
+				getAntigravityNativeTool: () => undefined,
+				getAntigravitySubagents: () => [],
+			},
+		};
+
+		renderWidgets.call(mode);
+		const agyText = renderedChat(mode.widgetContainerAbove);
+		expect(agyText).toContain("Native step");
+		expect(agyText).not.toContain("RPIV_TODOS_WIDGET");
+		expect(agyText).toContain("OTHER_WIDGET");
+
+		// Simulate switching away from google-antigravity and clearing AntigravityPlanWidget.
+		mode.session.model = { provider: "openai", id: "gpt-test" };
+		planWidget.update(undefined);
+		renderWidgets.call(mode);
+		const switchedText = renderedChat(mode.widgetContainerAbove);
+		expect(switchedText).not.toContain("Native step");
+		expect(switchedText).toContain("RPIV_TODOS_WIDGET");
+		expect(switchedText).toContain("OTHER_WIDGET");
 	});
 });

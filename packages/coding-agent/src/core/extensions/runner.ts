@@ -66,6 +66,7 @@ import type {
 	MessageEndEvent,
 	MessageEndEventResult,
 	MessageRenderer,
+	PendingNamespace,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventResult,
@@ -385,7 +386,7 @@ export class ExtensionRunner {
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
 	private executeToolFn: ExtensionContextActions["executeTool"];
-	private getCallableToolsFn: () => readonly AgentTool[] = () => [];
+	private getCallableToolsFn: (toolCallId?: string) => readonly AgentTool[] = () => [];
 	/** Registered MCP servers already reported as unhandled. */
 	private readonly reportedMcpServers = new Set<string>();
 	private newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
@@ -985,7 +986,7 @@ export class ExtensionRunner {
 			tools: {
 				get() {
 					runner.assertActive();
-					return runner.getCallableToolsFn();
+					return runner.getCallableToolsFn(toolCallId);
 				},
 			},
 			executeTool: {
@@ -1542,6 +1543,10 @@ export class ExtensionRunner {
 		}
 
 		return { skillPaths, promptPaths, themePaths };
+	}
+
+	getPendingNamespaces(): PendingNamespace[] {
+		return [...this.runtime.pendingNamespaces.values()];
 	}
 
 	/** Emit input event. Transforms chain, "handled" short-circuits. */

@@ -2289,7 +2289,7 @@ export interface ExtensionContextActions {
 		options: ExecuteToolOptions,
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs `ExtensionToolContext.tools`. */
-	getCallableTools?: () => readonly AgentTool[];
+	getCallableTools?: (toolCallId?: string) => readonly AgentTool[];
 }
 
 /**

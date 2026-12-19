@@ -12,6 +12,7 @@ export interface AntigravityStaticConfig {
 	promptExtension?: string;
 	additionalDirectories?: string[];
 	autoApproveTools?: string[];
+	syncTodo?: boolean;
 }
 
 export type PiServerProviderCallbackRequest =

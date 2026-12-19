@@ -57,6 +57,7 @@ import {
 } from "./antigravity-native-tools.ts";
 import { type AntigravitySubagentEvent, AntigravitySubagentTracker } from "./antigravity-subagents.ts";
 import {
+	ANTIGRAVITY_SHADOWED_TOOLS,
 	type AntigravityMcpToolDefinition,
 	type AntigravityToolCallContext,
 	type AntigravityToolExecutor,
@@ -125,6 +126,8 @@ export interface AntigravityClient {
 	additionalDirectories?: readonly string[];
 	/** Optional allowlist patterns for auto-approving client MCP tools in PiServer mode. */
 	autoApproveTools?: readonly string[];
+	/** Whether to mirror Antigravity plan updates into synthetic `todo` tool results for Pi extensions. */
+	syncTodo?: boolean;
 	/** Client workspace working directory, when agy runs on PiServer. */
 	cwd?: string;
 	/** Pi's context files and model-invocable skills, translated into ACP `_meta.antigravity.systemPrompt.append`. */
@@ -644,14 +647,12 @@ export class AntigravityRuntime {
 		const signal = operationSignal(options?.signal);
 		const setupSignal = AbortSignal.any([signal, AbortSignal.timeout(options?.timeoutMs ?? 30_000)]);
 		const activeTools = getCurrentSystemMessage(context.messages)?.toolsAdded ?? [];
-		const showTodo = activeTools.some((tool) => tool.name === "todo");
+		const showTodo = client.syncTodo ?? activeTools.some((tool) => tool.name === "todo");
 		const exposed = new Set(client.toolNames);
 		// agy's native plan and questions stand in for Pi's todo and ask_user_question tools.
 		const tools: AntigravityMcpToolDefinition[] = client.tools
-			? client.tools.filter((tool) => tool.name !== "todo" && tool.name !== "ask_user_question")
-			: activeTools.filter(
-					(tool) => exposed.has(tool.name) && tool.name !== "todo" && tool.name !== "ask_user_question",
-				);
+			? client.tools.filter((tool) => !ANTIGRAVITY_SHADOWED_TOOLS.has(tool.name))
+			: activeTools.filter((tool) => exposed.has(tool.name) && !ANTIGRAVITY_SHADOWED_TOOLS.has(tool.name));
 		const needsToolServer = tools.length > 0;
 		const standaloneDirs = this.host === "PiServer" ? [] : (client.additionalDirectories ?? []);
 		const translatedInstructions = formatAntigravityInstructions(client.instructions, {

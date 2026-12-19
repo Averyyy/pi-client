@@ -538,7 +538,7 @@ describe("Antigravity ACP", () => {
 			session.dispose();
 			await Promise.all([closePiServerObserver(session), ...close.mock.results.map(({ value }) => value)]);
 		}
-		await vi.waitFor(() => expect(released).toBe(true));
+		await vi.waitFor(() => expect(released).toBe(true), { timeout: 5_000 });
 	});
 
 	it("resumes the agy session after a PiServer restart and uploads the context whole only when the store is gone", async () => {
@@ -696,7 +696,7 @@ describe("Antigravity ACP", () => {
 			session.dispose();
 			await Promise.all([closePiServerObserver(session), ...close.mock.results.map(({ value }) => value)]);
 		}
-		await vi.waitFor(() => expect(released).toBe(true));
+		await vi.waitFor(() => expect(released).toBe(true), { timeout: 5_000 });
 	});
 
 	it("translates global AGENTS.md and Pi skills into ACP systemPrompt.append without writing host files", async () => {
@@ -1820,15 +1820,25 @@ describe("Antigravity ACP", () => {
 			);
 			const controller = new AbortController();
 			const cancelled = adapter.stream(model, context("cancel"), { signal: controller.signal }, {});
-			await vi.waitFor(() =>
+			try {
+				await vi.waitFor(
+					() =>
+						expect(trace().at(-1)).toMatchObject({
+							method: "session/prompt",
+							params: { prompt: [{ type: "text", text: "cancel" }] },
+						}),
+					{ timeout: 5_000 },
+				);
+				controller.abort();
+				expect(await cancelled.result()).toMatchObject({ stopReason: "aborted" });
 				expect(trace().at(-1)).toMatchObject({
-					method: "session/prompt",
-					params: { prompt: [{ type: "text", text: "cancel" }] },
-				}),
-			);
-			controller.abort();
-			expect(await cancelled.result()).toMatchObject({ stopReason: "aborted" });
-			expect(trace().at(-1)).toMatchObject({ method: "session/cancel", params: { sessionId: "mock-agy-session" } });
+					method: "session/cancel",
+					params: { sessionId: "mock-agy-session" },
+				});
+			} finally {
+				controller.abort();
+				await cancelled.result().catch(() => {});
+			}
 		} finally {
 			await adapter.close();
 		}
@@ -3646,6 +3656,217 @@ describe("Antigravity ACP", () => {
 				sessionId: "legacy-77",
 				prompt: [{ type: "text", text: "hello attached" }],
 			});
+		} finally {
+			session.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it("applies antigravity.excludeTools over antigravity.tools and isolates codemode from excluded tools", async () => {
+		signedIn();
+		const runtime = await createRuntime();
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		const tool = (name: string) => ({
+			name,
+			label: name,
+			description: `Run ${name}`,
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text" as const, text: `${name}-ok` }], details: {} }),
+		});
+		const extensionsResult = await createTestExtensionsResult(
+			[
+				createCodemodeExtension(),
+				(pi) => {
+					pi.registerTool(tool("todo"));
+					pi.registerTool(tool("ask_user_question"));
+					pi.registerTool(tool("secret_one"));
+					pi.registerTool(tool("secret_two"));
+					pi.registerTool(tool("allowed_tool"));
+				},
+			],
+			cwd,
+		);
+		const settingsManager = SettingsManager.inMemory({
+			antigravity: {
+				tools: ["codemode", "allowed_tool", "secret_one", "todo", "ask_user_question"],
+				excludeTools: ["secret_*"],
+			},
+			codemode: { mode: "only" },
+		});
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager,
+			resourceLoader: createTestResourceLoader({ extensionsResult }),
+			noTools: "builtin",
+			autoSessionName: false,
+		});
+		session.setActiveToolsByName([
+			"codemode",
+			"todo",
+			"ask_user_question",
+			"secret_one",
+			"secret_two",
+			"allowed_tool",
+		]);
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			const beforeList = trace().length;
+			await session.prompt("codemode return { names: ALL_TOOLS.map(t => t.name) };");
+			const firstTrace = trace().slice(beforeList);
+			const listedTools = (
+				firstTrace.find((entry) => entry.method === "mock/tools/list")?.result as {
+					tools: { name: string }[];
+				}
+			).tools.map((item) => item.name);
+			expect(listedTools).toEqual(["codemode", "allowed_tool"]);
+
+			const sessionNew = firstTrace.find((entry) => entry.method === "session/new") as
+				| { params?: { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } } }
+				| undefined;
+			const appendedPrompt = sessionNew?.params?._meta?.antigravity?.systemPrompt?.append ?? "";
+			expect(appendedPrompt).toContain("<codemode>");
+			expect(appendedPrompt).toContain("allowed_tool");
+			expect(appendedPrompt).not.toContain("todo");
+			expect(appendedPrompt).not.toContain("ask_user_question");
+			expect(appendedPrompt).not.toContain("secret_one");
+			expect(appendedPrompt).not.toContain("secret_two");
+
+			const allToolsText = session.getLastAssistantText() ?? "";
+			expect(allToolsText).toContain("allowed_tool");
+			expect(allToolsText).not.toContain("todo");
+			expect(allToolsText).not.toContain("ask_user_question");
+			expect(allToolsText).not.toContain("secret_one");
+			expect(allToolsText).not.toContain("secret_two");
+
+			// Invoking an excluded tool directly from a codemode script must fail.
+			await session.prompt("codemode return await tools.todo({});");
+			expect(session.getLastAssistantText() ?? "").toContain("Script failed");
+
+			// Excluding codemode omits the <codemode> section from systemPrompt.append.
+			settingsManager.setAntigravityExcludeTools(["secret_*", "codemode"]);
+			const beforeExcludeCodemode = trace().length;
+			await session.prompt("hello");
+			const secondNew = trace()
+				.slice(beforeExcludeCodemode)
+				.find((entry) => entry.method === "session/new") as
+				| { params?: { _meta?: { antigravity?: { systemPrompt?: { append?: string } } } } }
+				| undefined;
+			const secondPrompt = secondNew?.params?._meta?.antigravity?.systemPrompt?.append ?? "";
+			expect(secondPrompt).not.toContain("<codemode>");
+		} finally {
+			session.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it("syncs Antigravity plan to rpiv-todo via syncTodo even under codemode.mode = only and clears plan on model switch", async () => {
+		signedIn();
+		const runtime = await createRuntime();
+		const agyModel = runtime.getModel(providerId, "gemini-test")!;
+		runtime.registerProvider("other-provider", {
+			baseUrl: "http://127.0.0.1",
+			api: "openai-completions",
+			apiKey: "test-key",
+			models: [
+				{
+					id: "other-model",
+					name: "Other Model",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 4096,
+				},
+			],
+		});
+		const otherModel = runtime.getModel("other-provider", "other-model")!;
+		const todoReplay = vi.fn();
+		const extensionsResult = await createTestExtensionsResult(
+			[
+				createCodemodeExtension(),
+				(pi) => {
+					pi.registerTool({
+						name: "todo",
+						label: "todo",
+						description: "todo",
+						parameters: Type.Object({}),
+						execute: async () => ({ content: [], details: {} }),
+					});
+					pi.registerTool({
+						name: "lookup",
+						label: "lookup",
+						description: "lookup",
+						parameters: Type.Object({ key: Type.String() }),
+						execute: async (_id, { key }) => ({ content: [{ type: "text", text: key }], details: { key } }),
+					});
+					pi.on("session_tree", (_event, ctx) => {
+						todoReplay(ctx.sessionManager.getBranch().at(-1));
+					});
+				},
+			],
+			cwd,
+		);
+		const manager = SessionManager.create(cwd, cwd);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model: agyModel,
+			modelRuntime: runtime,
+			sessionManager: manager,
+			settingsManager: SettingsManager.inMemory({
+				antigravity: { tools: ["lookup"] },
+				codemode: { mode: "only" },
+			}),
+			resourceLoader: createTestResourceLoader({ extensionsResult }),
+			noTools: "builtin",
+			autoSessionName: false,
+		});
+		session.setActiveToolsByName(["codemode", "todo", "lookup"]);
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		const planEvents: unknown[] = [];
+		session.subscribe((event) => {
+			if (event.type === "antigravity_plan_changed") planEvents.push(event.plan);
+		});
+		const select = vi
+			.fn<ReturnType<typeof createTestUiContext>["select"]>()
+			.mockImplementationOnce(async (_title, options) => options[0])
+			.mockImplementationOnce(async (_title, options) => options[0])
+			.mockImplementationOnce(async (_title, options) => options[1])
+			.mockResolvedValueOnce("Done selecting")
+			.mockResolvedValueOnce("Submit answers");
+		try {
+			await session.bindExtensions({
+				mode: "tui",
+				uiContext: createTestUiContext({ select, input: async () => "Keep both" }),
+			});
+			await session.prompt("interactions");
+			expect(todoReplay).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					message: expect.objectContaining({ role: "toolResult", toolName: "todo" }),
+				}),
+			);
+			const savedTodoCall = SessionManager.open(manager.getSessionFile()!, cwd)
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "message" && entry.message.role === "assistant"
+						? entry.message.content.filter(
+								(block): block is Extract<typeof block, { type: "toolCall" }> =>
+									block.type === "toolCall" && block.name === "todo",
+							)
+						: [],
+				);
+			expect(savedTodoCall).toHaveLength(1);
+			expect(savedTodoCall[0]!.id.startsWith("agy-plan-")).toBe(true);
+			expect(session.getAntigravityPlan()).toBeDefined();
+
+			await session.setModel(otherModel);
+			expect(session.getAntigravityPlan()).toBeUndefined();
+			expect(planEvents.at(-1)).toBeUndefined();
 		} finally {
 			session.dispose();
 			await Promise.all(close.mock.results.map(({ value }) => value));

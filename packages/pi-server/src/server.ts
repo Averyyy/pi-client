@@ -168,6 +168,7 @@ interface StreamRequestBody {
 		promptExtension?: string;
 		additionalDirectories?: string[];
 		autoApproveTools?: string[];
+		syncTodo?: boolean;
 	};
 }
 
@@ -1428,6 +1429,7 @@ async function handleStream(
 				...(typeof agy.promptExtension === "string" ? { promptExtension: agy.promptExtension } : {}),
 				...(agy.additionalDirectories ? { additionalDirectories: agy.additionalDirectories } : {}),
 				...(agy.autoApproveTools !== undefined ? { autoApproveTools: agy.autoApproveTools } : {}),
+				...(agy.syncTodo !== undefined ? { syncTodo: agy.syncTodo } : {}),
 			};
 		}
 	}
@@ -1609,6 +1611,7 @@ async function handleStream(
 				...(resolvedAgyConfig?.autoApproveTools !== undefined
 					? { autoApproveTools: resolvedAgyConfig.autoApproveTools }
 					: {}),
+				...(resolvedAgyConfig?.syncTodo !== undefined ? { syncTodo: resolvedAgyConfig.syncTodo } : {}),
 			};
 			agyStream = runtime.stream(
 				resolvedModel,
