@@ -47,6 +47,7 @@ function createTreeUI() {
 		showStatusIndicator: vi.fn((indicator: StatusIndicator) => indicator.dispose()),
 		clearStatusIndicator: vi.fn(),
 		restoreQueuedMessagesToEditor: vi.fn(),
+		clearChatContainer: vi.fn(),
 		renderInitialMessages: vi.fn(),
 		showStatus: vi.fn(),
 		showError: vi.fn(),

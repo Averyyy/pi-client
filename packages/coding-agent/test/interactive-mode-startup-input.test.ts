@@ -41,6 +41,7 @@ type StartupRunContext = {
 	};
 	options: InteractiveModeOptions;
 	version: string;
+	keybindings: { getLoadError: () => string | undefined };
 	checkForPackageUpdates: () => Promise<string[]>;
 	checkTmuxKeyboardSetup: () => Promise<string | undefined>;
 	maybeWarnAboutAnthropicSubscriptionAuth: () => Promise<void>;
@@ -139,6 +140,7 @@ describe("InteractiveMode startup model catalog", () => {
 			},
 			options: {},
 			version: "1.0.0",
+			keybindings: { getLoadError: () => undefined },
 			checkForPackageUpdates: async () => [],
 			checkTmuxKeyboardSetup: async () => undefined,
 			maybeWarnAboutAnthropicSubscriptionAuth: async () => {},

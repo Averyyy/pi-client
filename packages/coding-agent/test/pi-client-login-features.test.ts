@@ -158,7 +158,7 @@ describe("pi-client interactive login features", () => {
 			checkDaxnutsEasterEgg: vi.fn(),
 			resetExtensionUI: vi.fn(),
 			rebuildChatFromMessages: vi.fn(),
-			keybindings: { reload: vi.fn() },
+			keybindings: { reload: vi.fn(), getLoadError: () => undefined },
 			applyRuntimeSettings: vi.fn(),
 			themeController: { applyFromSettings: vi.fn() },
 			setupAutocompleteProvider: vi.fn(),

@@ -232,6 +232,7 @@ export class ModelRuntime implements Models {
 	private serverAccountsLoaded = false;
 	private antigravityLoaded = false;
 	private registrationRefresh: Promise<void> = Promise.resolve();
+	private registrationRefreshPending = 0;
 	private readonly registrationRefreshErrors = new Map<string, string>();
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
@@ -1356,11 +1357,13 @@ export class ModelRuntime implements Models {
 		const serverAccountsSeq = serverProviders.length > 0 ? ++this.serverAccountsSeq : this.serverAccountsSeq;
 		const refreshAntigravity = !options.providers || options.providers.includes(ANTIGRAVITY_PROVIDER);
 		const antigravitySeq = refreshAntigravity ? ++this.antigravityRefreshSeq : this.antigravityRefreshSeq;
-		try {
-			await raceWithAbortSignal(this.registrationRefresh, signal);
-		} catch (error) {
-			if (signal.aborted) return { aborted: true, errors: new Map() };
-			throw error;
+		if (this.registrationRefreshPending > 0) {
+			try {
+				await raceWithAbortSignal(this.registrationRefresh, signal);
+			} catch (error) {
+				if (signal.aborted) return { aborted: true, errors: new Map() };
+				throw error;
+			}
 		}
 		this.config = await ModelConfig.load(this.modelsPath);
 		this.configureRadiusProviders();
@@ -1494,6 +1497,7 @@ export class ModelRuntime implements Models {
 
 	private queueRegistrationRefresh(providerId: string): void {
 		const refresh = this.refresh({ allowNetwork: false, providers: [providerId] });
+		++this.registrationRefreshPending;
 		this.registrationRefresh = this.registrationRefresh
 			.then(async () => {
 				const result = await refresh;
@@ -1503,6 +1507,9 @@ export class ModelRuntime implements Models {
 			})
 			.catch((error: unknown) => {
 				this.registrationRefreshErrors.set(providerId, error instanceof Error ? error.message : String(error));
+			})
+			.finally(() => {
+				--this.registrationRefreshPending;
 			});
 	}
 

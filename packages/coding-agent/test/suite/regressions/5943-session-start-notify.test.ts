@@ -47,6 +47,7 @@ type RebindContext = {
 	bindCurrentSessionExtensions: () => Promise<void>;
 	subscribeToAgent: () => void;
 	updateAvailableProviderCount: () => Promise<void>;
+	syncAntigravityPlanWidget: (plan: unknown) => void;
 	syncAntigravitySubagentWidget: (subagents: readonly unknown[]) => void;
 	updateEditorBorderColor: () => void;
 	updateTerminalTitle: () => void;
@@ -269,6 +270,7 @@ describe("regression #5943: session_start transient UI", () => {
 				},
 				subscribeToAgent: () => events.push("subscribe"),
 				updateAvailableProviderCount: async () => {},
+				syncAntigravityPlanWidget: () => {},
 				syncAntigravitySubagentWidget: () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
@@ -321,6 +323,7 @@ describe("regression #5943: session_start transient UI", () => {
 					});
 				},
 				updateAvailableProviderCount: async () => {},
+				syncAntigravityPlanWidget: () => {},
 				syncAntigravitySubagentWidget: () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
@@ -376,6 +379,7 @@ describe("regression #5943: session_start transient UI", () => {
 					});
 				},
 				updateAvailableProviderCount: async () => {},
+				syncAntigravityPlanWidget: () => {},
 				syncAntigravitySubagentWidget: () => {},
 				updateEditorBorderColor: () => {},
 				updateTerminalTitle: () => {},
