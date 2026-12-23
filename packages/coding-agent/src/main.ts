@@ -890,13 +890,13 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			console.error(chalk.dim(event.message));
 		}
 	};
-	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
+	const prepareRuntimeServices = async ({
 		cwd,
 		agentDir,
 		sessionManager,
 		sessionStartEvent,
 		projectTrustContext,
-	}) => {
+	}: Parameters<CreateAgentSessionRuntimeFactory>[0]) => {
 		const isInitialRuntime = sessionStartEvent === undefined;
 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 		const cachedProjectTrust = projectTrustByCwd.get(cwd);
@@ -1024,6 +1024,34 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			}
 		}
 
+		if (isInitialRuntime) {
+			setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
+			applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
+			configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
+		}
+
+		return {
+			services,
+			diagnostics,
+			sessionOptions,
+			cliThinkingFromModel,
+		};
+	};
+	if (parsed.listModels !== undefined) {
+		const prepared = await prepareRuntimeServices({ cwd: sessionManager.getCwd(), agentDir, sessionManager });
+		writeDiagnosticsToStderr(deduplicateDiagnostics([...startupSettingsDiagnostics, ...prepared.diagnostics]));
+		const pattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
+		await listModels(prepared.services.modelRuntime, pattern, AbortSignal.timeout(15_000));
+		await prepared.services.modelRuntime.dispose();
+		process.exitCode = 0;
+		if (process.platform === "win32") return;
+		process.exit(0);
+	}
+	const createRuntime: CreateAgentSessionRuntimeFactory = async (runtimeOptions) => {
+		const { sessionManager, sessionStartEvent } = runtimeOptions;
+		const { services, diagnostics, sessionOptions, cliThinkingFromModel } =
+			await prepareRuntimeServices(runtimeOptions);
+
 		const created = await createAgentSessionFromServices({
 			services,
 			sessionManager,
@@ -1062,9 +1090,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	time("createAgentSessionRuntime");
 	const { services, session, modelFallbackMessage } = runtime;
 	const { settingsManager, modelRuntime } = services;
-	setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
-	applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
-	configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());
 
 	// Taking them marks them reported, so the modes do not report them again after a session replacement.
 	const startupDiagnostics = deduplicateDiagnostics([
@@ -1072,15 +1097,6 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		...runtime.takeUnreportedDiagnostics(),
 	]);
 	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
-	if (parsed.listModels !== undefined) {
-		writeDiagnosticsToStderr(startupDiagnostics);
-		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
-		await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
-		await runtime.dispose();
-		process.exitCode = 0;
-		if (process.platform === "win32") return;
-		process.exit(0);
-	}
 
 	// Read piped stdin content (if any) - skip for RPC mode which uses stdin for JSON-RPC
 	let stdinContent: string | undefined;
@@ -1122,7 +1138,9 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 		(!session.model ||
 			(session.model.provider === "unknown" && session.model.id === "unknown" && session.model.api === "unknown"))
 	) {
-		console.error(chalk.red(modelRuntime.getCatalogError() ?? formatNoModelsAvailableMessage()));
+		console.error(
+			chalk.red(modelRuntime.getCatalogError() ?? modelFallbackMessage ?? formatNoModelsAvailableMessage()),
+		);
 		await runtime.dispose();
 		process.exitCode = 1;
 		if (process.platform === "win32") return;

@@ -31,7 +31,7 @@
 	"dependencies": {
 		"@earendil-works/pi-agent-core": "npm:@averyyy/pi-agent-core@1.8.0-piclient.5",
 		"@earendil-works/pi-ai": "npm:@averyyy/pi-ai@1.8.0-piclient.5",
-		"@earendil-works/pi-coding-agent": "1.10.0"
+		"@earendil-works/pi-coding-agent": "1.11.0"
 	},
 	"keywords": [
 		"pi-server",

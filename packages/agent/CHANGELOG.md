@@ -7,6 +7,12 @@
 - Preserved uncommitted steering and follow-up messages when next-turn preparation fails, keeping queue order and explicit queue clears.
 - Preserved active telemetry parents across experimental harness provider requests, summaries, deferred polls, and cancellation.
 
+## [1.11.0] - 2026-12-21
+
+### Added
+
+- `AgentLoopConfig.missingToolError` (also on `Agent` and `runToolCall()`'s options): the error text of a call naming a tool the loop does not have, instead of `Tool <name> not found`, so an app can say where such a tool is
+
 ## [1.10.0] - 2026-12-11
 
 ## [1.9.1] - 2026-12-10

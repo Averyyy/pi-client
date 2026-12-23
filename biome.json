@@ -43,6 +43,5 @@
 			"!!**/node_modules",
 			"!!apps"
 		]
-	},
-	"plugins": ["./scripts/biome/model-type-comparison.grit"]
+	}
 }

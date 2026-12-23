@@ -246,6 +246,8 @@ export class ModelRuntime implements Models {
 	private readonly providerAvailabilitySeq = new Map<string, number>();
 	private availabilityError: string | undefined;
 	private readonly credentialOperations = new Map<string, Promise<unknown>>();
+	/** Aborted by dispose(), so a replaced runtime starts no new OAuth refresh. */
+	private readonly lifetime = new AbortController();
 
 	private get antigravityAuthSource(): string {
 		return this.piServerMode ? "PiServer Antigravity CLI" : "local Antigravity CLI";
@@ -493,8 +495,8 @@ export class ModelRuntime implements Models {
 
 	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
 		const providers = this.models.getProviders();
-		const [allAvailable, checks, credentials] = await Promise.all([
-			this.collectAllAvailable(undefined, { signal }),
+		const [available, checks, credentials] = await Promise.all([
+			this.collectAvailable(undefined, { signal }),
 			Promise.all(
 				providers.map(
 					async (provider): Promise<[string, AuthCheck | undefined]> => [
@@ -514,7 +516,7 @@ export class ModelRuntime implements Models {
 		);
 		this.snapshot = {
 			all: [...this.models.getModels()],
-			available: allAvailable.filter((model) => isModelType(model, "chat")),
+			available: [...available],
 			configuredProviders,
 			storedProviders: new Set(credentials.map((entry) => entry.providerId)),
 			auth,
@@ -537,6 +539,25 @@ export class ModelRuntime implements Models {
 		});
 	}
 
+	/**
+	 * Both models.json and a provider refresh can change the catalog before an availability
+	 * check runs. Cancellation does not roll those changes back.
+	 * Keep eligibility by provider and ID, not by model object: a removed ID disappears,
+	 * a retained ID uses its current definition, and a new ID waits for approval.
+	 * Unlike updateModelSnapshot(), this never infers eligibility from configured auth.
+	 */
+	private filteredCatalog(approved: readonly Model<Api>[]) {
+		const ids = new Map<string, Set<string>>();
+		for (const model of approved) {
+			const providerIds = ids.get(model.provider);
+			if (providerIds) providerIds.add(model.id);
+			else ids.set(model.provider, new Set([model.id]));
+		}
+		const all = this.models.getModels();
+		return { all, available: all.filter((model) => ids.get(model.provider)?.has(model.id)) };
+	}
+
+	/** A scoped check can change eligibility only for its own provider. */
 	private async refreshProviderAvailability(providerId: string, signal: AbortSignal): Promise<void> {
 		// Invalidate any full availability pass that started before this credential change.
 		++this.availabilityRefreshSeq;
@@ -544,8 +565,8 @@ export class ModelRuntime implements Models {
 		this.providerAvailabilitySeq.set(providerId, providerSeq);
 		const errorSeq = ++this.availabilityErrorSeq;
 		try {
-			const [allAvailable, auth, credential] = await Promise.all([
-				this.collectAllAvailable(providerId, { signal }),
+			const [available, auth, credential] = await Promise.all([
+				this.collectAvailable(providerId, { signal }),
 				this.checkAuth(providerId, { signal }),
 				providerId === ANTIGRAVITY_PROVIDER
 					? Promise.resolve(this.antigravityModels !== undefined)
@@ -555,7 +576,6 @@ export class ModelRuntime implements Models {
 			]);
 			signal.throwIfAborted();
 			if (this.providerAvailabilitySeq.get(providerId) !== providerSeq) return;
-			const available = allAvailable.filter((model) => isModelType(model, "chat"));
 			const configuredProviders = new Set(this.snapshot.configuredProviders);
 			const storedProviders = new Set(this.snapshot.storedProviders);
 			const authByProvider = new Map(this.snapshot.auth);
@@ -568,16 +588,9 @@ export class ModelRuntime implements Models {
 			}
 			if (credential) storedProviders.add(providerId);
 			else storedProviders.delete(providerId);
-			const all = [...this.models.getModels()];
-			const availableById = new Map(
-				[...this.snapshot.available.filter((model) => model.provider !== providerId), ...available].map((model) => [
-					`${model.provider}\0${model.id}`,
-					model,
-				]),
-			);
+			const others = this.snapshot.available.filter((model) => model.provider !== providerId);
 			this.snapshot = {
-				all,
-				available: all.flatMap((model) => availableById.get(`${model.provider}\0${model.id}`) ?? []),
+				...this.filteredCatalog([...others, ...available]),
 				configuredProviders,
 				storedProviders,
 				auth: authByProvider,
@@ -662,6 +675,22 @@ export class ModelRuntime implements Models {
 	async getAllAvailable(providerId?: string, options?: AuthOperationOptions): Promise<readonly AnyModel[]> {
 		await raceWithAbortSignal(this.registrationRefresh, options?.signal);
 		return this.collectAllAvailable(providerId, options);
+	}
+
+	private async collectAvailable(providerId?: string, options?: AuthOperationOptions): Promise<readonly Model<Api>[]> {
+		const providers = providerId ? [providerId] : this.models.getProviders().map((provider) => provider.id);
+		return (
+			await Promise.all(
+				providers.map(async (id) => {
+					if (id === ANTIGRAVITY_PROVIDER) return this.getModels(id);
+					if (this.isServerAccountProvider(id)) {
+						options?.signal?.throwIfAborted();
+						return this.serverAccounts.get(id)?.loggedIn ? this.getModels(id) : [];
+					}
+					return this.models.getAvailable(id, options);
+				}),
+			)
+		).flat();
 	}
 
 	private async collectAllAvailable(
@@ -793,13 +822,16 @@ export class ModelRuntime implements Models {
 		providerOrModel: string | AnyModel,
 		overrides: ModelRuntimeAuthOverrides = {},
 	): Promise<AuthResult | undefined> {
+		const signal = this.withLifetime(overrides.signal);
 		const providerId = typeof providerOrModel === "string" ? providerOrModel : providerOrModel.provider;
 		if (providerId === ANTIGRAVITY_PROVIDER || this.isServerAccountProvider(providerId)) {
-			overrides.signal?.throwIfAborted();
+			signal.throwIfAborted();
 			return undefined;
 		}
-		if (typeof providerOrModel === "string") return this.models.getAuth(providerOrModel, overrides);
-		const resolution = await this.models.getAuth(providerOrModel, overrides);
+		// Auth resolution refreshes an expiring OAuth token, so it stops with the runtime.
+		const resolutionOverrides = { ...overrides, signal };
+		if (typeof providerOrModel === "string") return this.models.getAuth(providerOrModel, resolutionOverrides);
+		const resolution = await this.models.getAuth(providerOrModel, resolutionOverrides);
 		if (!resolution) return undefined;
 		const configuredHeaders = resolveConfiguredModelHeaders(
 			providerOrModel,
@@ -851,7 +883,6 @@ export class ModelRuntime implements Models {
 			if (result.aborted) signal.throwIfAborted();
 			const refreshError = result.errors.get(providerId);
 			if (refreshError) throw refreshError;
-			this.updateModelSnapshot();
 			await this.refreshProviderAvailability(providerId, signal);
 		} catch (cause) {
 			throw new CredentialSynchronizationError(providerId, operation, credential, { cause });
@@ -891,6 +922,21 @@ export class ModelRuntime implements Models {
 	/** Wait for pending credential writes before process exit so rotated OAuth tokens are persisted. */
 	settleCredentialWrites(): Promise<void> {
 		return this.credentials.settled();
+	}
+
+	/**
+	 * Retire this runtime when a session replaces it: its catalog refreshes and auth resolution stop,
+	 * so it starts no new OAuth refresh. Resolves when credential writes in progress have finished. pi-ai
+	 * finishes and saves an OAuth refresh whose token request has started even when it is aborted, so
+	 * exiting after this does not lose a rotated refresh token (#11692).
+	 */
+	dispose(): Promise<void> {
+		this.lifetime.abort();
+		return this.credentials.settled();
+	}
+
+	private withLifetime(signal: AbortSignal | undefined): AbortSignal {
+		return signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
 	}
 
 	async listCredentials(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
@@ -1300,7 +1346,9 @@ export class ModelRuntime implements Models {
 	async refresh(
 		options: ModelsRefreshOptions & { refreshServerAccounts?: boolean } = {},
 	): Promise<ModelsRefreshResult> {
-		if (options.signal?.aborted) return { aborted: true, errors: new Map() };
+		// A catalog refresh resolves (and so refreshes) expired OAuth credentials; it stops with the runtime.
+		const signal = this.withLifetime(options.signal);
+		if (signal.aborted) return { aborted: true, errors: new Map() };
 		const serverProviders = [...this.builtins.keys()].filter(
 			(providerId): providerId is PiServerAccountProviderId =>
 				this.isServerAccountProvider(providerId) && (!options.providers || options.providers.includes(providerId)),
@@ -1309,30 +1357,37 @@ export class ModelRuntime implements Models {
 		const refreshAntigravity = !options.providers || options.providers.includes(ANTIGRAVITY_PROVIDER);
 		const antigravitySeq = refreshAntigravity ? ++this.antigravityRefreshSeq : this.antigravityRefreshSeq;
 		try {
-			await raceWithAbortSignal(this.registrationRefresh, options.signal);
+			await raceWithAbortSignal(this.registrationRefresh, signal);
 		} catch (error) {
-			if (options.signal?.aborted) return { aborted: true, errors: new Map() };
+			if (signal.aborted) return { aborted: true, errors: new Map() };
 			throw error;
 		}
 		this.config = await ModelConfig.load(this.modelsPath);
 		this.configureRadiusProviders();
 		if (options.providers) {
 			for (const providerId of new Set(options.providers)) this.recomposeProvider(providerId);
-			this.updateModelSnapshot();
 		} else {
 			this.rebuildProviders();
 		}
 		const refreshOptions = {
 			...options,
+			signal,
 			allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled,
 		};
-		const result = await runWithServerCatalogBatch(() => this.models.refresh(refreshOptions));
+		// Published pi-ai builds before ModelsStore returned void and accepted a provider ID.
+		// The fallback keeps source-mode CLI tests working without rebuilding workspace dependencies.
+		const result = ((await runWithServerCatalogBatch(() => this.models.refresh(refreshOptions))) as
+			| ModelsRefreshResult
+			| undefined) ?? {
+			aborted: signal.aborted,
+			errors: new Map(),
+		};
 		const errors = new Map(result.errors);
 		if (refreshAntigravity && !this.piServerMode) {
 			try {
 				const timeout = AbortSignal.timeout(15_000);
-				const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-				const catalog = await readAntigravityCatalog(process.cwd(), signal);
+				const antigravitySignal = AbortSignal.any([signal, timeout]);
+				const catalog = await readAntigravityCatalog(process.cwd(), antigravitySignal);
 				if (antigravitySeq === this.antigravityRefreshSeq) {
 					this.antigravityModels = catalog?.models;
 					this.antigravityTier = catalog?.tier;
@@ -1340,7 +1395,7 @@ export class ModelRuntime implements Models {
 					this.antigravityError = undefined;
 				}
 			} catch (error) {
-				if (!options.signal?.aborted && antigravitySeq === this.antigravityRefreshSeq) {
+				if (!signal.aborted && antigravitySeq === this.antigravityRefreshSeq) {
 					const failure = error instanceof Error ? error : new Error(String(error));
 					this.antigravityError = failure.message;
 					errors.set(ANTIGRAVITY_PROVIDER, failure);
@@ -1365,8 +1420,8 @@ export class ModelRuntime implements Models {
 			];
 			try {
 				const snapshot = forceServerAccounts
-					? await refreshPiServerAccounts(requested.length === 1 ? requested[0] : undefined, options.signal)
-					: await readPiServerAccounts(options.signal);
+					? await refreshPiServerAccounts(requested.length === 1 ? requested[0] : undefined, signal)
+					: await readPiServerAccounts(signal);
 				if (serverProviders.length > 0 && serverAccountsSeq === this.serverAccountsSeq) {
 					this.applyServerAccounts(snapshot);
 					for (const account of snapshot.accounts) {
@@ -1385,7 +1440,7 @@ export class ModelRuntime implements Models {
 					if (this.antigravityError) errors.set(ANTIGRAVITY_PROVIDER, new Error(this.antigravityError));
 				}
 			} catch (error) {
-				if (!options.signal?.aborted) {
+				if (!signal.aborted) {
 					const failure = error instanceof Error ? error : new Error(String(error));
 					if (serverProviders.length > 0 && serverAccountsSeq === this.serverAccountsSeq) {
 						this.serverAccountsError = failure.message;
@@ -1398,22 +1453,23 @@ export class ModelRuntime implements Models {
 				}
 			}
 		}
-		this.updateModelSnapshot();
 		if (options.providers) {
+			this.snapshot = { ...this.snapshot, ...this.filteredCatalog(this.snapshot.available) };
 			await Promise.all(
 				[...new Set(options.providers)].map(async (providerId) => {
 					try {
-						await this.refreshProviderAvailability(providerId, operationSignal(options.signal));
+						await this.refreshProviderAvailability(providerId, signal);
 					} catch (error) {
-						if (!options.signal?.aborted) {
+						if (!signal.aborted) {
 							errors.set(providerId, error instanceof Error ? error : new Error(String(error)));
 						}
 					}
 				}),
 			);
 		} else {
+			this.updateModelSnapshot();
 			try {
-				await this.queueAvailabilityRefresh(options.signal);
+				await this.queueAvailabilityRefresh(signal);
 			} catch {
 				// Availability errors are recorded by the latest pass; refreshed models remain usable.
 			}
@@ -1422,7 +1478,7 @@ export class ModelRuntime implements Models {
 			if (!errors.has(id) && (options.providers === undefined || options.providers.includes(id)))
 				this.registrationRefreshErrors.delete(id);
 		}
-		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
+		return { aborted: result.aborted || signal.aborted, errors };
 	}
 
 	private applyServerAccounts(snapshot: PiServerAccountsSnapshot): void {
@@ -1437,14 +1493,13 @@ export class ModelRuntime implements Models {
 	}
 
 	private queueRegistrationRefresh(providerId: string): void {
+		const refresh = this.refresh({ allowNetwork: false, providers: [providerId] });
 		this.registrationRefresh = this.registrationRefresh
 			.then(async () => {
-				const result = await this.models.refresh({ allowNetwork: false, providers: [providerId] });
+				const result = await refresh;
 				const error = result.errors.get(providerId);
-				if (error) throw error;
-				this.updateModelSnapshot();
-				await this.refreshProviderAvailability(providerId, operationSignal());
-				this.registrationRefreshErrors.delete(providerId);
+				if (error) this.registrationRefreshErrors.set(providerId, error.message);
+				else this.registrationRefreshErrors.delete(providerId);
 			})
 			.catch((error: unknown) => {
 				this.registrationRefreshErrors.set(providerId, error instanceof Error ? error.message : String(error));

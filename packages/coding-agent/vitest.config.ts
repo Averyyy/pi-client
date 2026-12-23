@@ -1,10 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { defineConfig, mergeConfig } from "vitest/config";
-import baseConfig, { workspaceSourcePaths } from "../../vitest.base.ts";
+import { fileURLToPath } from "node:url";
+import { configDefaults, defineConfig, mergeConfig } from "vitest/config";
+import baseConfig, { isolatedTestFiles, SHARED_WORKER_SETUP, workspaceSourcePaths } from "../../vitest.base.ts";
 
-export default mergeConfig(
+// The tests share workers (`isolate: false`): a module the files import is evaluated once per worker instead of once
+// per file (about two thirds of this suite's CPU). Mocks, stubbed globals and env are undone after each test, the
+// process's environment, directory and timers after each file (vitest.shared-setup.ts); the files that mock modules or
+// rely on fresh module state run isolated in vitest.isolated.config.ts.
+const ROOT = fileURLToPath(new URL(".", import.meta.url));
+// Vitest's default include, as this project uses it.
+export const ISOLATED = isolatedTestFiles(ROOT, ["**/*.{test,spec}.?(c|m)[jt]s?(x)"]);
+
+export const shared = mergeConfig(
 	baseConfig,
 	defineConfig({
 		test: {
@@ -17,6 +26,8 @@ export default mergeConfig(
 				PI_SERVER_ACCOUNT_STORE_DIR: join(tmpdir(), `pi-client-test-accounts-${randomUUID()}`),
 			},
 			unstubEnvs: true,
+			unstubGlobals: true,
+			restoreMocks: true,
 			reporters: process.env.GITHUB_ACTIONS ? ["dot", "github-actions"] : ["dot"],
 			silent: "passed-only",
 			server: {
@@ -36,4 +47,9 @@ export default mergeConfig(
 			],
 		},
 	}),
+);
+
+export default mergeConfig(
+	shared,
+	defineConfig({ test: { isolate: false, exclude: [...configDefaults.exclude, ...ISOLATED], setupFiles: [SHARED_WORKER_SETUP] } }),
 );

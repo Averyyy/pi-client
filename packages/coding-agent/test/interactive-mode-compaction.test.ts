@@ -90,7 +90,10 @@ describe("InteractiveMode compaction events", () => {
 				usage: previousUsage,
 			},
 		];
-		const fakeThis = { renderSessionItems: vi.fn() };
+		const fakeThis = {
+			sessionManager: { getBranch: () => entries },
+			renderSessionItems: vi.fn(),
+		};
 		const renderSessionEntries = Reflect.get(InteractiveMode.prototype, "renderSessionEntries") as (
 			this: typeof fakeThis,
 			entries: SessionEntry[],
@@ -106,7 +109,7 @@ describe("InteractiveMode compaction events", () => {
 				{ type: "compaction_cost", kind: "compaction", usage: previousUsage },
 			],
 			expect.any(Map),
-			{},
+			{ nativeToolNotesByMessage: expect.any(Map) },
 		);
 		const [items, messageMeta] = fakeThis.renderSessionItems.mock.calls[0] as [
 			unknown[],
@@ -188,6 +191,9 @@ describe("InteractiveMode compaction events", () => {
 			renderSessionEntries: Reflect.get(InteractiveMode.prototype, "renderSessionEntries"),
 			renderSessionItems: vi.fn(),
 			isRenderableTranscriptEntry: Reflect.get(InteractiveMode.prototype, "isRenderableTranscriptEntry"),
+			clearChatContainer: Reflect.get(InteractiveMode.prototype, "clearChatContainer"),
+			toolRendererKeys: new Map(),
+			antigravitySubagentCards: new Map(),
 			rebuildChatFromMessages: Reflect.get(InteractiveMode.prototype, "rebuildChatFromMessages"),
 			loadedTranscriptEntryIds: new Set<string>(),
 			transcriptWindowInitialized: false,
@@ -235,7 +241,7 @@ describe("InteractiveMode compaction events", () => {
 				{ type: "compaction_cost", kind: "compaction", usage },
 			],
 			expect.any(Map),
-			{},
+			{ nativeToolNotesByMessage: expect.any(Map) },
 		);
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
 		expect(fakeThis.restoreWorkingStatusIndicator).toHaveBeenCalledTimes(1);
@@ -342,6 +348,54 @@ describe("InteractiveMode compaction events", () => {
 		expect(fakeThis.clearStatusIndicator).toHaveBeenCalledWith("retry");
 		expect(fakeThis.restoreWorkingStatusIndicator).toHaveBeenCalledTimes(1);
 		expect(fakeThis.showError).not.toHaveBeenCalled();
+	});
+
+	test("marks the top of the chat when a compaction entry is appended at a turn boundary", async () => {
+		const kept: SessionEntry = {
+			type: "message",
+			id: "kept",
+			parentId: null,
+			timestamp: "2025-01-01T00:00:00Z",
+			message: { role: "user", content: "kept", timestamp: 0 },
+		};
+		const compaction: SessionEntry = {
+			type: "compaction",
+			id: "compaction",
+			parentId: "kept",
+			timestamp: "2025-01-02T00:00:00Z",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 456,
+		};
+		const postCompaction: SessionEntry = {
+			type: "message",
+			id: "post",
+			parentId: "compaction",
+			timestamp: "2025-01-02T00:00:01Z",
+			message: { role: "user", content: "after", timestamp: 1 },
+		};
+		const fakeThis = {
+			isInitialized: true,
+			footer: { invalidate: vi.fn() },
+			programStatus: { handleEvent: vi.fn() },
+			entriesRenderedByBoundaryCompaction: new Set<string>(),
+			sessionManager: {
+				getBranch: vi.fn().mockReturnValue([kept, compaction, postCompaction]),
+			},
+			rebuildChatFromMessages: vi.fn(),
+			ui: { requestRender: vi.fn() },
+		};
+		const handleEvent = Reflect.get(InteractiveMode.prototype, "handleEvent") as (
+			this: typeof fakeThis,
+			event: { type: "entry_appended"; entry: SessionEntry },
+		) => Promise<void>;
+
+		await handleEvent.call(fakeThis, { type: "entry_appended", entry: compaction });
+
+		expect(fakeThis.rebuildChatFromMessages).toHaveBeenCalledTimes(1);
+		expect(fakeThis.entriesRenderedByBoundaryCompaction.has("post")).toBe(true);
+		expect(fakeThis.footer.invalidate).toHaveBeenCalledTimes(2);
+		expect(fakeThis.ui.requestRender).toHaveBeenCalledTimes(1);
 	});
 
 	test("updates the working state when the same agent run resumes after compaction", async () => {
@@ -465,6 +519,9 @@ describe("InteractiveMode compaction events", () => {
 			addCustomEntryToChat: Reflect.get(InteractiveMode.prototype, "addCustomEntryToChat"),
 			addAntigravityCompactionToChat: Reflect.get(InteractiveMode.prototype, "addAntigravityCompactionToChat"),
 			isRenderableTranscriptEntry: Reflect.get(InteractiveMode.prototype, "isRenderableTranscriptEntry"),
+			clearChatContainer: Reflect.get(InteractiveMode.prototype, "clearChatContainer"),
+			toolRendererKeys: new Map(),
+			antigravitySubagentCards: new Map(),
 			rebuildChatFromMessages: Reflect.get(InteractiveMode.prototype, "rebuildChatFromMessages"),
 			getMarkdownThemeWithSettings: () => undefined,
 			getMarkdownTransformers: () => [],

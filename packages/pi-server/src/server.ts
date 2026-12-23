@@ -2323,9 +2323,13 @@ async function handleModelOperation(
 
 function resolveOperationModels(models: Models, model: AnyModel, options?: ImagesOptions | ClassifierOptions): Models {
 	const provider = models.getProvider(model.provider);
-	const hasDeclaredApi = provider
+	const hasListedApi = provider
 		?.getAllModels?.()
 		.some((candidate) => candidate.type === model.type && candidate.api === model.api);
+	const hasDeclaredApi =
+		hasListedApi ||
+		(model.type === "image" && provider?.imageApis?.includes(model.api)) ||
+		(model.type === "classifier" && provider?.classifierApis?.includes(model.api));
 	if (
 		hasDeclaredApi &&
 		((model.type === "image" && provider?.generateImages) || (model.type === "classifier" && provider?.classify))
