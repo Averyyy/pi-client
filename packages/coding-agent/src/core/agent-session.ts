@@ -781,6 +781,8 @@ export class AgentSession {
 	private _attachAntigravitySession?: AgentSessionConfig["attachAntigravitySession"];
 	private _antigravityCommands: readonly AcpAvailableCommand[] | undefined;
 	private _antigravityUsage: AcpUsageUpdate | undefined;
+	private _antigravityContextWindow: number | undefined;
+	private _antigravityUsageUnknownAfterCompaction = false;
 	private _antigravityAutoCompactFloor: number | undefined = undefined;
 	private readonly _antigravitySubagents = new Map<string, AntigravitySubagentSnapshot>();
 	private _antigravityPlan: AntigravityPlanSnapshot | undefined;
@@ -804,6 +806,7 @@ export class AgentSession {
 	private readonly _antigravityCompactions = new Set<string>();
 	/** agy compacted its context this turn; Pi compacts its own transcript once the turn ends. */
 	private _antigravityCompacted = false;
+	private _antigravityUsageUpdatedSinceCompaction = false;
 	private _antigravityToolEvents: Promise<unknown> = Promise.resolve();
 	private _toolPromptSnippets: Map<string, string> = new Map();
 	private _toolPromptGuidelines: Map<string, string[]> = new Map();
@@ -1320,12 +1323,26 @@ export class AgentSession {
 
 	/** Record live ACP context usage from Antigravity. */
 	updateAntigravityUsage(usage: AcpUsageUpdate | undefined): void {
+		const wasUnknown = this._antigravityUsageUnknownAfterCompaction;
 		if (usage === undefined) {
 			this._antigravityAutoCompactFloor = undefined;
-		} else if (this._antigravityAutoCompactFloor !== undefined && usage.used < this._antigravityAutoCompactFloor) {
-			this._antigravityAutoCompactFloor = usage.used;
+			this._antigravityContextWindow = undefined;
+			this._antigravityUsageUnknownAfterCompaction = false;
+		} else {
+			if (usage.size > 0) this._antigravityContextWindow = usage.size;
+			this._antigravityUsageUnknownAfterCompaction = false;
+			if (this._antigravityCompacted) this._antigravityUsageUpdatedSinceCompaction = true;
+			if (this._antigravityAutoCompactFloor !== undefined && usage.used < this._antigravityAutoCompactFloor) {
+				this._antigravityAutoCompactFloor = usage.used;
+			}
 		}
-		if (this._antigravityUsage?.used === usage?.used && this._antigravityUsage?.size === usage?.size) return;
+		if (
+			this._antigravityUsage?.used === usage?.used &&
+			this._antigravityUsage?.size === usage?.size &&
+			wasUnknown === this._antigravityUsageUnknownAfterCompaction
+		) {
+			return;
+		}
 		this._antigravityUsage = usage;
 		this._emit({ type: "antigravity_usage_changed", usage });
 	}
@@ -1368,7 +1385,7 @@ export class AgentSession {
 		this._antigravityNativeTools.clear();
 		this._antigravityPendingNoteRecords = [];
 		this._antigravityAutoCompactFloor = undefined;
-		if (result.usage) this.updateAntigravityUsage(result.usage);
+		this.updateAntigravityUsage(result.usage);
 		return result;
 	}
 
@@ -1428,7 +1445,10 @@ export class AgentSession {
 		}
 		if (update.sessionUpdate !== "compaction_update" || update.status === "in_progress") return;
 		this._antigravityCompactions.delete(update.compactionId);
-		if (update.status === "completed") this._antigravityCompacted = true;
+		if (update.status === "completed") {
+			this._antigravityCompacted = true;
+			this._antigravityUsageUpdatedSinceCompaction = false;
+		}
 		this._emit({
 			type: "compaction_end",
 			reason: "threshold",
@@ -4322,6 +4342,19 @@ export class AgentSession {
 				: undefined;
 	}
 
+	private _markAntigravityUsageUnknownAfterCompaction(): void {
+		const knownSize = this._antigravityUsage?.size ?? this._antigravityContextWindow;
+		if (knownSize !== undefined && knownSize > 0) {
+			this._antigravityContextWindow = knownSize;
+		}
+		const changed = this._antigravityUsage !== undefined || !this._antigravityUsageUnknownAfterCompaction;
+		this._antigravityUsage = undefined;
+		this._antigravityUsageUnknownAfterCompaction = true;
+		if (changed) {
+			this._emit({ type: "antigravity_usage_changed", usage: undefined });
+		}
+	}
+
 	private async _runAntigravityCompact(
 		model: Model<string>,
 		signal: AbortSignal,
@@ -4334,7 +4367,9 @@ export class AgentSession {
 			reasoning: toProviderReasoning(this.thinkingLevel),
 			signal,
 		});
-		if (agyResult.usage) this.updateAntigravityUsage(agyResult.usage);
+		if (agyResult.usage && agyResult.usage.size > 0) {
+			this._antigravityContextWindow = agyResult.usage.size;
+		}
 		if (signal.aborted) {
 			throw new Error("Compaction cancelled");
 		}
@@ -4431,6 +4466,7 @@ export class AgentSession {
 				);
 			}
 			this._recordAntigravityAutoCompactFloor(model, settings);
+			this._markAntigravityUsageUnknownAfterCompaction();
 			this._recordAntigravityCompaction("manual", tokensBefore);
 			this._clearManualCompactionState();
 			this._emit({
@@ -4498,6 +4534,7 @@ export class AgentSession {
 				);
 				if (agyCompacted) {
 					this._recordAntigravityAutoCompactFloor(model, settings);
+					this._markAntigravityUsageUnknownAfterCompaction();
 				}
 				if (summaryModel.provider === ANTIGRAVITY_PROVIDER) {
 					if (!agyCompacted) {
@@ -4783,6 +4820,8 @@ export class AgentSession {
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (this._antigravityCompacted) {
 			this._antigravityCompacted = false;
+			const usageStillStale = !this._antigravityUsageUpdatedSinceCompaction;
+			this._antigravityUsageUpdatedSinceCompaction = false;
 			// Pi's summary needs a model other than agy; "none" would mean the session model, agy itself.
 			if (
 				settings.enabled &&
@@ -4800,6 +4839,7 @@ export class AgentSession {
 				);
 				if (this.model?.provider === ANTIGRAVITY_PROVIDER) {
 					this._recordAntigravityAutoCompactFloor(this.model, settings);
+					if (usageStillStale) this._markAntigravityUsageUnknownAfterCompaction();
 				}
 				if (getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== previousCompactionId) {
 					return shouldContinue;
@@ -4810,6 +4850,7 @@ export class AgentSession {
 			const entry = this._recordAntigravityCompaction("threshold", tokensBefore);
 			if (this.model?.provider === ANTIGRAVITY_PROVIDER) {
 				this._recordAntigravityAutoCompactFloor(this.model, settings);
+				if (usageStillStale) this._markAntigravityUsageUnknownAfterCompaction();
 			}
 			if (entry) this._emit({ type: "entry_appended", entry });
 			return false;
@@ -5021,6 +5062,9 @@ export class AgentSession {
 						return false;
 					}
 					this._recordAntigravityAutoCompactFloor(model, settings);
+					if (agyCompacted) {
+						this._markAntigravityUsageUnknownAfterCompaction();
+					}
 					if (summaryModel.provider === ANTIGRAVITY_PROVIDER) {
 						if (agyCompacted) {
 							const entry = this._recordAntigravityCompaction("threshold", agyTokensBefore);
@@ -6443,14 +6487,38 @@ export class AgentSession {
 		const model = this._limitsModel();
 		if (!model) return undefined;
 
-		if (model.provider === ANTIGRAVITY_PROVIDER && this._antigravityUsage) {
-			const contextWindow = model.contextWindow > 0 ? model.contextWindow : this._antigravityUsage.size;
+		if (model.provider === ANTIGRAVITY_PROVIDER) {
+			const contextWindow =
+				model.contextWindow > 0
+					? model.contextWindow
+					: (this._antigravityUsage?.size ?? this._antigravityContextWindow ?? 0);
+			if (this._antigravityUsage) {
+				if (contextWindow > 0) {
+					return {
+						tokens: this._antigravityUsage.used,
+						contextWindow,
+						percent: (this._antigravityUsage.used / contextWindow) * 100,
+					};
+				}
+			}
+			if (this._antigravityUsageUnknownAfterCompaction) {
+				return { tokens: null, contextWindow, percent: null };
+			}
 			if (contextWindow > 0) {
-				return {
-					tokens: this._antigravityUsage.used,
-					contextWindow,
-					percent: (this._antigravityUsage.used / contextWindow) * 100,
-				};
+				const branch = this.sessionManager.getBranch();
+				const boundaryIndex = branch.findLastIndex((entry) => this._isAntigravityCompactionBoundary(entry));
+				if (boundaryIndex >= 0) {
+					const hasPostCompactionAssistant = branch
+						.slice(boundaryIndex + 1)
+						.some(
+							(entry) =>
+								entry.type === "message" &&
+								entry.message.role === "assistant" &&
+								entry.message.stopReason !== "aborted" &&
+								entry.message.stopReason !== "error",
+						);
+					if (!hasPostCompactionAssistant) return { tokens: null, contextWindow, percent: null };
+				}
 			}
 		}
 

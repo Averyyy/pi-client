@@ -403,7 +403,7 @@ export class AntigravityRuntime {
 				update: (update) => applyCompactUpdate(update as AcpUpdate & JsonObject, tracker),
 			};
 			try {
-				return await this.runCompactPrompt(
+				const compactResult = await this.runCompactPrompt(
 					acp,
 					conversation,
 					model.id,
@@ -413,6 +413,10 @@ export class AntigravityRuntime {
 					setupSignal,
 					tracker,
 				);
+				// Post-compaction context usage is unknown until the next turn reports usage_update;
+				// clear cached lastUsage so prompt() does not replay pre-compaction tokens.
+				conversation.lastUsage = undefined;
+				return compactResult;
 			} catch (error) {
 				await this.close();
 				throw this.formatError(error);
@@ -426,8 +430,13 @@ export class AntigravityRuntime {
 			let activeConversation: Pick<Conversation, "sessionId" | "configOptions"> | undefined;
 			const tempAcp = new AntigravityAcp(this.cwd, [], (method, params) => {
 				if (method === "session/update") {
-					if (!activeConversation) return;
 					const { sessionId, update } = params as { sessionId: string; update: AcpUpdate & JsonObject };
+					if (!activeConversation) {
+						if (sessionId === resumable.sessionId && update.sessionUpdate === "usage_update") {
+							applyCompactUpdate(update, tracker);
+						}
+						return;
+					}
 					if (sessionId !== activeConversation.sessionId) return;
 					if (update.sessionUpdate === "config_option_update" && update.configOptions) {
 						activeConversation.configOptions = update.configOptions;
@@ -1141,6 +1150,9 @@ export class AntigravityRuntime {
 				conversation.subagents.applyUpdate(conversation.sessionId, parsed.raw);
 				return;
 			case "compaction":
+				if (parsed.update.sessionUpdate === "compaction_update" && parsed.update.status === "completed") {
+					conversation.lastUsage = undefined;
+				}
 				this.activeTurn?.client.showCompaction?.(parsed.update as AcpCompactionUpdate);
 				return;
 			case "plan": {

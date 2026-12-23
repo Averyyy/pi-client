@@ -8392,7 +8392,11 @@ export class InteractiveMode {
 				const contextDisplay =
 					agyUsage && agyUsage.size > 0
 						? `${agyUsage.used.toLocaleString()} / ${agyUsage.size.toLocaleString()} (${((agyUsage.used / agyUsage.size) * 100).toFixed(1)}%)`
-						: "Pending first turn";
+						: stats.contextUsage && stats.contextUsage.tokens === null
+							? stats.contextUsage.contextWindow > 0
+								? `? / ${stats.contextUsage.contextWindow.toLocaleString()}`
+								: "?"
+							: "Pending first turn";
 				info += `${theme.fg("dim", "Context:")} ${contextDisplay}`;
 				if (agySubagents.length > 0) {
 					const runningCount = agySubagents.filter((entry) => entry.status === "running").length;

@@ -23,6 +23,7 @@ import type { AntigravityToolDisplay } from "../src/core/antigravity-native-tool
 import { type AntigravityClient, AntigravityRuntime } from "../src/core/antigravity-runtime.ts";
 import { AntigravityWorkspace } from "../src/core/antigravity-workspace.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
+import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { streamPiServerAntigravity } from "../src/core/pi-server-client.ts";
 import { closePiServerObserver } from "../src/core/pi-server-observer.ts";
@@ -34,7 +35,10 @@ import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import { VIRTUAL_MODEL_API } from "../src/core/virtual-models.ts";
 import { createCodemodeExtension } from "../src/extensions/codemode/index.ts";
+import { FooterComponent } from "../src/modes/interactive/components/footer.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { runPrintMode } from "../src/modes/print-mode.ts";
+import { stripAnsi } from "../src/utils/ansi.ts";
 import { createTestUiContext } from "./suite/harness.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
@@ -1035,21 +1039,42 @@ describe("Antigravity ACP", () => {
 				expect(reasons).toEqual(automatic ? ["threshold"] : []);
 				if (automatic) {
 					expect(session.getContextUsage()).toEqual({
-						tokens: 52428,
+						tokens: null,
 						contextWindow: 50_000,
-						percent: (52428 / 50_000) * 100,
+						percent: null,
 					});
+					expect(session.getAntigravityUsage()).toBeUndefined();
 					expect(appendedTypes).toEqual([ANTIGRAVITY_COMPACTION_CUSTOM_TYPE]);
 					// Following turn with unchanged still-over-threshold usage must not re-loop compaction.
 					await session.prompt("follow-up");
 					expect(reasons).toEqual(["threshold"]);
+					expect(session.getContextUsage()).toEqual({
+						tokens: null,
+						contextWindow: 50_000,
+						percent: null,
+					});
 					// Once usage drops below threshold and rises over it again, auto-compaction triggers once more.
 					await session.prompt("usage-turn:10000");
 					expect(reasons).toEqual(["threshold"]);
+					expect(session.getContextUsage()).toEqual({
+						tokens: 10_000,
+						contextWindow: 50_000,
+						percent: 20,
+					});
 					await session.prompt("usage-turn:45000");
 					expect(reasons).toEqual(["threshold", "threshold"]);
+					expect(session.getContextUsage()).toEqual({
+						tokens: null,
+						contextWindow: 50_000,
+						percent: null,
+					});
 				}
 				await expect(session.compact("Keep the initial requirement")).resolves.toBeUndefined();
+				expect(session.getContextUsage()).toEqual({
+					tokens: null,
+					contextWindow: automatic ? 50_000 : 1_048_576,
+					percent: null,
+				});
 				expect(sessionManager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(0);
 				expect(
 					sessionManager
@@ -3255,6 +3280,83 @@ describe("Antigravity ACP", () => {
 			await session.compact("both sides");
 			expect(summarySpy).toHaveBeenCalled();
 			expect(sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(true);
+		} finally {
+			session.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it("shows '?' in context usage and footer after agy compaction until the next usage_update", async () => {
+		signedIn();
+		initTheme(undefined, false);
+		const runtime = await createRuntime();
+		const model = runtime.getModel(providerId, "gemini-test")!;
+		expect(model.contextWindow).toBe(0);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model,
+			modelRuntime: runtime,
+			sessionManager: SessionManager.inMemory(cwd),
+			settingsManager: SettingsManager.inMemory({
+				compaction: { enabled: true, keepRecentTokens: 1 },
+			}),
+			resourceLoader: createTestResourceLoader(),
+			noTools: "all",
+			autoSessionName: false,
+		});
+		const footerData: ReadonlyFooterDataProvider = {
+			getGitBranch: () => null,
+			getExtensionStatuses: () => new Map(),
+			getAvailableProviderCount: () => 1,
+			onBranchChange: () => () => {},
+		};
+		const footer = new FooterComponent(session, footerData);
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		try {
+			await session.bindExtensions({ mode: "tui" });
+			await session.prompt("usage-turn");
+			expect(session.getContextUsage()).toEqual({
+				tokens: 52428,
+				contextWindow: 1_048_576,
+				percent: (52428 / 1_048_576) * 100,
+			});
+			expect(stripAnsi(footer.render(120).join("\n"))).toContain("5.0%/1.0M");
+
+			await session.compactAntigravityOnly();
+			expect(session.getAntigravityUsage()).toBeUndefined();
+			expect(session.getContextUsage()).toEqual({
+				tokens: null,
+				contextWindow: 1_048_576,
+				percent: null,
+			});
+			expect(stripAnsi(footer.render(120).join("\n"))).toContain("?/1.0M");
+
+			await session.prompt("follow-up");
+			expect(session.getAntigravityUsage()).toBeUndefined();
+			expect(session.getContextUsage()).toEqual({
+				tokens: null,
+				contextWindow: 1_048_576,
+				percent: null,
+			});
+			expect(stripAnsi(footer.render(120).join("\n"))).toContain("?/1.0M");
+
+			await session.prompt("usage-turn:12000");
+			expect(session.getContextUsage()).toEqual({
+				tokens: 12_000,
+				contextWindow: 1_048_576,
+				percent: (12_000 / 1_048_576) * 100,
+			});
+			expect(stripAnsi(footer.render(120).join("\n"))).toContain("1.1%/1.0M");
+
+			await session.prompt("compact-with-usage");
+			expect(session.getAntigravityUsage()).toBeUndefined();
+			expect(session.getContextUsage()).toEqual({
+				tokens: null,
+				contextWindow: 1_048_576,
+				percent: null,
+			});
+			expect(stripAnsi(footer.render(120).join("\n"))).toContain("?/1.0M");
 		} finally {
 			session.dispose();
 			await Promise.all(close.mock.results.map(({ value }) => value));
