@@ -221,7 +221,11 @@ describe("pi-client interactive login features", () => {
 			if (!(dialog instanceof LoginDialogComponent)) throw new Error("Missing login dialog");
 			dialog.handleInput("fixture-code");
 			dialog.handleInput("\n");
-			await vi.waitFor(() => expect(output()).toContain("Configure Radius MCP"));
+			await vi.waitFor(() =>
+				expect(output()).toContain(
+					"Configure the Radius MCP for the best experience within Pi and to add web search?",
+				),
+			);
 			expect(login).toHaveBeenCalledTimes(1);
 			input("\n");
 			await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));

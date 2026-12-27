@@ -15,9 +15,10 @@ describe("the built-in provider list", () => {
 	it("is pi-ai's built-in providers and the Google AI Ultra plan's, ids, names and sign-in labels, in order, both ways", async () => {
 		const ultra = await loadProvider("google-ai-ultra");
 		assert.ok(ultra !== undefined);
-		const expected = builtinProviders().flatMap((provider) =>
-			provider.id === "google" ? [provider, ultra] : [provider],
-		);
+		// Exclude the fork-only `devin` provider, which Pi Roam does not register as a built-in kind.
+		const expected = builtinProviders()
+			.filter((provider) => provider.id !== "devin")
+			.flatMap((provider) => (provider.id === "google" ? [provider, ultra] : [provider]));
 		const listed: readonly BuiltInProvider[] = BUILT_IN_PROVIDERS;
 		assert.deepEqual(
 			listed.map(({ deviceCode: _, ...provider }) => provider),
