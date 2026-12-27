@@ -38,6 +38,7 @@ import {
 	type ImageModel,
 	type ImagesContext,
 	type ImagesOptions,
+	type KnownClassifierApi,
 	type Message,
 	type Model,
 	type Models,
@@ -2165,7 +2166,7 @@ async function handleAccountRequest(
 	}
 }
 
-const CLASSIFIER_APIS: Record<string, ProviderClassifier> = {
+const CLASSIFIER_APIS: Record<KnownClassifierApi, ProviderClassifier> = {
 	"typesafe-system-one": typesafeSystemOneApi(),
 	"cloudflare-workers-ai-system-one": cloudflareWorkersAISystemOneApi(),
 	"llama-cpp-classify": llamaCppClassifyApi(),
@@ -2354,7 +2355,9 @@ function resolveOperationModels(models: Models, model: AnyModel, options?: Image
 			createProvider({ id: model.provider, models: [model], auth, images: { [model.api]: api } }),
 		);
 	} else if (model.type === "classifier") {
-		const api = CLASSIFIER_APIS[model.api];
+		const api = Object.hasOwn(CLASSIFIER_APIS, model.api)
+			? CLASSIFIER_APIS[model.api as KnownClassifierApi]
+			: undefined;
 		if (!api) throw new Error(`No classifier API registered on pi-server: ${model.api}`);
 		requestModels.setProvider(
 			createProvider({ id: model.provider, models: [model], auth, classifiers: { [model.api]: api } }),

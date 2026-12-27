@@ -1,4 +1,5 @@
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -223,5 +224,31 @@ describe("pi-server Antigravity transport optimization & session endpoints", () 
 		expect(reply.content.some((block) => block.type === "text" && block.text === "gemini-test: resumed turn")).toBe(
 			true,
 		);
+	});
+
+	it("deletes persisted .agy.json and .agy-config.json files when deleting a session", async () => {
+		const sessionId = "transport-delete-1";
+		const stream = await streamPiServerAntigravity(
+			model,
+			{ messages: [{ role: "user", content: "hello before delete", timestamp: 1 }] },
+			{ sessionId, antigravityCwd: "/client/repo" },
+			{ cwd: "/client/repo", toolNames: ["read"], promptExtension: "delete test" },
+		);
+		const reply = await stream.result();
+		expect(reply.stopReason).toBe("stop");
+
+		const hash = createHash("sha256").update(sessionId).digest("hex");
+		const agyRecordPath = join(storeDir, `${hash}.agy.json`);
+		const agyConfigPath = join(storeDir, `${hash}.agy-config.json`);
+		expect(existsSync(agyRecordPath)).toBe(true);
+		expect(existsSync(agyConfigPath)).toBe(true);
+
+		const delRes = await fetch(`${baseUrl}/api/session/${encodeURIComponent(sessionId)}`, {
+			method: "DELETE",
+			headers: { Authorization: "Bearer tok" },
+		});
+		expect(delRes.status).toBe(200);
+		expect(existsSync(agyRecordPath)).toBe(false);
+		expect(existsSync(agyConfigPath)).toBe(false);
 	});
 });

@@ -18,6 +18,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { registerApiProvider, registerFauxProvider, resetApiProviders } from "@earendil-works/pi-ai/compat";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { compactLegacy as realCompactLegacy } from "../../agent/src/harness/compaction/compaction.ts";
 import { stream as streamAnthropic } from "../../ai/src/api/anthropic-messages.ts";
@@ -722,6 +723,30 @@ describe("pi-server HTTP", () => {
 		});
 		expect(res.status).toBe(200);
 		expect(readFileSync(join(uploadDir, "file.txt"), "utf-8")).toBe("hello");
+	});
+
+	it("rejects receiving into an existing destination without overwriting it", async () => {
+		const payload = JSON.stringify({
+			name: "existing.txt",
+			entries: [{ path: "", type: "file", data: Buffer.from("original").toString("base64") }],
+		});
+		const first = await fetch(`${baseUrl}/api/receive`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+			body: payload,
+		});
+		expect(first.status).toBe(200);
+
+		const duplicate = await fetch(`${baseUrl}/api/receive`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", Authorization: "Bearer test-token" },
+			body: JSON.stringify({
+				name: "existing.txt",
+				entries: [{ path: "", type: "file", data: Buffer.from("overwritten").toString("base64") }],
+			}),
+		});
+		expect(duplicate.status).toBe(409);
+		expect(readFileSync(join(uploadDir, "existing.txt"), "utf-8")).toBe("original");
 	});
 
 	it("applies inlined staticContext and replaced tree during compaction", async () => {
@@ -2042,6 +2067,72 @@ describe("pi-server HTTP", () => {
 			stream.push({ type: "done", reason: "stop", message });
 			stream.end();
 			await streamReader.cancel().catch(() => {});
+		}
+	});
+
+	it("registers every built-in classifier and image API for custom provider dispatch", async () => {
+		const classifierApis = new Set<string>();
+		const imageApis = new Set<string>();
+		for (const provider of builtinProviders()) {
+			for (const api of provider.classifierApis ?? []) classifierApis.add(api);
+			for (const api of provider.imageApis ?? []) imageApis.add(api);
+		}
+		expect(classifierApis.size).toBeGreaterThan(0);
+		expect(imageApis.size).toBeGreaterThan(0);
+
+		const headers = { "Content-Type": "application/json", Authorization: "Bearer test-token" };
+		for (const api of classifierApis) {
+			const res = await fetch(`${baseUrl}/api/classify`, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					sessionId: `custom-classifier-${api}`,
+					runId: `run-${api}`,
+					ephemeral: true,
+					model: {
+						type: "classifier",
+						id: "custom-model",
+						name: "Custom",
+						api,
+						provider: "custom-unlisted-provider",
+						baseUrl: "http://127.0.0.1:1",
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 4096,
+					},
+					context: { messages: [] },
+					options: { apiKey: "test-key", maxRetries: 0, timeoutMs: 50 },
+				}),
+			});
+			expect(res.status).toBe(200);
+			const text = await res.text();
+			expect(text).not.toContain(`No classifier API registered on pi-server: ${api}`);
+		}
+		for (const api of imageApis) {
+			const res = await fetch(`${baseUrl}/api/generate-images`, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					sessionId: `custom-image-${api}`,
+					runId: `run-${api}`,
+					ephemeral: true,
+					model: {
+						type: "image",
+						id: "custom-image-model",
+						name: "Custom Image",
+						api,
+						provider: "custom-unlisted-provider",
+						baseUrl: "http://127.0.0.1:1",
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					},
+					context: { prompt: "test" },
+					options: { apiKey: "test-key", maxRetries: 0, timeoutMs: 50 },
+				}),
+			});
+			expect(res.status).toBe(200);
+			const text = await res.text();
+			expect(text).not.toContain(`No image API registered on pi-server: ${api}`);
 		}
 	});
 });

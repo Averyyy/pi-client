@@ -111,8 +111,12 @@ describe("openAntigravityTools MCP server", () => {
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
 		});
-		const listJson = (await listRes.json()) as { result: { tools: { name: string; annotations?: object }[] } };
+		const listJson = (await listRes.json()) as {
+			result: { tools: { name: string; annotations?: object; _meta?: Record<string, unknown> }[] };
+		};
 		expect(listJson.result.tools[0]).not.toHaveProperty("annotations");
+		expect(listJson.result.tools[0]).not.toHaveProperty("_meta");
+		expect(listJson.result.tools[1]).not.toHaveProperty("_meta");
 		expect(listJson.result.tools[1].annotations).toEqual({ readOnlyHint: true });
 
 		subAbort.abort();

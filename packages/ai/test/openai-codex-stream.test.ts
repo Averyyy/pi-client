@@ -3208,4 +3208,68 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
 		expect(codexRequests).toBe(4);
 	});
+
+	it("observes reader.cancel rejections and releases the reader lock when SSE aborts", async () => {
+		const token = mockToken();
+		const encoder = new TextEncoder();
+		let unhandledRejection: unknown;
+		const onUnhandledRejection = (reason: unknown) => {
+			unhandledRejection = reason;
+		};
+		process.on("unhandledRejection", onUnhandledRejection);
+
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(
+					encoder.encode(
+						`${[
+							`data: ${JSON.stringify({
+								type: "response.output_item.added",
+								item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+							})}`,
+							`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
+							`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "first" })}`,
+						].join("\n\n")}\n\n`,
+					),
+				);
+			},
+			cancel() {
+				return Promise.reject(new Error("body already errored"));
+			},
+		});
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })),
+		);
+
+		try {
+			const model = buildCodexModel("gpt-5.1-codex");
+			const context = normalizeContext({
+				systemPrompt: "You are a helpful assistant.",
+				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+			});
+			const controller = new AbortController();
+			const resultStream = streamOpenAICodexResponses(model, context, {
+				apiKey: token,
+				transport: "sse",
+				signal: controller.signal,
+			});
+
+			for await (const event of resultStream) {
+				if (event.type === "text_delta" && event.delta === "first") {
+					controller.abort();
+				}
+			}
+
+			const result = await resultStream.result();
+			await new Promise((resolve) => setImmediate(resolve));
+
+			expect(result.stopReason).toBe("aborted");
+			expect(stream.locked).toBe(false);
+			expect(unhandledRejection).toBeUndefined();
+		} finally {
+			process.off("unhandledRejection", onUnhandledRejection);
+		}
+	});
 });

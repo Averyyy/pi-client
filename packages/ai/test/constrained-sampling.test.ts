@@ -334,6 +334,55 @@ describe("constrained tool sampling", () => {
 		});
 	});
 
+	it("omits custom item IDs when a grammar-constrained tool becomes a regular function tool", () => {
+		const context = normalizeContext({
+			messages: [
+				{
+					role: "assistant",
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-test",
+					content: [
+						{
+							type: "toolCall",
+							id: "call_1|ctc_existing",
+							name: "sample_tool",
+							arguments: { payload: "abc" },
+						},
+					],
+					usage: makeUsage(),
+					stopReason: "toolUse",
+					timestamp: Date.now(),
+				},
+				{
+					role: "toolResult",
+					toolCallId: "call_1|ctc_existing",
+					toolName: "sample_tool",
+					content: [{ type: "text", text: "done" }],
+					isError: false,
+					timestamp: Date.now(),
+				},
+			],
+		});
+
+		const messages = convertResponsesMessages(makeModel(), context, new Set(["openai"]));
+
+		const call = messages.find((item) => "type" in item && item.type === "function_call");
+		expect(call).toEqual({
+			type: "function_call",
+			call_id: "call_1",
+			name: "sample_tool",
+			arguments: '{"payload":"abc"}',
+			status: "completed",
+		});
+		expect(call && "id" in call ? call.id : undefined).toBeUndefined();
+		expect(messages).toContainEqual({
+			type: "function_call_output",
+			call_id: "call_1",
+			output: "done",
+		});
+	});
+
 	// earendil-works/radius#115: a gateway forwards another model's history as a foreign provider.
 	it("drops foreign item ids when replaying grammar calls as custom Responses items", () => {
 		const context = normalizeContext({

@@ -629,4 +629,58 @@ globalThis.fetch = () => { writeFileSync(${JSON.stringify(fetchMarker)}, "fetch"
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it.each([
+		{ label: "--version", cliArgs: ["--version"], expectedStatus: 0 },
+		{ label: "invalid --mode", cliArgs: ["--mode", "bogus"], expectedStatus: 1 },
+	])("exits on $label before model services contact pi-server", ({ cliArgs, expectedStatus }) => {
+		const root = mkdtempSync(join(tmpdir(), "pi-client-early-exit-"));
+		try {
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir);
+			const fetchMarker = join(root, "fetch-called");
+			const preloadPath = join(root, "fetch-trap.mjs");
+			writeFileSync(
+				preloadPath,
+				`import { writeFileSync } from "node:fs";
+globalThis.fetch = () => { writeFileSync(${JSON.stringify(fetchMarker)}, "fetch"); throw new Error("Unexpected server request"); };`,
+			);
+			const result = spawnSync(
+				process.execPath,
+				[
+					"--import",
+					sourceLoader,
+					"--import",
+					pathToFileURL(preloadPath).href,
+					join(pkgRoot, "src", "pi-client-cli.ts"),
+					...cliArgs,
+				],
+				{
+					cwd: root,
+					env: {
+						PATH: process.env.PATH,
+						SystemRoot: process.env.SystemRoot,
+						WINDIR: process.env.WINDIR,
+						COMSPEC: process.env.COMSPEC,
+						PATHEXT: process.env.PATHEXT,
+						TEMP: process.env.TEMP,
+						TMP: process.env.TMP,
+						HOME: join(root, "home"),
+						USERPROFILE: join(root, "home"),
+						APPDATA: join(root, "appdata"),
+						PI_CODING_AGENT_DIR: agentDir,
+						PI_SERVER_URL: "http://127.0.0.1:1",
+					},
+					encoding: "utf8",
+					input: "",
+					timeout: 5_000,
+				},
+			);
+			expect(result.error, result.stderr).toBeUndefined();
+			expect(result.status, result.stderr).toBe(expectedStatus);
+			expect(existsSync(fetchMarker)).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });

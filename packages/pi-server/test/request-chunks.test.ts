@@ -1,4 +1,7 @@
 import { Buffer } from "node:buffer";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -134,6 +137,33 @@ describe("request chunks", () => {
 		expect(() => receiveRequestChunk(chunkMeta("bad-target", 0, 1, "/api/session/init"), Buffer.from("{}"))).toThrow(
 			"Unsupported chunk target: /api/session/init",
 		);
+	});
+
+	it("registers every static ChunkRequest.postJson target used by pi-client and coding-agent", () => {
+		const repoRoot = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
+		const clientFiles = [
+			"packages/coding-agent/src/core/pi-server-client.ts",
+			"packages/coding-agent/src/core/pi-server-accounts.ts",
+			"packages/coding-agent/src/core/pi-server-observer.ts",
+			"packages/pi-client/bin/send.js",
+		];
+		const targets = new Set<string>();
+		for (const relPath of clientFiles) {
+			const source = readFileSync(resolve(repoRoot, relPath), "utf-8");
+			for (const match of source.matchAll(/\.postJson\(\s*(?:[\r\n\s]*)?"(\/api\/[^"]+)"/g)) {
+				targets.add(match[1]);
+			}
+			for (const match of source.matchAll(/endpoint:\s*([^;\n]+)/g)) {
+				for (const literal of match[1].matchAll(/"(\/api\/[^"]+)"/g)) {
+					targets.add(literal[1]);
+				}
+			}
+		}
+		expect(targets.size).toBeGreaterThanOrEqual(15);
+		for (const target of targets) {
+			const completed = receiveRequestChunk(chunkMeta(`allow-${target}`, 0, 1, target), Buffer.from("{}"));
+			expect(completed).toMatchObject({ complete: true, target, bodyJson: "{}" });
+		}
 	});
 
 	it("keeps the earliest request version through out-of-order parsing and duplicates", () => {

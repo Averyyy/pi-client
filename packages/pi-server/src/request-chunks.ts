@@ -19,6 +19,10 @@ const ALLOWED_TARGETS = new Set([
 	"/api/accounts/refresh",
 	"/api/antigravity/logout",
 	"/api/antigravity/release",
+	"/api/antigravity/compact",
+	"/api/antigravity/steer",
+	"/api/antigravity/sessions/list",
+	"/api/antigravity/sessions/attach",
 ]);
 
 export interface RequestChunkMeta {

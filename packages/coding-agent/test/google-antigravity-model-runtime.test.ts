@@ -3794,6 +3794,7 @@ describe("Antigravity ACP", () => {
 				tools: ["codemode", "allowed_tool", "secret_one", "todo", "ask_user_question"],
 				excludeTools: ["secret_*"],
 			},
+			cacheWarming: "idle",
 			codemode: { mode: "only" },
 		});
 		const { session } = await createAgentSession({
@@ -3819,7 +3820,11 @@ describe("Antigravity ACP", () => {
 		try {
 			await session.bindExtensions({ mode: "tui" });
 			const beforeList = trace().length;
-			await session.prompt("codemode return { names: ALL_TOOLS.map(t => t.name) };");
+			// Turn 1 nested ctx.executeTool() inside codemode must resolve the active turn's AssistantMessage and keep cache warming inactive.
+			await session.prompt(
+				"codemode const nested = await tools.allowed_tool({}); return { nested, names: ALL_TOOLS.map(t => t.name) };",
+			);
+			expect(session.cacheWarmingStatus?.state).toBe("inactive");
 			const firstTrace = trace().slice(beforeList);
 			const listedTools = (
 				firstTrace.find((entry) => entry.method === "mock/tools/list")?.result as {
@@ -3840,6 +3845,7 @@ describe("Antigravity ACP", () => {
 			expect(appendedPrompt).not.toContain("secret_two");
 
 			const allToolsText = session.getLastAssistantText() ?? "";
+			expect(allToolsText).toContain("allowed_tool-ok");
 			expect(allToolsText).toContain("allowed_tool");
 			expect(allToolsText).not.toContain("todo");
 			expect(allToolsText).not.toContain("ask_user_question");

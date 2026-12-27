@@ -69,4 +69,15 @@ describe("pi-client package", () => {
 		expect(lock.packages["packages/pi-client"].dependencies["@jmfederico/pi-web"]).toBeUndefined();
 		expect(lock.packages["node_modules/@jmfederico/pi-web"]).toBeUndefined();
 	});
+
+	it("documents Google Antigravity personal agy sign-in terms and boundaries in README.md", () => {
+		const readme = readFileSync(join(pkgRoot, "README.md"), "utf-8");
+		expect(readme).toContain("https://antigravity.google/terms");
+		expect(readme).toContain("section 6");
+		expect(readme).toContain("https://antigravity.google/docs/faq");
+		expect(readme).toContain("https://antigravity.google/docs/ide/extensions/acp");
+		expect(readme).toMatch(/unmodified `agy`/i);
+		expect(readme).toMatch(/credential/i);
+		expect(readme).toMatch(/raw model proxy/i);
+	});
 });

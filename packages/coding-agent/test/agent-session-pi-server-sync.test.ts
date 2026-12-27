@@ -1301,4 +1301,127 @@ describe("AgentSession pi-server sync", () => {
 			}
 		}
 	});
+
+	it("omits local cache-warming usage entries and reconnects parent and leaf IDs in legacy compact trees", async () => {
+		const tempDir = join(tmpdir(), `pi-usage-tree-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		const cwd = join(tempDir, "project");
+		const agentDir = join(tempDir, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const model = getModel("anthropic", "claude-sonnet-4-6")!;
+		const modelRuntime = await createTestModelRuntime(model.provider);
+		const sessionManager = SessionManager.inMemory(cwd);
+		const settingsManager = SettingsManager.create(cwd, agentDir);
+
+		const user1Id = sessionManager.appendMessage({ role: "user", content: "turn 1", timestamp: 1 });
+		const assistant1Id = sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "reply 1" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 10,
+				output: 5,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 15,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		});
+		const usageMidId = sessionManager.appendUsage("cache_warm", model.provider, model.id, {
+			input: 0,
+			output: 1,
+			cacheRead: 10,
+			cacheWrite: 0,
+			totalTokens: 11,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		}).id;
+		const user2Id = sessionManager.appendMessage({ role: "user", content: "turn 2", timestamp: 3 });
+
+		let capturedTree:
+			| { entries?: Array<{ id: string; parentId: string | null; type: string }>; leafId?: string | null }
+			| undefined;
+		try {
+			process.env.PI_SERVER_MODE = "true";
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (url: string, init?: RequestInit) => {
+					if (url.endsWith("/api/observer")) return Response.json({ accepted: true, watching: false });
+					if (url.endsWith("/api/session/compact")) {
+						const body = parseJsonObject(init?.body);
+						capturedTree = body.tree as typeof capturedTree;
+						const entries = capturedTree?.entries ?? [];
+						const compactionEntry = {
+							type: "compaction",
+							id: "compact-usage-1",
+							parentId: capturedTree?.leafId ?? null,
+							timestamp: "2026-01-01T00:00:00.000Z",
+							summary: "compacted cleanly",
+							firstKeptEntryId: user2Id,
+							tokensBefore: 100,
+						};
+						return new Response(
+							`event: result\ndata: ${JSON.stringify({
+								success: true,
+								compaction: {
+									summary: compactionEntry.summary,
+									firstKeptEntryId: compactionEntry.firstKeptEntryId,
+									tokensBefore: compactionEntry.tokensBefore,
+								},
+								compactionEntry,
+								entries: [...entries, compactionEntry],
+								leafId: compactionEntry.id,
+								messages: [],
+							})}\n\n`,
+							{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+						);
+					}
+					throw new Error(`Unexpected request: ${url}`);
+				}),
+			);
+
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				model,
+				thinkingLevel: "off",
+				modelRuntime,
+				sessionManager,
+				settingsManager,
+				resourceLoader: createTestResourceLoader(),
+			});
+			const lastNonUsageLeafId = sessionManager.getLeafId();
+			const usageLeafId = sessionManager.appendUsage("cache_warm", model.provider, model.id, {
+				input: 0,
+				output: 1,
+				cacheRead: 12,
+				cacheWrite: 0,
+				totalTokens: 13,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			}).id;
+			expect(sessionManager.getLeafId()).toBe(usageLeafId);
+			try {
+				await session.compact();
+			} finally {
+				session.dispose();
+			}
+
+			expect(capturedTree).toBeDefined();
+			expect(capturedTree?.entries?.some((entry) => entry.type === "usage")).toBe(false);
+			expect(capturedTree?.entries?.some((entry) => entry.id === usageMidId || entry.id === usageLeafId)).toBe(
+				false,
+			);
+			expect(capturedTree?.leafId).toBe(lastNonUsageLeafId);
+			const sentUser2 = capturedTree?.entries?.find((entry) => entry.id === user2Id);
+			expect(sentUser2?.parentId).toBe(assistant1Id);
+			expect(capturedTree?.entries?.find((entry) => entry.id === user1Id)).toBeDefined();
+		} finally {
+			if (existsSync(tempDir)) {
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		}
+	});
 });

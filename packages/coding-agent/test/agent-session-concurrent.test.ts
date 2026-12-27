@@ -216,6 +216,35 @@ describe("AgentSession concurrent prompt guard", () => {
 		expect(session.isWorking).toBe(false);
 	});
 
+	it("does not automatically continue after abort when queued messages are cleared during cancellation", async () => {
+		const created = await createSession({ completeAfterAbort: true });
+
+		const firstPrompt = session.prompt("First message");
+		await vi.waitFor(() => expect(created.getCallCount()).toBe(1));
+
+		const abortPromise = session.abort();
+		expect(session.isAborting).toBe(true);
+		await session.steer("Cancelled steering");
+		await session.followUp("Cancelled follow-up");
+		expect(session.pendingMessageCount).toBe(2);
+
+		const cleared = session.clearQueue();
+		expect(cleared).toEqual({
+			steering: ["Cancelled steering"],
+			followUp: ["Cancelled follow-up"],
+		});
+		expect(session.pendingMessageCount).toBe(0);
+
+		await abortPromise;
+		await firstPrompt;
+		await session.waitForIdle();
+
+		expect(created.getCallCount()).toBe(1);
+		expect(session.isAborting).toBe(false);
+		expect(session.isStreaming).toBe(false);
+		expect(session.isWorking).toBe(false);
+	});
+
 	it("keeps queued intent when cancellation fails and resumes after retry", async () => {
 		const previousPiServerMode = process.env.PI_SERVER_MODE;
 		// The custom stream owns inference; only cancellation uses the remote lifecycle.
