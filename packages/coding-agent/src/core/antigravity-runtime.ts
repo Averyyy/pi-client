@@ -141,8 +141,6 @@ export interface AntigravitySavedConversation {
 	sessionId: string;
 	/** Digest of the agy reply that ends the session; a branch without that reply starts a new session. */
 	reply: string;
-	/** Digest of the prompt extension active when the session was created, if any. */
-	promptExtension?: string;
 }
 
 /** Multi-branch LRU state persisted for resuming sessions across `/tree` switches and attachments. */
@@ -163,31 +161,35 @@ const MAX_SAVED_BRANCHES = 8;
 
 function isSavedConversation(value: unknown): value is AntigravitySavedConversation {
 	if (typeof value !== "object" || value === null) return false;
-	const entry = value as { sessionId?: unknown; reply?: unknown; promptExtension?: unknown };
+	const entry = value as { sessionId?: unknown; reply?: unknown };
 	return (
 		typeof entry.sessionId === "string" &&
 		entry.sessionId.length > 0 &&
 		typeof entry.reply === "string" &&
-		entry.reply.length > 0 &&
-		(entry.promptExtension === undefined || typeof entry.promptExtension === "string")
+		entry.reply.length > 0
 	);
+}
+
+function toSavedConversation(entry: AntigravitySavedConversation): AntigravitySavedConversation {
+	return { sessionId: entry.sessionId, reply: entry.reply };
 }
 
 /** Normalize legacy single-object or multi-branch saved state at the storage trust boundary. */
 export function normalizeSavedState(raw: unknown): AntigravitySavedState | undefined {
 	if (typeof raw !== "object" || raw === null) return undefined;
 	if (isSavedConversation(raw)) {
-		return { active: raw, branches: [raw] };
+		const normalized = toSavedConversation(raw);
+		return { active: normalized, branches: [normalized] };
 	}
 	const record = raw as { active?: unknown; branches?: unknown; attachedSessionId?: unknown };
-	const active = isSavedConversation(record.active) ? record.active : undefined;
+	const active = isSavedConversation(record.active) ? toSavedConversation(record.active) : undefined;
 	const branches: AntigravitySavedConversation[] = [];
 	const seenSessions = new Set<string>();
 	if (Array.isArray(record.branches)) {
 		for (const item of record.branches) {
 			if (!isSavedConversation(item) || seenSessions.has(item.sessionId)) continue;
 			seenSessions.add(item.sessionId);
-			branches.push(item);
+			branches.push(toSavedConversation(item));
 			if (branches.length >= MAX_SAVED_BRANCHES) break;
 		}
 	}
@@ -230,12 +232,18 @@ function removeSavedSession(
 	};
 }
 
-/** Return the digest for the latest Antigravity assistant reply in `messages`. */
-export function latestAntigravityReplyDigest(messages: readonly Message[]): string | undefined {
-	const lastReply = messages.findLast(
-		(message): message is AssistantMessage =>
-			message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER,
+function isCompletedAntigravityReply(message: Message): message is AssistantMessage {
+	return (
+		message.role === "assistant" &&
+		message.provider === ANTIGRAVITY_PROVIDER &&
+		message.stopReason !== "error" &&
+		message.stopReason !== "aborted"
 	);
+}
+
+/** Return the digest for the latest completed Antigravity assistant reply in `messages`. */
+export function latestAntigravityReplyDigest(messages: readonly Message[]): string | undefined {
+	const lastReply = messages.findLast(isCompletedAntigravityReply);
 	return lastReply ? digestReply(lastReply) : undefined;
 }
 
@@ -244,8 +252,6 @@ interface Conversation {
 	configOptions: AcpConfigOption[];
 	hasToolServer: boolean;
 	additionalDirectories: readonly string[];
-	promptExtension: string | undefined;
-	promptExtensionHash: string | undefined;
 	/** Digest of agy's latest reply in this session; undefined before its first completed turn. */
 	reply: string | undefined;
 	supportsImages: boolean;
@@ -304,6 +310,7 @@ const replyDigestCache = new WeakMap<AssistantMessage, string>();
 export class AntigravityRuntime {
 	private readonly cwd: string;
 	private readonly host: "Pi" | "PiServer";
+	private readonly onStateChange: ((state: AntigravitySavedState | undefined) => void) | undefined;
 	private acp: AntigravityAcp | undefined;
 	private conversation: Conversation | undefined;
 	private state: AntigravitySavedState | undefined;
@@ -318,10 +325,17 @@ export class AntigravityRuntime {
 		cwd: string,
 		host: "Pi" | "PiServer" = "Pi",
 		saved?: AntigravitySavedConversation | AntigravitySavedState,
+		onStateChange?: (state: AntigravitySavedState | undefined) => void,
 	) {
 		this.cwd = cwd;
 		this.host = host;
 		this.state = normalizeSavedState(saved);
+		this.onStateChange = onStateChange;
+	}
+
+	private setState(next: AntigravitySavedState | undefined): void {
+		this.state = next;
+		this.onStateChange?.(next);
 	}
 
 	/** The conversation as of the last completed turn, for a host that resumes it in a new agy process. */
@@ -336,11 +350,11 @@ export class AntigravityRuntime {
 
 	/** Schedule resuming an existing native agy session on the next turn. */
 	attachSession(sessionId: string): void {
-		this.state = {
+		this.setState({
 			...(this.state?.active ? { active: this.state.active } : {}),
 			branches: this.state?.branches ?? [],
 			attachedSessionId: sessionId,
-		};
+		});
 	}
 
 	/** Inject a mid-turn steering prompt into the currently active agy conversation over ACP. */
@@ -380,7 +394,7 @@ export class AntigravityRuntime {
 	): Promise<AntigravityCompactResult> {
 		if (this.pendingSteer) {
 			await this.close();
-			this.state = undefined;
+			this.setState(undefined);
 			return { compacted: false };
 		}
 		const instructions = options?.customInstructions?.trim();
@@ -392,6 +406,7 @@ export class AntigravityRuntime {
 		if (this.acp && this.conversation && this.conversation.reply === reply) {
 			const acp = this.acp;
 			const conversation = this.conversation;
+			let promptSent = false;
 			this.activeTurn = {
 				client: {},
 				compacting: true,
@@ -412,6 +427,9 @@ export class AntigravityRuntime {
 					signal,
 					setupSignal,
 					tracker,
+					() => {
+						promptSent = true;
+					},
 				);
 				// Post-compaction context usage is unknown until the next turn reports usage_update;
 				// clear cached lastUsage so prompt() does not replay pre-compaction tokens.
@@ -419,6 +437,7 @@ export class AntigravityRuntime {
 				return compactResult;
 			} catch (error) {
 				await this.close();
+				if (promptSent) this.setState(removeSavedSession(this.state, conversation.sessionId));
 				throw this.formatError(error);
 			} finally {
 				this.activeTurn = undefined;
@@ -428,6 +447,7 @@ export class AntigravityRuntime {
 		const resumable = !this.acp ? this.findSavedBranch(reply) : undefined;
 		if (resumable) {
 			let activeConversation: Pick<Conversation, "sessionId" | "configOptions"> | undefined;
+			let promptSent = false;
 			const tempAcp = new AntigravityAcp(this.cwd, [], (method, params) => {
 				if (method === "session/update") {
 					const { sessionId, update } = params as { sessionId: string; update: AcpUpdate & JsonObject };
@@ -463,7 +483,7 @@ export class AntigravityRuntime {
 					setupSignal,
 				);
 				if (!resumed) {
-					this.state = removeSavedSession(this.state, resumable.sessionId);
+					this.setState(removeSavedSession(this.state, resumable.sessionId));
 					return { compacted: false };
 				}
 				activeConversation = {
@@ -479,8 +499,12 @@ export class AntigravityRuntime {
 					signal,
 					setupSignal,
 					tracker,
+					() => {
+						promptSent = true;
+					},
 				);
 			} catch (error) {
+				if (promptSent) this.setState(removeSavedSession(this.state, resumable.sessionId));
 				throw this.formatError(error);
 			} finally {
 				await tempAcp.close();
@@ -490,16 +514,10 @@ export class AntigravityRuntime {
 		return { compacted: false };
 	}
 
-	private findSavedBranch(
-		reply: string | undefined,
-		promptExtensionHash?: string,
-		matchPromptExtension = false,
-	): AntigravitySavedConversation | undefined {
+	private findSavedBranch(reply: string | undefined): AntigravitySavedConversation | undefined {
 		if (reply === undefined || !this.state) return undefined;
-		const matches = (entry: AntigravitySavedConversation) =>
-			entry.reply === reply && (!matchPromptExtension || entry.promptExtension === promptExtensionHash);
-		if (this.state.active && matches(this.state.active)) return this.state.active;
-		return this.state.branches.find(matches);
+		if (this.state.active?.reply === reply) return this.state.active;
+		return this.state.branches.find((entry) => entry.reply === reply);
 	}
 
 	private async runCompactPrompt(
@@ -511,9 +529,11 @@ export class AntigravityRuntime {
 		signal: AbortSignal,
 		setupSignal: AbortSignal,
 		tracker: CompactTracker,
+		onPromptStart?: () => void,
 	): Promise<AntigravityCompactResult> {
 		await selectModel(acp, conversation, modelId, reasoning, setupSignal);
 		setupSignal.throwIfAborted();
+		onPromptStart?.();
 		const result = await promptAcp(acp, conversation.sessionId, [{ type: "text", text }], signal);
 		if (signal.aborted || result.stopReason === "cancelled" || tracker.cancelled) {
 			throw new Error("Compaction cancelled");
@@ -568,6 +588,7 @@ export class AntigravityRuntime {
 		};
 		const signal = options?.signal;
 		void (async () => {
+			let promptSessionId: string | undefined;
 			try {
 				stream.push({ type: "start", partial: output });
 				// agy serves a person driving an interactive Pi session, never Pi's own background requests.
@@ -582,28 +603,28 @@ export class AntigravityRuntime {
 					emit.end,
 					emit.nextContentIndex,
 					record,
+					(sessionId) => {
+						promptSessionId = sessionId;
+					},
 				);
-				if (reason === "cancelled") await this.close();
 				emit.end();
 				if (signal?.aborted || reason === "cancelled") throw new Error("Antigravity turn cancelled");
 				if (reason === "max_turn_requests") throw new Error("Antigravity reached its turn request limit");
 				if (this.conversation) {
 					this.conversation.reply = digestReply(output);
-					this.state = recordSavedBranch(this.state, {
-						sessionId: this.conversation.sessionId,
-						reply: this.conversation.reply,
-						...(this.conversation.promptExtensionHash
-							? { promptExtension: this.conversation.promptExtensionHash }
-							: {}),
-					});
+					this.setState(
+						recordSavedBranch(this.state, {
+							sessionId: this.conversation.sessionId,
+							reply: this.conversation.reply,
+						}),
+					);
 				}
 				output.stopReason = reason === "max_tokens" ? "length" : "stop";
 				output.rawStopReason = reason;
 				stream.push({ type: "done", reason: output.stopReason, message: output });
 			} catch (error) {
-				const failedSessionId = this.conversation?.sessionId;
 				await this.close();
-				if (failedSessionId) this.state = removeSavedSession(this.state, failedSessionId);
+				if (promptSessionId) this.setState(removeSavedSession(this.state, promptSessionId));
 				emit.end();
 				output.stopReason = signal?.aborted ? "aborted" : "error";
 				output.errorMessage = this.formatError(error).message;
@@ -652,6 +673,7 @@ export class AntigravityRuntime {
 		endBlock: () => void,
 		nextContentIndex: () => number,
 		record: (record: AntigravityToolRecord) => void,
+		onPromptStart: (sessionId: string) => void,
 	): Promise<string> {
 		const signal = operationSignal(options?.signal);
 		const setupSignal = AbortSignal.any([signal, AbortSignal.timeout(options?.timeoutMs ?? 30_000)]);
@@ -676,9 +698,7 @@ export class AntigravityRuntime {
 		if (trailingUserBlocks(history).length === 0) {
 			throw new Error("Antigravity needs a new user message to start a turn");
 		}
-		const lastAgyReplyIndex = history.findLastIndex(
-			(message) => message.role === "assistant" && message.provider === ANTIGRAVITY_PROVIDER,
-		);
+		const lastAgyReplyIndex = history.findLastIndex(isCompletedAntigravityReply);
 		const lastReply = lastAgyReplyIndex >= 0 ? (history[lastAgyReplyIndex] as AssistantMessage) : undefined;
 		const reply = lastReply && digestReply(lastReply);
 		const previous = this.conversation;
@@ -689,8 +709,7 @@ export class AntigravityRuntime {
 			previous.reply !== undefined &&
 			previous.reply === reply &&
 			previous.hasToolServer === needsToolServer &&
-			stringArraysEqual(previous.additionalDirectories, standaloneDirs) &&
-			previous.promptExtension === promptExtension;
+			stringArraysEqual(previous.additionalDirectories, standaloneDirs);
 
 		let adoptedSteer: PendingSteer | undefined;
 		let prompt: AcpPromptBlock[] | undefined;
@@ -704,7 +723,7 @@ export class AntigravityRuntime {
 				prompt = candidatePrompt;
 			} else {
 				await this.close();
-				this.state = removeSavedSession(this.state, previous?.sessionId ?? "");
+				this.setState(removeSavedSession(this.state, previous?.sessionId ?? ""));
 				reuse = false;
 			}
 		}
@@ -716,7 +735,7 @@ export class AntigravityRuntime {
 		} else if (reuse) {
 			conversation = previous!;
 			if (pendingAttach && conversation.sessionId === pendingAttach) {
-				this.state = { ...this.state, attachedSessionId: undefined, branches: this.state?.branches ?? [] };
+				this.setState({ ...this.state, attachedSessionId: undefined, branches: this.state?.branches ?? [] });
 			}
 			if (needsToolServer) this.toolServer?.updateTools(tools);
 			prompt = await this.buildPromptBlocks(history, lastAgyReplyIndex, true, conversation, client, signal);
@@ -800,6 +819,7 @@ export class AntigravityRuntime {
 			if (conversation.lastCommands) client.updateCommands?.(conversation.lastCommands);
 			if (conversation.lastUsage) client.updateUsage?.(conversation.lastUsage);
 
+			onPromptStart(conversation.sessionId);
 			let result: { stopReason: string };
 			if (adoptedSteer) {
 				for (const buffered of adoptedSteer.updates) {
@@ -948,13 +968,12 @@ export class AntigravityRuntime {
 				? { additionalDirectories: [...additionalDirectories] }
 				: {}),
 		};
-		const promptExtensionHash = promptExtension ? digestText(promptExtension) : undefined;
 		const attachedSessionId = this.state?.attachedSessionId;
 		if (attachedSessionId && this.state) {
-			this.state = {
+			this.setState({
 				...(this.state.active ? { active: this.state.active } : {}),
 				branches: this.state.branches,
-			};
+			});
 		}
 
 		let resumed: AcpSession | undefined;
@@ -966,11 +985,11 @@ export class AntigravityRuntime {
 			}
 			attachedOnly = true;
 		} else {
-			const saved = this.findSavedBranch(reply, promptExtensionHash, true);
+			const saved = this.findSavedBranch(reply);
 			if (saved) {
 				resumed = await this.resume(acp, agentCapabilities, baseSessionParams, saved.sessionId, signal);
 				if (!resumed) {
-					this.state = removeSavedSession(this.state, saved.sessionId);
+					this.setState(removeSavedSession(this.state, saved.sessionId));
 				}
 			}
 		}
@@ -999,8 +1018,6 @@ export class AntigravityRuntime {
 			configOptions: session.configOptions ?? [],
 			hasToolServer: this.toolServer !== undefined,
 			additionalDirectories: [...additionalDirectories],
-			promptExtension,
-			promptExtensionHash,
 			reply: resumed ? reply : undefined,
 			supportsImages: agentCapabilities?.promptCapabilities?.image === true,
 			supportsEmbeddedContext: agentCapabilities?.promptCapabilities?.embeddedContext === true,
@@ -1018,7 +1035,7 @@ export class AntigravityRuntime {
 		return { conversation: this.conversation, continuing: resumed !== undefined };
 	}
 
-	/** Reattach a saved agy session with `session/resume`, or `session/load`, which replays updates Pi ignores. */
+	/** Reattach a saved agy session with `session/resume`, falling back to `session/load` if advertised. */
 	private async resume(
 		acp: AntigravityAcp,
 		capabilities: AcpInitialize["agentCapabilities"],
@@ -1026,24 +1043,23 @@ export class AntigravityRuntime {
 		sessionId: string,
 		signal: AbortSignal,
 	): Promise<AcpSession | undefined> {
-		const method = capabilities?.sessionCapabilities?.resume
-			? "session/resume"
-			: capabilities?.loadSession
-				? "session/load"
-				: undefined;
-		if (!method) return undefined;
-		try {
-			const response = await acp.request<Omit<AcpSession, "sessionId">>(
-				method,
-				{ ...sessionParams, sessionId },
-				signal,
-			);
-			return { sessionId, configOptions: response.configOptions ?? undefined };
-		} catch (error) {
-			// agy no longer holds the session; the turn continues in a new one.
-			if (signal.aborted) throw error;
-			return undefined;
+		const methods: ("session/resume" | "session/load")[] = [];
+		if (capabilities?.sessionCapabilities?.resume) methods.push("session/resume");
+		if (capabilities?.loadSession) methods.push("session/load");
+		for (const method of methods) {
+			try {
+				const response = await acp.request<Omit<AcpSession, "sessionId">>(
+					method,
+					{ ...sessionParams, sessionId },
+					signal,
+				);
+				return { sessionId, configOptions: response.configOptions ?? undefined };
+			} catch (error) {
+				// Try the next advertised resume method; if none work, the turn continues in a new session.
+				if (signal.aborted) throw error;
+			}
 		}
+		return undefined;
 	}
 
 	private async answerAgent(method: string, params: unknown): Promise<unknown> {
@@ -1494,10 +1510,6 @@ function digestReply(message: AssistantMessage): string {
 		.digest("hex");
 	replyDigestCache.set(message, digest);
 	return digest;
-}
-
-function digestText(text: string): string {
-	return createHash("sha256").update(text).digest("hex");
 }
 
 function trailingUserStart(history: Message[]): number {

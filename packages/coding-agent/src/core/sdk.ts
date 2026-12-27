@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { getOpenCodeSessionHeaders } from "@earendil-works/pi-ai";
@@ -9,7 +10,12 @@ import { AgentSession, markRuntimeStreamFunction, oneOffRequest, type SessionStr
 import { ANTIGRAVITY_PROVIDER, attachAntigravitySession, listAntigravitySessions } from "./antigravity-acp.ts";
 import { readAntigravityInstructions } from "./antigravity-instructions.ts";
 import { answerAntigravityQuestion } from "./antigravity-interactions.ts";
-import { type AntigravityClient, AntigravityRuntime } from "./antigravity-runtime.ts";
+import {
+	type AntigravityClient,
+	AntigravityRuntime,
+	type AntigravitySavedState,
+	normalizeSavedState,
+} from "./antigravity-runtime.ts";
 import { isAntigravityExcludedTool } from "./antigravity-tools.ts";
 import { AntigravityWorkspace } from "./antigravity-workspace.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
@@ -347,7 +353,33 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	};
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
-	const antigravity = process.env.PI_SERVER_MODE === "true" ? undefined : new AntigravityRuntime(cwd);
+	const antigravityStatePath =
+		process.env.PI_SERVER_MODE === "true" || !sessionManager.isPersisted()
+			? undefined
+			: sessionManager.getSessionFile()
+				? `${sessionManager.getSessionFile()}.agy.json`
+				: undefined;
+	const readAntigravityState = (): AntigravitySavedState | undefined => {
+		if (!antigravityStatePath || !existsSync(antigravityStatePath)) return undefined;
+		try {
+			return normalizeSavedState(JSON.parse(readFileSync(antigravityStatePath, "utf-8")));
+		} catch {
+			return undefined;
+		}
+	};
+	const writeAntigravityState = (state: AntigravitySavedState | undefined): void => {
+		if (!antigravityStatePath) return;
+		if (!state) {
+			rmSync(antigravityStatePath, { force: true });
+			return;
+		}
+		mkdirSync(dirname(antigravityStatePath), { recursive: true });
+		writeFileSync(antigravityStatePath, JSON.stringify(state), "utf-8");
+	};
+	const antigravity =
+		process.env.PI_SERVER_MODE === "true"
+			? undefined
+			: new AntigravityRuntime(cwd, "Pi", readAntigravityState(), writeAntigravityState);
 	// agy's file and terminal requests run here, in the session's workspace, wherever agy runs.
 	const antigravityWorkspace = new AntigravityWorkspace(cwd, settingsManager.getShellPath());
 	const cacheWarmer = new CacheWarmer(

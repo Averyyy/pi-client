@@ -93,6 +93,10 @@ export class AntigravitySessions {
 				this.write(sessionId, state.runtime.savedState);
 				state.idleTimer = setTimeout(() => void this.release(sessionId), IDLE_SESSION_MS).unref();
 			},
+			fail: async () => {
+				await this.release(sessionId);
+				this.write(sessionId, state.runtime.savedState);
+			},
 		};
 	}
 

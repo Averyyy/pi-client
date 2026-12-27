@@ -1544,6 +1544,7 @@ async function handleStream(
 
 	let stream: AsyncIterable<AssistantMessageEvent>;
 	let agyStream: ReturnType<AntigravityRuntime["stream"]> | undefined;
+	let agyCompleted = false;
 	// Results the client produced through callbacks; the client already holds them.
 	const clientResults = new Set<string>();
 	const activityVersion = body.ephemeral ? undefined : config.requestVersion;
@@ -1631,7 +1632,7 @@ async function handleStream(
 		}
 	} catch (err) {
 		unregisterStream?.();
-		if (agySession) await config.antigravity.forget(body.sessionId);
+		if (agySession) await agySession.fail();
 		clearInterval(heartbeat);
 		logFailure("dispatch", err);
 		const message = err instanceof Error ? err.message : String(err);
@@ -1671,7 +1672,10 @@ async function handleStream(
 						run.executedToolResults = results;
 						// The next turn references these by hash instead of uploading them again.
 						if (recordContext) config.contexts.add(body.sessionId, results);
-						if (event.type === "done") agySession?.complete();
+						if (event.type === "done") {
+							agySession?.complete();
+							agyCompleted = true;
+						}
 						writeServerSentEvent(
 							res,
 							"antigravity_tool_results",
@@ -1714,7 +1718,7 @@ async function handleStream(
 		} finally {
 			unregisterStream?.();
 			clearInterval(heartbeat);
-			if (agySession && run?.status !== "completed") await config.antigravity.forget(body.sessionId);
+			if (agySession && !agyCompleted) await agySession.fail();
 			if (!terminalSeen) logFailure("stream", undefined, undefined, "stream_ended_without_terminal");
 			if (run?.status === "running") {
 				failStreamRun(run, run.cancelRequested ? "Stream run aborted" : "Stream ended before a terminal event");
@@ -1847,7 +1851,7 @@ async function handleAntigravityCompact(config: ServerRuntime, body: unknown, re
 		run.updatedAt = Date.now();
 		if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "result", result);
 	} catch (error) {
-		await config.antigravity.forget(request.sessionId);
+		await agySession.fail();
 		const message = error instanceof Error ? error.message : String(error);
 		failStreamRun(run, message);
 		if (!res.destroyed && !res.writableEnded) writeServerSentEvent(res, "error", { error: message });

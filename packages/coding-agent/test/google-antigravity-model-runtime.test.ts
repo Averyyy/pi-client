@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -10,6 +10,7 @@ import {
 	type AssistantMessage,
 	InMemoryCredentialStore,
 	InMemoryModelsStore,
+	type Model,
 	normalizeContext,
 } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
@@ -25,7 +26,7 @@ import { AntigravityWorkspace } from "../src/core/antigravity-workspace.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
-import { streamPiServerAntigravity } from "../src/core/pi-server-client.ts";
+import { resetAllSessionTracking, streamPiServerAntigravity } from "../src/core/pi-server-client.ts";
 import { closePiServerObserver } from "../src/core/pi-server-observer.ts";
 import { decodePiServerBody } from "../src/core/pi-server-request.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
@@ -3973,5 +3974,430 @@ describe("Antigravity ACP", () => {
 			session.dispose();
 			await Promise.all(close.mock.results.map(({ value }) => value));
 		}
+	});
+
+	it.each(["Pi", "PiServer"] as const)(
+		"resumes the existing %s agy conversation after client exit and promptExtension/AGENTS.md changes",
+		async (host) => {
+			signedIn();
+			vi.stubEnv("PI_ACP_FIXTURE_RESUME", "true");
+			vi.stubEnv("PI_ACP_FIXTURE_UNIQUE_SESSIONS", "true");
+			let storeDir: string | undefined;
+			if (host === "PiServer") {
+				vi.stubEnv("PI_SERVER_MODE", "true");
+				vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+				storeDir = serverStore("resume-prompt-ext");
+				vi.stubEnv(
+					"PI_SERVER_URL",
+					await listen(
+						createPiServer({
+							sessionStoreDir: storeDir,
+							accountStoreDir: join(cwd, "accounts"),
+							authToken: "fixture",
+						}),
+					),
+				);
+			}
+			const runtime = await createRuntime();
+			const agyModel = runtime.getModel(providerId, "gemini-test")!;
+			const sessionDir = join(cwd, "sessions");
+			const manager1 = SessionManager.create(cwd, sessionDir);
+			const sessionId = manager1.getSessionId();
+			const { session: session1 } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model: agyModel,
+				modelRuntime: runtime,
+				sessionManager: manager1,
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: {
+					...createTestResourceLoader(),
+					getAgentsFiles: () => ({ agentsFiles: [{ path: join(cwd, "AGENTS.md"), content: "Rule v1" }] }),
+					getAppendSystemPrompt: () => ["Custom rule v1"],
+				},
+				noTools: "all",
+				autoSessionName: false,
+			});
+			const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+			let originalAgySessionId: string;
+			try {
+				await session1.bindExtensions({ mode: "tui" });
+				await session1.prompt("first turn");
+				originalAgySessionId = (
+					trace().findLast((entry) => entry.method === "session/prompt")?.params as { sessionId: string }
+				).sessionId;
+			} finally {
+				session1.dispose();
+				await Promise.all([
+					...(host === "PiServer" ? [closePiServerObserver(session1)] : []),
+					...close.mock.results.map(({ value }) => value),
+				]);
+			}
+
+			// Verify legacy .agy.json files containing a stale promptExtension digest also resume cleanly.
+			const statePath =
+				host === "PiServer"
+					? join(storeDir!, `${createHash("sha256").update(sessionId).digest("hex")}.agy.json`)
+					: `${manager1.getSessionFile()!}.agy.json`;
+			const persisted = JSON.parse(readFileSync(statePath, "utf8")) as {
+				active?: { sessionId: string; reply: string; promptExtension?: string };
+				branches: { sessionId: string; reply: string; promptExtension?: string }[];
+			};
+			if (persisted.active) persisted.active.promptExtension = "stale-prompt-extension-hash";
+			for (const branch of persisted.branches) branch.promptExtension = "stale-prompt-extension-hash";
+			writeFileSync(statePath, JSON.stringify(persisted), "utf8");
+
+			if (host === "PiServer") {
+				// Simulate a fresh pi-client process reconnecting to PiServer.
+				resetAllSessionTracking();
+			}
+
+			const beforeResume = trace().length;
+			const manager2 = SessionManager.open(manager1.getSessionFile()!, sessionDir);
+			const { session: session2 } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				model: agyModel,
+				modelRuntime: runtime,
+				sessionManager: manager2,
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: {
+					...createTestResourceLoader(),
+					getAgentsFiles: () => ({ agentsFiles: [{ path: join(cwd, "AGENTS.md"), content: "Rule v2 edited" }] }),
+					getAppendSystemPrompt: () => ["Custom rule v2 edited"],
+				},
+				noTools: "all",
+				autoSessionName: false,
+			});
+			try {
+				await session2.bindExtensions({ mode: "tui" });
+				await session2.prompt("resumed turn");
+				const resumedTrace = trace().slice(beforeResume);
+				expect(resumedTrace.some((entry) => entry.method === "session/new")).toBe(false);
+				expect(resumedTrace).toContainEqual(
+					expect.objectContaining({
+						method: "session/resume",
+						params: expect.objectContaining({ sessionId: originalAgySessionId }),
+					}),
+				);
+				expect(resumedTrace.find((entry) => entry.method === "session/prompt")?.params).toEqual({
+					sessionId: originalAgySessionId,
+					prompt: [{ type: "text", text: "resumed turn" }],
+				});
+			} finally {
+				session2.dispose();
+				await Promise.all([
+					...(host === "PiServer" ? [closePiServerObserver(session2)] : []),
+					...close.mock.results.map(({ value }) => value),
+				]);
+			}
+		},
+	);
+
+	it("preserves the agy session and sends only incremental context after switching to another model for two turns, both in-memory and across client resume with promptExtension changes", async () => {
+		signedIn();
+		vi.stubEnv("PI_ACP_FIXTURE_RESUME", "true");
+		vi.stubEnv("PI_ACP_FIXTURE_UNIQUE_SESSIONS", "true");
+		const runtime = await createRuntime();
+		const faux = fauxProvider({ models: [{ id: "other", contextWindow: 1_000_000 }] });
+		runtime.registerNativeProvider({
+			...faux.provider,
+			auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
+		});
+		await runtime.refresh({ providers: [faux.provider.id], allowNetwork: false });
+		faux.setResponses([
+			fauxAssistantMessage("other answer 1"),
+			fauxAssistantMessage("other answer 2"),
+			fauxAssistantMessage("other answer 3"),
+			fauxAssistantMessage("other answer 4"),
+		]);
+		const agy = runtime.getModel(providerId, "gemini-test")!;
+		const other = runtime.getModel(faux.provider.id, "other")!;
+		const sessionDir = join(cwd, "sessions-switch");
+		const manager1 = SessionManager.create(cwd, sessionDir);
+		let dynamicRule = "Mode v1";
+		const discovery = trace().length;
+		const { session: session1 } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model: agy,
+			modelRuntime: runtime,
+			sessionManager: manager1,
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: {
+				...createTestResourceLoader(),
+				getAppendSystemPrompt: () => [dynamicRule],
+			},
+			noTools: "all",
+			autoSessionName: false,
+		});
+		const close = vi.spyOn(AntigravityRuntime.prototype, "close");
+		let originalAgySessionId: string;
+		try {
+			await session1.bindExtensions({ mode: "tui" });
+			await session1.prompt("initial agy turn");
+			originalAgySessionId = (
+				trace().findLast((entry) => entry.method === "session/prompt")?.params as { sessionId: string }
+			).sessionId;
+
+			// Switch to another model, talk 2 turns, change promptExtension, and switch back in memory.
+			await session1.setModel(other);
+			await session1.prompt("other question 1");
+			await session1.prompt("other question 2");
+			dynamicRule = "Mode v2";
+			await session1.setModel(agy);
+			const beforeInMemBack = trace().length;
+			await session1.prompt("back in memory");
+
+			const inMemTrace = trace().slice(beforeInMemBack);
+			expect(inMemTrace.some((entry) => entry.method === "session/new")).toBe(false);
+			expect(inMemTrace.some((entry) => entry.method === "session/resume")).toBe(false);
+			expect(inMemTrace.find((entry) => entry.method === "session/prompt")?.params).toEqual({
+				sessionId: originalAgySessionId,
+				prompt: [
+					{
+						type: "text",
+						text: [
+							"Prior conversation context before this turn:",
+							"",
+							"User:",
+							"other question 1",
+							"",
+							`Assistant (${faux.provider.id}/other):`,
+							"other answer 1",
+							"",
+							"User:",
+							"other question 2",
+							"",
+							`Assistant (${faux.provider.id}/other):`,
+							"other answer 2",
+						].join("\n"),
+					},
+					{ type: "text", text: "back in memory" },
+				],
+			});
+
+			// Switch to other model for 2 more turns, then exit process and resume.
+			await session1.setModel(other);
+			await session1.prompt("other question 3");
+			await session1.prompt("other question 4");
+		} finally {
+			session1.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+
+		const beforeResumeBack = trace().length;
+		const manager2 = SessionManager.open(manager1.getSessionFile()!, sessionDir);
+		const { session: session2 } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			model: other,
+			modelRuntime: runtime,
+			sessionManager: manager2,
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: {
+				...createTestResourceLoader(),
+				getAgentsFiles: () => ({ agentsFiles: [{ path: join(cwd, "AGENTS.md"), content: "Edited after exit" }] }),
+				getAppendSystemPrompt: () => ["Mode v3"],
+			},
+			noTools: "all",
+			autoSessionName: false,
+		});
+		try {
+			await session2.bindExtensions({ mode: "tui" });
+			await session2.setModel(agy);
+			await session2.prompt("back after resume");
+			const resumeTrace = trace().slice(beforeResumeBack);
+			expect(
+				trace()
+					.slice(discovery)
+					.filter((entry) => entry.method === "session/new"),
+			).toHaveLength(1);
+			expect(resumeTrace).toContainEqual(
+				expect.objectContaining({
+					method: "session/resume",
+					params: expect.objectContaining({ sessionId: originalAgySessionId }),
+				}),
+			);
+			expect(resumeTrace.find((entry) => entry.method === "session/prompt")?.params).toEqual({
+				sessionId: originalAgySessionId,
+				prompt: [
+					{
+						type: "text",
+						text: [
+							"Prior conversation context before this turn:",
+							"",
+							"User:",
+							"other question 3",
+							"",
+							`Assistant (${faux.provider.id}/other):`,
+							"other answer 3",
+							"",
+							"User:",
+							"other question 4",
+							"",
+							`Assistant (${faux.provider.id}/other):`,
+							"other answer 4",
+						].join("\n"),
+					},
+					{ type: "text", text: "back after resume" },
+				],
+			});
+
+			// Next agy turn sends only the new user prompt without repeating prior incremental handoff.
+			const beforeNext = trace().length;
+			await session2.prompt("follow-up on agy");
+			expect(
+				trace()
+					.slice(beforeNext)
+					.find((entry) => entry.method === "session/prompt")?.params,
+			).toEqual({
+				sessionId: originalAgySessionId,
+				prompt: [{ type: "text", text: "follow-up on agy" }],
+			});
+		} finally {
+			session2.dispose();
+			await Promise.all(close.mock.results.map(({ value }) => value));
+		}
+	});
+
+	it("resumes PiServer agy sessions with incremental context after another model's turns, promptExtension edits, and pre-prompt errors", async () => {
+		signedIn();
+		vi.stubEnv("PI_ACP_FIXTURE_RESUME", "true");
+		vi.stubEnv("PI_ACP_FIXTURE_UNIQUE_SESSIONS", "true");
+		vi.stubEnv("PI_SERVER_MODE", "true");
+		vi.stubEnv("PI_SERVER_AUTH_TOKEN", "fixture");
+		const storeDir = serverStore("piserver-model-switch");
+		vi.stubEnv(
+			"PI_SERVER_URL",
+			await listen(
+				createPiServer({
+					sessionStoreDir: storeDir,
+					accountStoreDir: join(cwd, "accounts"),
+					authToken: "fixture",
+				}),
+			),
+		);
+		const runtime = await createRuntime();
+		const agy = runtime.getModel(providerId, "gemini-test") as Model<"google-antigravity">;
+		const sessionId = "pi-server-switch-session";
+		const discovery = trace().length;
+
+		// Turn 1 on agy creates mock-agy-session-1.
+		const s1 = await streamPiServerAntigravity(
+			agy,
+			normalizeContext({ messages: [{ role: "user", content: "agy initial", timestamp: 1 }] }),
+			{ sessionId, antigravityCwd: cwd },
+			{ cwd, toolNames: [], promptExtension: "Prompt v1" },
+		);
+		const agyReply1 = await s1.result();
+		expect(agyReply1.stopReason).toBe("stop");
+		const originalAgySessionId = (
+			trace().findLast((entry) => entry.method === "session/prompt")?.params as { sessionId: string }
+		).sessionId;
+
+		// Intervening 2 turns on another model.
+		const otherAssistant = (text: string, timestamp: number): AssistantMessage => ({
+			role: "assistant",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			content: [{ type: "text", text }],
+			stopReason: "stop",
+			timestamp,
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		});
+		const intervening = [
+			{ role: "user" as const, content: "other turn 1", timestamp: 2 },
+			otherAssistant("other reply 1", 3),
+			{ role: "user" as const, content: "other turn 2", timestamp: 4 },
+			otherAssistant("other reply 2", 5),
+		];
+
+		// Simulate a pre-prompt failure (e.g., unavailable model before session/prompt runs) on a fresh client process.
+		resetAllSessionTracking();
+		const failedStream = await streamPiServerAntigravity(
+			{ ...agy, id: "nonexistent-agy-model" },
+			normalizeContext({
+				messages: [
+					{ role: "user", content: "agy initial", timestamp: 1 },
+					agyReply1,
+					...intervening,
+					{ role: "user", content: "failed attempt", timestamp: 6 },
+				],
+			}),
+			{ sessionId, antigravityCwd: cwd },
+			{ cwd, toolNames: [], promptExtension: "Prompt v2" },
+		);
+		const failedReply = await failedStream.result();
+		expect(failedReply.stopReason).toBe("error");
+
+		// Retrying with the valid model and changed promptExtension still resumes mock-agy-session-1
+		// (ignoring failedReply and not wiping .agy.json) and sends only incremental context since agyReply1.
+		resetAllSessionTracking();
+		const beforeRetry = trace().length;
+		const s2 = await streamPiServerAntigravity(
+			agy,
+			normalizeContext({
+				messages: [
+					{ role: "user", content: "agy initial", timestamp: 1 },
+					agyReply1,
+					...intervening,
+					{ role: "user", content: "failed attempt", timestamp: 6 },
+					failedReply,
+					{ role: "user", content: "back on agy", timestamp: 7 },
+				],
+			}),
+			{ sessionId, antigravityCwd: cwd },
+			{ cwd, toolNames: [], promptExtension: "Prompt v3 changed" },
+		);
+		const agyReply2 = await s2.result();
+		expect(agyReply2.stopReason).toBe("stop");
+		const retryTrace = trace().slice(beforeRetry);
+		expect(
+			trace()
+				.slice(discovery)
+				.filter((entry) => entry.method === "session/new"),
+		).toHaveLength(1);
+		expect(retryTrace).toContainEqual(
+			expect.objectContaining({
+				method: "session/resume",
+				params: expect.objectContaining({ sessionId: originalAgySessionId }),
+			}),
+		);
+		expect(retryTrace.find((entry) => entry.method === "session/prompt")?.params).toEqual({
+			sessionId: originalAgySessionId,
+			prompt: [
+				{
+					type: "text",
+					text: [
+						"Prior conversation context before this turn:",
+						"",
+						"User:",
+						"other turn 1",
+						"",
+						"Assistant (anthropic/claude-sonnet-4-5):",
+						"other reply 1",
+						"",
+						"User:",
+						"other turn 2",
+						"",
+						"Assistant (anthropic/claude-sonnet-4-5):",
+						"other reply 2",
+						"",
+						"User:",
+						"failed attempt",
+					].join("\n"),
+				},
+				{ type: "text", text: "back on agy" },
+			],
+		});
 	});
 });
