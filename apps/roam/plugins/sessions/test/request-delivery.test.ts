@@ -99,7 +99,7 @@ function gatedModelFailure() {
 		respond: async () => {
 			entered.resolve();
 			await release.promise;
-			return fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 invalid api key" });
+			return fauxAssistantMessage("", { stopReason: "error", errorMessage: "insufficient_quota" });
 		},
 	};
 }
