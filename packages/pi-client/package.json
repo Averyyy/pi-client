@@ -4,8 +4,8 @@
 	"description": "Lightweight CLI wrapper that connects to a pi-server instance",
 	"type": "module",
 	"piClient": {
-		"basePiVersion": "1.11.0",
-		"basePiCommit": "968e93846beaa5c881d32ed95dd8b7be072e323f"
+		"basePiVersion": "1.12.0",
+		"basePiCommit": "145f6b3a1f9239e82e587ad60a17290227ae1b55"
 	},
 	"bin": {
 		"pi-client": "bin/pi-client.js"
